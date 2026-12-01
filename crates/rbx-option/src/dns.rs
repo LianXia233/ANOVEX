@@ -9,11 +9,23 @@ use crate::duration::DurationValue;
 use crate::rule::Rule;
 use crate::ConfigError;
 
+/// A named group of upstreams with its own cache; rules may target the group tag directly.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsGroupOptions {
+    pub tag: String,
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub cache_capacity: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsOptions {
     #[serde(default)]
     pub servers: Vec<DnsServer>,
+    #[serde(default)]
+    pub groups: Vec<DnsGroupOptions>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     #[serde(default, rename = "final")]

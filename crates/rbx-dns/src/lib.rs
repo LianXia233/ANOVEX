@@ -9,6 +9,7 @@ pub mod cache;
 pub mod client;
 pub mod engine;
 pub mod fakeip;
+pub mod group;
 pub mod hosts;
 pub mod message;
 pub mod name;

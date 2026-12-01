@@ -140,6 +140,10 @@ impl Runtime {
         self.recovery.as_ref()
     }
 
+    pub fn dns_engine(&self) -> Option<&Arc<rbx_dns::engine::DnsEngine>> {
+        self.built.dns.as_ref()
+    }
+
     pub fn dns_server(&self) -> Option<&Arc<rbx_dns::server::DnsServer>> {
         self.built.dns_server.as_ref()
     }

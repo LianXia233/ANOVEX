@@ -445,6 +445,49 @@ impl Config {
                 validate_strategy(strategy, &format!("dns.servers[{}].strategy", server.tag))?;
             }
         }
+        for group in &self.dns.groups {
+            if group.tag.is_empty() {
+                return Err(ConfigError::invalid(
+                    "dns.groups",
+                    "every DNS group requires a `tag`",
+                ));
+            }
+            if !tags.insert(group.tag.clone()) {
+                return Err(ConfigError::DuplicateTag {
+                    kind: "dns group",
+                    tag: group.tag.clone(),
+                });
+            }
+            if group.servers.is_empty() {
+                return Err(ConfigError::invalid(
+                    format!("dns.groups[{}]", group.tag),
+                    "a DNS group requires at least one member in `servers`",
+                ));
+            }
+            for member in &group.servers {
+                if !tags.contains(member.as_str()) {
+                    return Err(ConfigError::UnknownReference {
+                        kind: "dns server",
+                        tag: member.clone(),
+                        context: format!("dns.groups[{}].servers", group.tag),
+                    });
+                }
+                if self.dns.groups.iter().any(|g| &g.tag == member) {
+                    return Err(ConfigError::invalid(
+                        format!("dns.groups[{}]", group.tag),
+                        "groups may not contain other groups as members",
+                    ));
+                }
+            }
+            if let Some(capacity) = group.cache_capacity {
+                if capacity == 0 {
+                    return Err(ConfigError::invalid(
+                        format!("dns.groups[{}].cache_capacity", group.tag),
+                        "must be greater than zero",
+                    ));
+                }
+            }
+        }
         if let Some(final_server) = &self.dns.final_server {
             if !tags.contains(final_server.as_str()) {
                 return Err(ConfigError::UnknownReference {

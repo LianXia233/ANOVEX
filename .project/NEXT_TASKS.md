@@ -6,6 +6,7 @@
 - [ ] CFG-001 配置热加载实际生效路径（当前只有 diff，无应用/回滚）
 
 ## P1 - High
+- [x] DNS-016 分流组（`[[dns.groups]]`，组内并发择优 + 独立缓存）
 - [ ] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（连续采样，RTT 与 HTTP 延迟严格分离）
 - [ ] PROBE-003 HTTP 下载/上传吞吐测试
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站

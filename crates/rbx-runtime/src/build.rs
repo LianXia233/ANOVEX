@@ -15,6 +15,7 @@ use rbx_dns::client::udp::UdpTransport;
 use rbx_dns::client::Exchange;
 use rbx_dns::engine::{DnsEngine, DnsEngineConfig};
 use rbx_dns::fakeip::FakeIpPool;
+use rbx_dns::group::GroupExchange;
 use rbx_dns::hosts::Hosts;
 use rbx_dns::router::{compile_dns_rules, DnsRouter, Strategy};
 use rbx_dns::server::{DnsServer, DnsServerConfig};
@@ -263,6 +264,28 @@ fn build_dns(
         }
         let exchange = build_exchange(server, &kind, timeout, counters.clone())?;
         transports.insert(server.tag.clone(), exchange);
+    }
+
+    // Groups sit on top of the individual transports: they race members concurrently and keep
+    // their own cache, so a rule can target a group tag exactly like a single upstream.
+    for group in &opts.groups {
+        let members: Vec<Arc<dyn Exchange>> = group
+            .servers
+            .iter()
+            .filter_map(|tag| transports.get(tag).cloned())
+            .collect();
+        if members.is_empty() {
+            return Err(BuildError::Config(format!(
+                "dns group `{}` has no usable members",
+                group.tag
+            )));
+        }
+        let capacity = group.cache_capacity.unwrap_or(1024).max(1) as usize;
+        let cache = DnsCache::new(capacity, 10, 3600);
+        transports.insert(
+            group.tag.clone(),
+            GroupExchange::new(group.tag.clone(), members, cache, timeout),
+        );
     }
 
     let rules = compile_dns_rules(&opts.rules, &rule_sets).map_err(BuildError::Dns)?;
