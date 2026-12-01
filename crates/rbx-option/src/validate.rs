@@ -214,6 +214,45 @@ impl Config {
                         &inbound.tag,
                     )?;
                 }
+                InboundKind::Naive(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.users.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "naive requires at least one user",
+                        ));
+                    }
+                    for user in &o.users {
+                        if user.username.is_empty() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users", inbound.tag),
+                                "naive username must not be empty",
+                            ));
+                        }
+                    }
+                    match &o.tls {
+                        Some(tls) if tls.enabled => {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "naive inbound requires TLS (set tls.enabled = true)",
+                            ))
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Trojan(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if o.password.is_empty() {
@@ -393,6 +432,18 @@ impl Config {
                             ))
                         }
                     }
+                }
+                OutboundKind::Naive(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    let tls = o.tls.as_ref();
+                    if !tls.map(|t| t.enabled).unwrap_or(false) {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].tls", outbound.tag),
+                            "naive outbound requires TLS (set tls.enabled = true)",
+                        ));
+                    }
+                    validate_tls(tls, &outbound.tag)?;
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;
@@ -807,6 +858,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Http(o) => o.detour.as_deref(),
         OutboundKind::Shadowsocks(o) => o.detour.as_deref(),
         OutboundKind::Vmess(o) => o.detour.as_deref(),
+        OutboundKind::Naive(o) => o.detour.as_deref(),
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),

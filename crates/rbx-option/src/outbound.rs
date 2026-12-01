@@ -24,6 +24,7 @@ impl Outbound {
             OutboundKind::Http(_) => "http",
             OutboundKind::Shadowsocks(_) => "shadowsocks",
             OutboundKind::Vmess(_) => "vmess",
+            OutboundKind::Naive(_) => "naive",
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Selector(_) => "selector",
@@ -52,6 +53,7 @@ pub enum OutboundKind {
     Http(HttpOutboundOptions),
     Shadowsocks(ShadowsocksOutboundOptions),
     Vmess(VmessOutboundOptions),
+    Naive(NaiveOutboundOptions),
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
     Selector(GroupOutboundOptions),
@@ -181,6 +183,24 @@ pub struct VmessOutboundOptions {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct NaiveOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VlessOutboundOptions {
     pub server: String,
     #[serde(default)]
@@ -293,6 +313,7 @@ impl Outbound {
             "http" => OutboundKind::Http(typed(&context, opts)?),
             "shadowsocks" => OutboundKind::Shadowsocks(typed(&context, opts)?),
             "vmess" => OutboundKind::Vmess(typed(&context, opts)?),
+            "naive" => OutboundKind::Naive(typed(&context, opts)?),
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),

@@ -24,6 +24,7 @@ pub enum InboundKind {
     Trojan(TrojanInboundOptions),
     Vless(VlessInboundOptions),
     Vmess(VmessInboundOptions),
+    Naive(NaiveInboundOptions),
     Tun(TunInboundOptions),
 }
 
@@ -46,6 +47,26 @@ pub struct VlessInboundOptions {
     pub listen_port: Option<u16>,
     #[serde(default)]
     pub users: Vec<VlessUser>,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NaiveUser {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NaiveInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub users: Vec<NaiveUser>,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
 }
@@ -281,13 +302,14 @@ impl Inbound {
             "trojan" => InboundKind::Trojan(typed(&kind, opts)?),
             "vless" => InboundKind::Vless(typed(&kind, opts)?),
             "vmess" => InboundKind::Vmess(typed(&kind, opts)?),
+            "naive" => InboundKind::Naive(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, tun)"
                     ),
                 ))
             }
@@ -322,6 +344,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Vmess(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Naive(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

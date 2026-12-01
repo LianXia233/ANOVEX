@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+h2.workspace = true
+http.workspace = true
 rbx-common.workspace = true
 rbx-match.workspace = true
 rbx-option.workspace = true

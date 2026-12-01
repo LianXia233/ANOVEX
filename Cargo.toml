@@ -68,6 +68,8 @@ parking_lot = "0.12"
 ipnet = "2"
 regex = "1"
 url = "2"
+h2 = "0.4"
+http = "1"
 
 [profile.release]
 opt-level = 3

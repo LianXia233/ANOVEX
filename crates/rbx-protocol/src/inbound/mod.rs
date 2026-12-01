@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub mod direct;
 pub mod http;
 pub mod mixed;
+pub mod naive;
 pub mod shadow;
 pub mod socks;
 pub mod trojan;
