@@ -27,6 +27,6 @@ webpki-roots.workspace = true
 base64.workspace = true
 url.workspace = true
 ipnet.workspace = true
-lru = "0.12"
+lru = "0.16"
 hex.workspace = true
 rustls-pemfile.workspace = true
