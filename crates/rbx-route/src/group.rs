@@ -84,7 +84,10 @@ impl Outbound for SelectorGroup {
         OutboundKind::Group
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
         let selected = self.selected.read().clone();
         lookup(&self.registry, &selected)?.connect(target).await
     }
@@ -225,7 +228,10 @@ impl Outbound for UrlTestGroup {
         OutboundKind::Group
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
         lookup(&self.registry, &self.pick()?)?.connect(target).await
     }
 
@@ -279,7 +285,10 @@ impl Outbound for LoadBalanceGroup {
         OutboundKind::Group
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
         let tag = self.pick()?;
         lookup(&self.registry, &tag)?.connect(target).await
     }

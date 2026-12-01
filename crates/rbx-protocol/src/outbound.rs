@@ -71,12 +71,15 @@ impl Outbound for DirectOutbound {
         OutboundKind::Direct
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, OutboundError> {
         let addr = self.apply_override(target.resolve(self.dns.as_deref()).await?);
         if self.bind_interface.is_some() {
             tracing::debug!(interface = ?self.bind_interface, "bind_interface is not applied yet (needs SO_BINDTODEVICE); dialing normally");
         }
-        Ok(dial_tcp(addr, self.connect_timeout, None).await?)
+        Ok(Box::new(dial_tcp(addr, self.connect_timeout, None).await?))
     }
 
     async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
@@ -111,7 +114,10 @@ impl Outbound for BlockOutbound {
         OutboundKind::Block
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, OutboundError> {
         tracing::debug!(target = %target.display(), "blocked by outbound");
         Err(OutboundError::Blocked)
     }

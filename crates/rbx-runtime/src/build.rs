@@ -34,6 +34,39 @@ use rbx_route::outbound::{Outbound, OutboundRegistry};
 use rbx_route::router::RouterBuilder;
 use rbx_route::Router;
 
+/// Translates the TOML recovery section into a live engine bound to this runtime's components.
+pub fn recovery(
+    config: &rbx_option::Config,
+    built: &Built,
+) -> Result<Option<Arc<rbx_recovery::RecoveryEngine>>, BuildError> {
+    use rbx_recovery::engine::{BackoffStrategy, RecoveryConfig};
+    let opts = &config.recovery;
+    if !opts.enabled {
+        return Ok(None);
+    }
+    let strategy = match opts.backoff.as_str() {
+        "exponential" => BackoffStrategy::Exponential,
+        "linear" => BackoffStrategy::Linear,
+        "fixed" => BackoffStrategy::Fixed,
+        other => {
+            return Err(BuildError::Config(format!(
+                "recovery.backoff: unsupported strategy '{other}'"
+            )))
+        }
+    };
+    let handler = crate::recovery::RuntimeHandler::new(built.dns.clone(), built.router.clone());
+    let cfg = RecoveryConfig {
+        enabled: true,
+        max_retries: opts.max_retries,
+        retry_interval: opts.retry_interval.get(),
+        strategy,
+        max_backoff: opts.max_backoff.get(),
+        breaker_threshold: opts.breaker_threshold,
+        breaker_cooldown: opts.cooldown.get(),
+    };
+    Ok(Some(rbx_recovery::RecoveryEngine::new(cfg, handler)))
+}
+
 pub struct Built {
     pub dns: Option<Arc<DnsEngine>>,
     pub dns_server: Option<Arc<DnsServer>>,
@@ -148,6 +181,19 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     opts.listen_port.unwrap_or(0),
                     address,
                     opts.override_port.unwrap_or(0),
+                ))
+            }
+            InboundKind::Shadowsocks(opts) => {
+                use rbx_protocol::shadow::{SsKey, SsMethod};
+                let method = SsMethod::parse(&opts.method).ok_or_else(|| {
+                    BuildError::Config(format!("unsupported shadowsocks method {}", opts.method))
+                })?;
+                Arc::new(rbx_protocol::inbound::shadow::ShadowsocksInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    SsKey::new(&opts.password, method),
+                    std::time::Duration::from_secs(10),
                 ))
             }
             InboundKind::Tun(_) => return Err(BuildError::Unsupported(
@@ -474,10 +520,23 @@ fn build_route(
                     Duration::from_secs(10),
                 ))
             }
-            OutboundKind::Shadowsocks(_)
-            | OutboundKind::Vmess(_)
-            | OutboundKind::Vless(_)
-            | OutboundKind::Trojan(_) => {
+            OutboundKind::Shadowsocks(opts) => {
+                use rbx_protocol::shadow::{ShadowsocksOutbound, SsMethod};
+                let method = SsMethod::parse(&opts.method).ok_or_else(|| {
+                    BuildError::Config(format!(
+                        "outbound `{}`: unsupported shadowsocks method `{}`",
+                        outbound.tag, opts.method
+                    ))
+                })?;
+                let port = opts.server_port.unwrap_or(8388);
+                Arc::new(ShadowsocksOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    &opts.password,
+                    method,
+                ))
+            }
+            OutboundKind::Vmess(_) | OutboundKind::Vless(_) | OutboundKind::Trojan(_) => {
                 return Err(BuildError::Unsupported(format!(
                     "outbound `{}` ({}): protocol data plane is not implemented yet",
                     outbound.tag,

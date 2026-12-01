@@ -1422,6 +1422,7 @@ dependencies = [
 name = "rbx-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "futures",
  "parking_lot",
  "rbx-common",
@@ -1430,6 +1431,7 @@ dependencies = [
  "rbx-option",
  "rbx-probe",
  "rbx-protocol",
+ "rbx-recovery",
  "rbx-route",
  "reqwest",
  "serde",

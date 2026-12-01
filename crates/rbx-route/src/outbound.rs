@@ -87,6 +87,11 @@ impl OutboundTarget {
     }
 }
 
+/// A bidirectional stream produced by an outbound. Boxed so proxy outbounds can wrap the TCP
+/// socket in their own framing (Shadowsocks, VMess, ...) while direct ones return the plain socket.
+pub trait OutboundStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> OutboundStream for T {}
+
 #[async_trait]
 pub trait Outbound: Send + Sync {
     fn tag(&self) -> &str;
@@ -94,7 +99,10 @@ pub trait Outbound: Send + Sync {
 
     /// Opens a TCP connection to the target. Direct implementation dials; proxy implementations
     /// perform their own handshake.
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError>;
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn OutboundStream>, OutboundError>;
 
     /// Opens a UDP association. Outbounds without UDP support return `NotSupported`.
     async fn connect_udp(&self, _target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {

@@ -49,7 +49,10 @@ impl Outbound for Socks5Outbound {
         OutboundKind::Proxy
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, OutboundError> {
         let mut stream = self
             .dialer
             .dial_tcp(&self.server)
@@ -151,7 +154,7 @@ impl Outbound for Socks5Outbound {
             }
             other => return Err(OutboundError::Invalid(format!("socks reply atyp {other}"))),
         }
-        Ok(stream)
+        Ok(Box::new(stream))
     }
 
     async fn connect_udp(&self, _target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
@@ -198,7 +201,10 @@ impl Outbound for HttpOutbound {
         OutboundKind::Proxy
     }
 
-    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, OutboundError> {
         let mut stream = self
             .dialer
             .dial_tcp(&self.server)
@@ -247,7 +253,7 @@ impl Outbound for HttpOutbound {
                 "proxy CONNECT failed with {status}"
             )));
         }
-        Ok(stream)
+        Ok(Box::new(stream))
     }
 
     async fn connect_udp(&self, _target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {

@@ -2,8 +2,10 @@
 //! configuration, then owns their lifecycle and graceful shutdown.
 
 pub mod build;
+pub mod recovery;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rbx_common::stats::{Counters, CountersSnapshot};
 use rbx_dns::engine::DnsEngine;
@@ -17,6 +19,7 @@ pub use build::{BuildError, Built};
 
 pub struct Runtime {
     built: Built,
+    recovery: Option<Arc<rbx_recovery::RecoveryEngine>>,
     shutdown: CancellationToken,
     tasks: parking_lot::Mutex<Vec<JoinHandle<()>>>,
 }
@@ -42,11 +45,40 @@ impl Runtime {
         let shutdown = CancellationToken::new();
         let mut tasks = Vec::new();
 
+        let recovery = build::recovery(config, &built)?;
+
         if let Some(server) = built.dns_server.clone() {
             let token = shutdown.clone();
+            let engine = recovery.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(e) = server.run(token).await {
-                    tracing::error!(error = %e, "dns server stopped");
+                // Supervised listener: a transient failure is reported to the recovery engine
+                // and the listener is rebuilt with bounded exponential backoff.
+                let mut attempt = 0u32;
+                loop {
+                    match server.clone().run(token.clone()).await {
+                        Ok(()) => break,
+                        Err(e) => {
+                            tracing::error!(error = %e, "dns server stopped");
+                            attempt += 1;
+                            if let Some(engine) = &engine {
+                                let outcome = engine
+                                    .report(
+                                        "dns-server",
+                                        rbx_recovery::FailureKind::DnsServerUnreachable,
+                                    )
+                                    .await;
+                                tracing::warn!(?outcome, "dns server recovery reported");
+                            }
+                            if token.is_cancelled() {
+                                break;
+                            }
+                            let delay = Duration::from_secs(1u64 << attempt.min(5));
+                            tokio::select! {
+                                _ = token.cancelled() => break,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                        }
+                    }
                 }
             }));
         }
@@ -74,6 +106,7 @@ impl Runtime {
 
         Ok(Arc::new(Self {
             built,
+            recovery,
             shutdown,
             tasks: parking_lot::Mutex::new(tasks),
         }))
@@ -101,6 +134,10 @@ impl Runtime {
 
     pub fn outbound_tags(&self) -> &[String] {
         &self.built.outbound_tags
+    }
+
+    pub fn recovery(&self) -> Option<&Arc<rbx_recovery::RecoveryEngine>> {
+        self.recovery.as_ref()
     }
 
     pub fn dns_server(&self) -> Option<&Arc<rbx_dns::server::DnsServer>> {

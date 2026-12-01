@@ -164,10 +164,9 @@ pub(crate) async fn handle(
                     return Err(e);
                 }
             };
-            let bnd = remote
-                .local_addr()
-                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-            reply(&mut stream, 0x00, SocksAddr::new_ip(bnd.ip(), bnd.port())).await?;
+            // The outbound may be a boxed framed stream (Shadowsocks, ...) with no local address
+            // accessor; SOCKS clients accept 0.0.0.0:0 meaning "unknown".
+            reply(&mut stream, 0x00, SocksAddr::unspecified_v4(0)).await?;
             relay(stream, remote).await?;
             Ok(())
         }
@@ -279,7 +278,10 @@ async fn reply(stream: &mut TcpStream, rep: u8, bnd: SocksAddr) -> Result<(), In
     Ok(())
 }
 
-async fn relay(mut client: TcpStream, mut remote: TcpStream) -> Result<(), InboundError> {
+async fn relay(
+    mut client: TcpStream,
+    mut remote: Box<dyn rbx_route::outbound::OutboundStream>,
+) -> Result<(), InboundError> {
     tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
     Ok(())
 }

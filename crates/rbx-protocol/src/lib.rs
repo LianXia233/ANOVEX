@@ -7,6 +7,7 @@
 pub mod inbound;
 pub mod outbound;
 pub mod outbound_clients;
+pub mod shadow;
 
 pub use inbound::direct::DirectInbound;
 pub use inbound::http::HttpInbound;

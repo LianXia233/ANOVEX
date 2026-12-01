@@ -118,6 +118,35 @@ impl Config {
                 InboundKind::Direct(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                 }
+                InboundKind::Shadowsocks(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if !matches!(
+                        o.method.as_str(),
+                        "aes-128-gcm" | "aes-256-gcm" | "chacha20-ietf-poly1305"
+                    ) {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].method", inbound.tag),
+                            format!(
+                                "shadowsocks method `{}` is not implemented \
+                                 (implemented: aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305)",
+                                o.method
+                            ),
+                        ));
+                    }
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}]", inbound.tag),
+                            "shadowsocks requires a password",
+                        ));
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Tun(o) => {
                     if o.interface_name.as_deref().unwrap_or("").is_empty() {
                         return Err(ConfigError::invalid(

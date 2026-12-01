@@ -20,7 +20,21 @@ pub enum InboundKind {
     Http(HttpInboundOptions),
     Mixed(MixedInboundOptions),
     Direct(DirectInboundOptions),
+    Shadowsocks(ShadowsocksInboundOptions),
     Tun(TunInboundOptions),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowsocksInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    pub method: String,
+    pub password: String,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -200,13 +214,14 @@ impl Inbound {
             "http" => InboundKind::Http(typed(&kind, opts)?),
             "mixed" => InboundKind::Mixed(typed(&kind, opts)?),
             "direct" => InboundKind::Direct(typed(&kind, opts)?),
+            "shadowsocks" => InboundKind::Shadowsocks(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, tun)"
                     ),
                 ))
             }
@@ -233,6 +248,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Direct(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Shadowsocks(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

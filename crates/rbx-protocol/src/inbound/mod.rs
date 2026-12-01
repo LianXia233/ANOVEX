@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub mod direct;
 pub mod http;
 pub mod mixed;
+pub mod shadow;
 pub mod socks;
 
 #[derive(Clone)]
@@ -86,7 +87,7 @@ pub async fn open_tcp(
     target: &SocksAddr,
     source: SocketAddr,
     network: &str,
-) -> Result<TcpStream, InboundError> {
+) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, InboundError> {
     let route_ctx = RouteContext {
         domain: target.domain(),
         dest: target.as_socket_addr(),
