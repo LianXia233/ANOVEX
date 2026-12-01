@@ -60,13 +60,13 @@
 
 ### 4.1 协议/传输
 - 传输层仅 `tcp`；`ws`/`httpupgrade`/`http`/`http2`/`grpc`/`quic` 在配置校验阶段显式返回 Unsupported（此前的静默忽略已修复）。
-- 未实现协议：hysteria、hysteria2、tuic（QUIC 栈）、shadowtls、ssh、tor、wireguard endpoint、TUN/redirect/tproxy 入站、REALITY/uTLS。
+- 未实现协议：hysteria、hysteria2、tuic、shadowtls、ssh、tor、wireguard endpoint、TUN/redirect/tproxy 入站、REALITY/uTLS。
 - Shadowsocks/Trojan/VLESS/VMess 的 UDP 数据面未实现（`Outbound::connect_udp` 仅 direct 可用；代理 UDP 需要先抽象 `Box<dyn OutboundUdp>` 并改造 SOCKS UDP 关联）。
 - Trojan/VLESS/VMess 仅 CONNECT/TCP；Trojan 非 CONNECT 返回 Unsupported，VLESS 非 TCP 命令返回 Unsupported。
 - VLESS `xtls-rprx-vision` 明确 Unsupported。
 
 ### 4.2 DNS
-- DoQ / DoH3 未实现（需 QUIC）。
+- DoQ / DoH3 未实现。
 - DNS 组无组级 strategy/detour；组缓存不落盘、未与预热联动。
 - 审计仅内存环，无应答体快照，未接入 API 全量暴露。
 - fakeip 与缓存无持久化；`dns.reverse_mapping` 仅配置层。
@@ -78,15 +78,9 @@
 - Clash API / v2ray API 未实现；REST API 仅上述 4 个端点，无连接列表、无流式事件、无鉴权刷新。
 - 恢复引擎除 FlushDnsCache 外的动作（SwitchDnsServer/SwitchOutbound/ResetConnectionPool/Reapply*/ReloadConfig）返回 "not wired"，未真实执行。
 - 配置热加载/文件监听未实现（仅一次性加载与 `check`）。
-- TUN 需要 CAP_NET_ADMIN 与 TUN 设备；当前云主机 euid=1234 非 root，只能 simulate。
+- TUN/redirect/tproxy 尚无数据面实现。
 
-## 5. 环境与运行约束
-
-- 开发/验证环境：Linux 云主机，非 root（euid=1234），有 `iptables`、无 `nft`，无 TUN 设备。
-- Rust 工具链通过 `PATH` 引入 `~/.cargo/bin`；cargo 使用 rsproxy.cn 镜像。
-- 因此 DNS 接管只做 simulate + 回滚验证；真实流量接管、TUN、QUIC 系协议无法在本机完成端到端验证。
-
-## 6. 关键实现约定（接手必读）
+## 5. 关键实现约定（接手必读）
 
 - TOML 表顺序：`[[inbounds.users]]` 之后的键都属于该 user；`tls` 等父级字段必须前置。
 - 所有代理出站返回 `Box<dyn rbx_route::outbound::OutboundStream>`；不要把 `AsyncRead + AsyncWrite` 拼进同一个 trait object。
@@ -97,7 +91,7 @@
 - 测试 cwd 为 crate 目录，证书路径写作 `tests/data/cert.pem`。
 - 不提交任何令牌；push 使用 `https://x-access-token:${GITHUB_TOKEN}@github.com/...` 临时 URL。
 
-## 7. 验收方式
+## 6. 验收方式
 
 ```bash
 cargo build --workspace
@@ -108,7 +102,7 @@ cargo fmt --all --check
 ./target/debug/rustbox takeover --simulate
 ```
 
-## 8. 建议的后续优先级（按依赖）
+## 7. 后续优先级（按依赖）
 
 1. UDP 抽象（`OutboundUdp` + SOCKS UDP 改造）→ Shadowsocks/Trojan/VLESS/VMess UDP。
 2. 传输层 WebSocket（RFC 6455）→ 接入 VLESS/Trojan/VMess 入站出站；之后 httpupgrade / HTTP2 / gRPC。
@@ -119,11 +113,11 @@ cargo fmt --all --check
 7. shadowtls / ssh / tor / wireguard / REALITY（需协议规范与相应 crypto）。
 8. Clash API 兼容层与连接级观测。
 
-## 9. 提交历史（里程碑）
+## 8. 提交历史（里程碑）
 
 `d9fad61` 初版核心 → `4a8cb29` recovery+takeover → `605f7f2` shadowsocks → `3ac27de` lru 修复 → `f899dfd` DNS 组 → `2dbc001` clippy 清零 → `13fc87a` VMess → `f01e9a1` Naive → `bdb87bf` AnyTLS → `a8660ad` REST API → `0093084` 文档修正 → `7917428` DoT → `4e0cef9` 文档 → `b25bbfc` DoH → `2baf421` 传输显式拒绝。
 
-## 10. 相关文档（仓库内相对路径）
+## 9. 相关文档（仓库内相对路径）
 
 - `README.md`、`ROADMAP.md`、`CHANGELOG.md`
 - `docs/FEATURE_MATRIX.md`、`docs/PROTOCOL_MATRIX.md`、`docs/LICENSE_NOTES.md`
