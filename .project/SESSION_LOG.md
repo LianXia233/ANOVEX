@@ -31,5 +31,10 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 新增 rbx-cli：run/check/convert/probe；examples/config.toml 可校验并实际启动
 - 测试：新增 probe 6 项、runtime e2e 5 项（含 socks 出站链路），全 workspace 62 项通过
 
+### 续 2
+- 新增 rbx-recovery：FailureKind→RecoveryAction 映射、指数/线性/固定退避、熔断+冷却、动作执行与验证、事件历史与统计；5 项测试
+- 新增 rbx-platform dns_takeover：权限/后端/冲突预检、resolv.conf 字节级备份、nft 与 iptables 规则生成、应用后验证、失败自动回滚、simulate 模式；5 项测试
+- CLI 新增 `rustbox takeover --simulate/--rollback`，simulate 实跑输出规则
+
 ### 下一步
-Shadowsocks AEAD 数据面；VMess/VLESS/Trojan；DoQ/DoH3；DNS 接管；Recovery Engine
+Shadowsocks AEAD 数据面；VMess/VLESS/Trojan；DoQ/DoH3；Recovery 接入 runtime；REST API

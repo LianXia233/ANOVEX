@@ -1,7 +1,7 @@
 # Quality Status
 
 - 编译：`cargo build --workspace` 通过（dev profile）
-- 测试：`cargo test --workspace` 通过，62 项；含 5 项端到端（socks 隧道、HTTP absolute-form、路由拒绝、mixed 双协议、socks 出站链路）
+- 测试：`cargo test --workspace` 通过，72 项；含 5 项端到端（socks 隧道、HTTP absolute-form、路由拒绝、mixed 双协议、socks 出站链路）
 - 实际运行：`cargo run -p rbx-cli -- run -c examples/config.toml` 成功启动 DNS 服务端 + 两个入站并输出 ready
 - Clippy：未跑 `-D warnings`（存在未使用依赖告警，需清理）
 - 格式：未跑 `cargo fmt --check`

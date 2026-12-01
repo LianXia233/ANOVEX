@@ -40,6 +40,19 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Manage the transactional DNS takeover (Linux).
+    Takeover {
+        #[arg(long, default_value_t = 5353)]
+        port: u16,
+        /// Print the firewall plan without touching the system.
+        #[arg(long)]
+        simulate: bool,
+        /// Restore the original resolver configuration.
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long, default_value = "/etc/resolv.conf")]
+        resolv_conf: PathBuf,
+    },
     /// Probe a target with the native test engine.
     Probe {
         /// host, host:port or a URL
@@ -73,6 +86,12 @@ fn main() -> Result<()> {
                 timeout,
                 json,
             } => probe(target, https, samples, timeout, json).await,
+            Command::Takeover {
+                port,
+                simulate,
+                rollback,
+                resolv_conf,
+            } => takeover(port, simulate, rollback, resolv_conf).await,
         }
     })
 }
@@ -130,6 +149,42 @@ fn convert(input: PathBuf, output: Option<PathBuf>) -> Result<()> {
         }
         None => print!("{}", result.toml),
     }
+    Ok(())
+}
+
+async fn takeover(port: u16, simulate: bool, rollback: bool, resolv_conf: PathBuf) -> Result<()> {
+    use rbx_platform::dns_takeover::{DnsTakeover, TakeoverConfig};
+    let mut cfg = TakeoverConfig::new(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    cfg.resolv_conf = resolv_conf;
+    let takeover = DnsTakeover::new(cfg);
+
+    if simulate {
+        let backend = takeover
+            .detect_backend()
+            .ok_or_else(|| anyhow::anyhow!("no firewall backend found"))?;
+        println!("backend: {backend:?}");
+        for command in takeover.plan(backend) {
+            println!("{} {}", command.program, command.args.join(" "));
+        }
+        return Ok(());
+    }
+
+    if rollback {
+        takeover
+            .rollback()
+            .await
+            .map_err(|e| anyhow::anyhow!("rollback failed: {e}"))?;
+        println!("original resolver restored");
+        return Ok(());
+    }
+
+    let report = takeover
+        .apply()
+        .await
+        .map_err(|e| anyhow::anyhow!("takeover failed: {e}"))?;
+    println!("takeover active via {backend:?}", backend = report.backend);
+    println!("  rules applied: {}", report.commands.len());
+    println!("  revert with: rustbox takeover --rollback");
     Ok(())
 }
 

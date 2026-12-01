@@ -66,8 +66,9 @@
 | 功能 | 参考 | 实现 |
 |---|---|---|
 | 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
-| Recovery Engine | 自研（sing-box 无统一恢复） | PLANNED |
+| Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
 | TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
-| nftables/iptables DNS 接管 | 自研 | PLANNED |
+| DNS 接管 CLI | 自研 | `rustbox takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
+| nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST/WS API | experimental/clash-api, v2ray-api | PLANNED |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

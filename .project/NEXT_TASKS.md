@@ -13,7 +13,9 @@
 - [ ] PROTO-003 VMess / VLESS / Trojan 出站（含 TLS/WS 传输）
 - [ ] DNS-021 DNS over QUIC（DoQ）与 DoH3
 - [ ] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
-- [ ] REC-001 Recovery Engine 状态机（退避/熔断/回滚/验证）
+- [x] REC-001 Recovery Engine（失败分类、退避、熔断、冷却、执行+验证、事件历史）
+- [ ] REC-002 把 Recovery 引擎接入 runtime：DNS/出站故障上报与动作执行器
+- [x] PLAT-001 Linux iptables/nftables DNS 接管（事务式 + 备份 + 回滚 + simulate）
 
 ## P2 - Medium
 - [ ] PROBE-004 历史记录与聚合统计（成功率、P50/P95、抖动）
