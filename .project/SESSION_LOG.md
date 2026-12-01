@@ -66,3 +66,7 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 ## 2026-12-02 DoT 服务端
 - `rbx-dns::server` 支持 DNS over TLS（独立 TLS 监听、长度帧复用 TCP 处理）；配置 `[dns.tls]` 与校验（需 tcp=true + listen_port）；e2e 用自签证书+本地 mock UDP 上游验证应答。
 - workspace 110 项测试通过，clippy 无 error。
+
+## 2026-12-02 DoH 服务端
+- `rbx-dns::doh`：RFC 8484 GET（base64url）/POST（application/dns-message），接入 DnsEngine 路由与审计；配置 `dns.doh_listen*`/`doh_path`，Runtime 同步绑定；e2e 覆盖 POST 与 GET。
+- workspace 112 项测试通过，clippy 无 error。

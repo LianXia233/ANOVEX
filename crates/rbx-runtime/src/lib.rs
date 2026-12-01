@@ -83,6 +83,36 @@ impl Runtime {
             }));
         }
 
+        if let Some(port) = config.dns.doh_listen_port {
+            let dns = built.dns.clone().ok_or_else(|| {
+                BuildError::Config("dns.doh_listen_port requires the DNS engine".into())
+            })?;
+            let listen = config
+                .dns
+                .doh_listen
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1".into());
+            let addr: std::net::SocketAddr = format!("{listen}:{port}").parse().map_err(|e| {
+                BuildError::Config(format!("dns.doh_listen `{listen}:{port}`: {e}"))
+            })?;
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| BuildError::Config(format!("dns.doh_listen: {e}")))?;
+            let path = config
+                .dns
+                .doh_path
+                .clone()
+                .unwrap_or_else(|| "/dns-query".into());
+            let token = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) =
+                    rbx_dns::doh::serve(listener, dns, "dns-in".into(), path, token).await
+                {
+                    tracing::error!(error = %e, "doh server stopped");
+                }
+            }));
+        }
+
         for inbound in &built.inbounds {
             let mut scoped = built.inbound_context.clone();
             scoped.tag = inbound.tag().to_string();

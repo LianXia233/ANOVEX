@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- DNS over HTTPS 服务端（RFC 8484 GET/POST）
 - DNS over TLS 服务端：`dns.tls` + 独立 TLS 监听，长度帧复用 TCP 处理路径，e2e 验证
 - REST API（axum）：/status、/dns/resolve、/dns/purge、/dns/audit，Bearer 鉴权，随 runtime 启停
 - AnyTLS 数据面（SHA-256 认证、会话帧、多流服务端、单流出站、e2e）

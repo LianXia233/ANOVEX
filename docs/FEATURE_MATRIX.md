@@ -29,7 +29,7 @@
 | local(mDNS/DHCP 等) | transport/local,mdns,dhcp | — | NOT_SUPPORTED | — | 平台相关 |
 | DNS 规则路由 | dns/router | router.rs | IMPLEMENTED | TESTED | 首条匹配 |
 | DNS 故障切换/健康 | dns/router + 自研 | engine.rs | IMPLEMENTED | TESTED | 3 次失败 5s 冷却 |
-| 内置 DNS 服务端 | dns/server? (inbound) | server.rs | IMPLEMENTED | TESTED（UDP/TCP/DoT + 并发上限） |
+| 内置 DNS 服务端 | dns/server + dns/doh | server.rs, doh.rs | IMPLEMENTED | TESTED（UDP/TCP/DoT/DoH） |
 | DNS 接管（系统 DNS/防火墙） | daemon/platform | — | PLANNED | — | rbx-platform |
 
 ## 协议

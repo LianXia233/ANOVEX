@@ -772,6 +772,19 @@ impl Config {
                 )?;
             }
         }
+        if let Some(port) = self.dns.doh_listen_port {
+            if port == 0 {
+                return Err(ConfigError::invalid(
+                    "dns.doh_listen_port",
+                    "must be greater than zero",
+                ));
+            }
+            if let Some(path) = &self.dns.doh_path {
+                if !path.starts_with('/') {
+                    return Err(ConfigError::invalid("dns.doh_path", "must start with `/`"));
+                }
+            }
+        }
         if let Some(port) = self.dns.listen_port {
             if port == 0 {
                 return Err(ConfigError::invalid(

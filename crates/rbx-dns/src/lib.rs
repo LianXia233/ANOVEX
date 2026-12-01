@@ -7,6 +7,7 @@
 pub mod audit;
 pub mod cache;
 pub mod client;
+pub mod doh;
 pub mod engine;
 pub mod fakeip;
 pub mod group;

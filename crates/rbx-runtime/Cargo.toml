@@ -30,3 +30,4 @@ serde_json.workspace = true
 
 [dev-dependencies]
 rbx-option.workspace = true
+base64.workspace = true

@@ -61,6 +61,13 @@ pub struct DnsOptions {
     /// Optional DNS-over-TLS: enabling this turns the TCP listener into DoT.
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
+    /// Optional DNS-over-HTTPS listener (RFC 8484).
+    #[serde(default)]
+    pub doh_listen: Option<String>,
+    #[serde(default)]
+    pub doh_listen_port: Option<u16>,
+    #[serde(default)]
+    pub doh_path: Option<String>,
 }
 
 fn default_true_dns() -> bool {
