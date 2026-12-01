@@ -118,6 +118,133 @@ impl Config {
                 InboundKind::Direct(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                 }
+                InboundKind::Vless(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.users.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "vless requires at least one user with a uuid",
+                        ));
+                    }
+                    for user in &o.users {
+                        if uuid::Uuid::parse_str(&user.uuid).is_err() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users", inbound.tag),
+                                format!("invalid vless uuid `{}`", user.uuid),
+                            ));
+                        }
+                        match user.flow.as_deref() {
+                            None | Some("") => {}
+                            Some("xtls-rprx-vision") => {
+                                return Err(ConfigError::unsupported(
+                                    format!("inbounds[{}].users.flow", inbound.tag),
+                                    "flow `xtls-rprx-vision` is not implemented yet",
+                                ))
+                            }
+                            Some(other) => {
+                                return Err(ConfigError::unsupported(
+                                    format!("inbounds[{}].users.flow", inbound.tag),
+                                    format!("unknown vless flow `{other}`"),
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(tls) = &o.tls {
+                        if tls.enabled {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
+                InboundKind::Vmess(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.users.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "vmess requires at least one user with a uuid",
+                        ));
+                    }
+                    for user in &o.users {
+                        if uuid::Uuid::parse_str(&user.uuid).is_err() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users", inbound.tag),
+                                format!("invalid vmess uuid `{}`", user.uuid),
+                            ));
+                        }
+                        if user.alter_id.unwrap_or(0) != 0 {
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].users.alter_id", inbound.tag),
+                                "legacy MD5 authentication (alter_id > 0) is not implemented",
+                            ));
+                        }
+                        match user.security.as_deref() {
+                            None | Some("") | Some("auto") | Some("aes-128-gcm") => {}
+                            Some(other) => {
+                                return Err(ConfigError::unsupported(
+                                    format!("inbounds[{}].users.security", inbound.tag),
+                                    format!("vmess security `{other}` is not implemented (aes-128-gcm only)"),
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(tls) = &o.tls {
+                        if tls.enabled {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
+                InboundKind::Trojan(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}]", inbound.tag),
+                            "trojan requires a password",
+                        ));
+                    }
+                    match &o.tls {
+                        Some(tls) if tls.enabled => {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "trojan requires tls enabled with certificate/key",
+                            ))
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Shadowsocks(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if !matches!(
@@ -242,6 +369,30 @@ impl Config {
                     validate_tls(o.tls.as_ref(), &outbound.tag)?;
                     validate_transport(o.transport.as_ref(), &outbound.tag)?;
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                    if o.alter_id.unwrap_or(0) != 0 {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].alter_id", outbound.tag),
+                            "legacy MD5 authentication (alter_id > 0) is not implemented",
+                        ));
+                    }
+                    if o.global_padding.unwrap_or(false) || o.authenticated_length.unwrap_or(false)
+                    {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            "vmess global padding / authenticated length are not implemented",
+                        ));
+                    }
+                    match o.security.as_deref() {
+                        None | Some("") | Some("auto") | Some("aes-128-gcm") => {}
+                        Some(other) => {
+                            return Err(ConfigError::unsupported(
+                                format!("outbounds[{}].security", outbound.tag),
+                                format!(
+                                "vmess security `{other}` is not implemented (aes-128-gcm only)"
+                            ),
+                            ))
+                        }
+                    }
                 }
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;

@@ -19,6 +19,7 @@ rbx-common.workspace = true
 rbx-option.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tokio-rustls.workspace = true
 futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -5,16 +5,20 @@
 | 类别 | 协议 | 配置类型化 | 数据面 | 状态 |
 |---|---|---|---|---|
 | 入站 | socks / http / mixed | 是 | TCP + UDP associate | IMPLEMENTED / TESTED |
-| 入站 | shadowsocks | 是 | 无 | PLANNED |
-| 入站 | vmess / vless / trojan | 是 | 无 | PLANNED |
+| 入站 | shadowsocks | 是 | AEAD（aes-128/256-gcm、chacha20-ietf-poly1305）TCP | IMPLEMENTED / TESTED |
+| 入站 | trojan | 是 | TLS + SHA-224 口令，CONNECT | IMPLEMENTED / TESTED |
+| 入站 | vless | 是 | TLS + UUID，CONNECT | IMPLEMENTED / TESTED |
+| 入站 | vmess | 是 | AEAD 认证 + aes-128-gcm 标准分块，TCP | IMPLEMENTED / TESTED |
 | 入站 | hysteria / hysteria2 / tuic | 是（配置） | 无 | PLANNED（依赖 QUIC） |
 | 入站 | anytls / naive / shadowtls / ssh | 是（配置） | 无 | PLANNED |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
 | 入站 | tun / redirect / tproxy | 是（配置） | 无 | NOT_SUPPORTED（平台权限） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
 | 出站 | socks / http | 是 | SOCKS5 / CONNECT 客户端 | IMPLEMENTED / TESTED（socks 链路） |
-| 出站 | shadowsocks | 是 | 无 | PLANNED |
-| 出站 | vmess / vless / trojan | 是 | 无 | PLANNED |
+| 出站 | shadowsocks | 是 | AEAD TCP（同上） | IMPLEMENTED / TESTED |
+| 出站 | trojan | 是 | TLS + 口令头 | IMPLEMENTED / TESTED |
+| 出站 | vless | 是 | TLS + UUID 头（vision 明确不支持） | IMPLEMENTED / TESTED |
+| 出站 | vmess | 是 | AEAD + aes-128-gcm，alter_id=0 | IMPLEMENTED / TESTED |
 | 出站 | selector / urltest / fallback / loadbalance | 是 | 手动/延迟/轮询 | IMPLEMENTED（fallback 仅手动） |
 | 出站 | wireguard (endpoint) / tor / ssh / shadowtls / anytls | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / http / http2 / grpc / quic / reality | 配置类型 | 无 | PLANNED |

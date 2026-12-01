@@ -113,6 +113,8 @@ pub enum BuildError {
     Route(String),
     #[error("probe error: {0}")]
     Probe(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
@@ -195,6 +197,82 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     opts.listen_port.unwrap_or(0),
                     SsKey::new(&opts.password, method),
                     std::time::Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Trojan(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .ok_or_else(|| BuildError::Config("trojan inbound requires tls".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let config = rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)
+                    .map_err(BuildError::Io)?;
+                Arc::new(rbx_protocol::inbound::trojan::TrojanInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    opts.password.clone(),
+                    Some(tokio_rustls::TlsAcceptor::from(config)),
+                    Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Vless(opts) => {
+                let mut users = Vec::with_capacity(opts.users.len());
+                for user in &opts.users {
+                    let uuid = rbx_protocol::vless::parse_uuid(&user.uuid)
+                        .map_err(|e| BuildError::Config(format!("vless uuid: {e}")))?;
+                    users.push(uuid);
+                }
+                let acceptor = match &opts.tls {
+                    Some(tls) if tls.enabled => {
+                        let cert_pem =
+                            read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                        let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                        let alpn = tls.alpn.clone().unwrap_or_default();
+                        let config =
+                            rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                        Some(tokio_rustls::TlsAcceptor::from(config))
+                    }
+                    _ => None,
+                };
+                Arc::new(rbx_protocol::inbound::vless::VlessInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    users,
+                    acceptor,
+                    Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Vmess(opts) => {
+                let mut users = Vec::with_capacity(opts.users.len());
+                for user in &opts.users {
+                    let uuid = rbx_protocol::vless::parse_uuid(&user.uuid)
+                        .map_err(|e| BuildError::Config(format!("vmess uuid: {e}")))?;
+                    users.push(uuid);
+                }
+                let acceptor = match &opts.tls {
+                    Some(tls) if tls.enabled => {
+                        let cert_pem =
+                            read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                        let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                        let alpn = tls.alpn.clone().unwrap_or_default();
+                        let config =
+                            rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                        Some(tokio_rustls::TlsAcceptor::from(config))
+                    }
+                    _ => None,
+                };
+                Arc::new(rbx_protocol::inbound::vmess::VmessInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    users,
+                    acceptor,
+                    Duration::from_secs(10),
                 ))
             }
             InboundKind::Tun(_) => return Err(BuildError::Unsupported(
@@ -346,6 +424,20 @@ fn build_dns(
     };
 
     Ok((Some(engine), dns_server))
+}
+
+/// Reads a PEM either from a file path or from inline text (sing-box accepts both).
+fn read_pem(path: Option<&str>, inline: Option<&[String]>) -> Result<String, BuildError> {
+    if let Some(path) = path {
+        return std::fs::read_to_string(path)
+            .map_err(|e| BuildError::Io(std::io::Error::other(format!("read {path}: {e}"))));
+    }
+    if let Some(lines) = inline {
+        return Ok(lines.join("\n"));
+    }
+    Err(BuildError::Config(
+        "missing certificate/key material".into(),
+    ))
 }
 
 fn transport_type(server: &DnsServerOption) -> String {
@@ -563,12 +655,64 @@ fn build_route(
                     method,
                 ))
             }
-            OutboundKind::Vmess(_) | OutboundKind::Vless(_) | OutboundKind::Trojan(_) => {
-                return Err(BuildError::Unsupported(format!(
-                    "outbound `{}` ({}): protocol data plane is not implemented yet",
-                    outbound.tag,
-                    outbound.outbound_type()
-                )));
+            OutboundKind::Trojan(opts) => {
+                let tls = opts.tls.as_ref();
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                Arc::new(rbx_protocol::trojan::TrojanOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    opts.password.clone(),
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::Vless(opts) => {
+                let uuid = rbx_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
+                    BuildError::Config(format!("outbound `{}` vless uuid: {e}", outbound.tag))
+                })?;
+                let tls = opts.tls.as_ref();
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                let vless = rbx_protocol::vless::VlessOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    uuid,
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                    opts.flow.as_deref(),
+                )
+                .map_err(BuildError::Unsupported)?;
+                Arc::new(vless)
+            }
+            OutboundKind::Vmess(opts) => {
+                let uuid = rbx_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
+                    BuildError::Config(format!("outbound `{}` vmess uuid: {e}", outbound.tag))
+                })?;
+                let tls = opts.tls.as_ref();
+                let tls_enabled = tls.map(|t| t.enabled).unwrap_or(false);
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                Arc::new(rbx_protocol::vmess::VmessOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    uuid,
+                    tls_enabled,
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
             }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)

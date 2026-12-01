@@ -1,0 +1,182 @@
+//! VMess inbound (AEAD authentication, standard chunked data), plain or TLS.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+use super::socks::listen_addr;
+use super::{open_tcp, Inbound, InboundContext, InboundError};
+use crate::vmess::{
+    encode_response_header, parse_header_len, parse_request, CMD_TCP, SEC_AES128_GCM,
+};
+
+pub struct VmessInbound {
+    tag: String,
+    listen: String,
+    port: u16,
+    users: HashSet<[u8; 16]>,
+    acceptor: Option<TlsAcceptor>,
+    handshake_timeout: Duration,
+}
+
+impl VmessInbound {
+    pub fn new(
+        tag: impl Into<String>,
+        listen: impl Into<String>,
+        port: u16,
+        users: impl IntoIterator<Item = [u8; 16]>,
+        acceptor: Option<TlsAcceptor>,
+        handshake_timeout: Duration,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            listen: listen.into(),
+            port,
+            users: users.into_iter().collect(),
+            acceptor,
+            handshake_timeout,
+        }
+    }
+}
+
+#[async_trait]
+impl Inbound for VmessInbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "vmess"
+    }
+
+    async fn start(
+        self: Arc<Self>,
+        ctx: Arc<InboundContext>,
+        shutdown: CancellationToken,
+    ) -> Result<(), InboundError> {
+        let addr: SocketAddr = listen_addr(&self.listen, self.port)?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|source| InboundError::Bind {
+                addr: addr.to_string(),
+                source,
+            })?;
+        tracing::info!(tag = %self.tag, %addr, "vmess inbound listening");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, peer)) = accepted else { continue };
+                        let ctx = ctx.clone();
+                        let me = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = me.handle(stream, peer, ctx).await {
+                                tracing::debug!(error = %e, %peer, "vmess connection ended");
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+impl VmessInbound {
+    async fn handle(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        ctx: Arc<InboundContext>,
+    ) -> Result<(), InboundError> {
+        let stream: Box<dyn rbx_route::outbound::OutboundStream> = match &self.acceptor {
+            Some(acceptor) => Box::new(
+                tokio::time::timeout(self.handshake_timeout, acceptor.accept(stream))
+                    .await
+                    .map_err(|_| InboundError::Protocol("vmess TLS handshake timed out".into()))?
+                    .map_err(|e| InboundError::Protocol(format!("vmess TLS: {e}")))?,
+            ),
+            None => Box::new(stream),
+        };
+        let mut stream = stream;
+
+        let mut prefix = vec![0u8; 42];
+        tokio::time::timeout(self.handshake_timeout, stream.read_exact(&mut prefix))
+            .await
+            .map_err(|_| InboundError::Protocol("vmess header timed out".into()))??;
+
+        let mut matched: Option<([u8; 16], u16)> = None;
+        for uuid in &self.users {
+            if let Ok(Some(len)) = parse_header_len(&prefix, uuid) {
+                matched = Some((*uuid, len));
+                break;
+            }
+        }
+        let (uuid, header_len) =
+            matched.ok_or_else(|| InboundError::Protocol("vmess unknown user".into()))?;
+        let total = 42 + header_len as usize + 16;
+        if total > prefix.len() {
+            let mut rest = vec![0u8; total - prefix.len()];
+            stream.read_exact(&mut rest).await?;
+            prefix.extend_from_slice(&rest);
+        }
+
+        let (header, consumed) = parse_request(&prefix, &uuid)
+            .map_err(|e| InboundError::Protocol(format!("vmess header: {e}")))?
+            .ok_or_else(|| InboundError::Protocol("vmess header incomplete".into()))?;
+        if consumed != prefix.len() {
+            return Err(InboundError::Protocol(
+                "vmess header length mismatch".into(),
+            ));
+        }
+        if header.command != CMD_TCP {
+            return Err(InboundError::Unsupported(format!(
+                "vmess command {} is not implemented (TCP only)",
+                header.command
+            )));
+        }
+        if header.security != SEC_AES128_GCM {
+            return Err(InboundError::Unsupported(format!(
+                "vmess security {} is not implemented (aes-128-gcm only)",
+                header.security
+            )));
+        }
+
+        let mut remote = open_tcp(&ctx, &header.target, peer, "tcp").await?;
+        let response = encode_response_header(&header.response_v, &header.key, &header.iv);
+        stream.write_all(&response).await?;
+        stream.flush().await?;
+
+        // `stream` is TLS or plain; re-split so both directions run the chunk codec.
+        let (read_half, write_half) = tokio::io::split(stream);
+        let key = resp_key(&header.key);
+        let iv = resp_iv(&header.iv);
+        let reader = crate::vmess::SplitChunkReader::new(read_half, header.key, header.iv);
+        let writer = crate::vmess::SplitChunkWriter::new(write_half, key, iv);
+        let mut vmess = crate::vmess::VmessStreamGeneric::new(reader, writer);
+        tokio::io::copy_bidirectional(&mut vmess, &mut remote).await?;
+        Ok(())
+    }
+}
+
+fn resp_key(req_key: &[u8; 16]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&Sha256::digest(req_key)[..16]);
+    out
+}
+
+fn resp_iv(req_iv: &[u8; 16]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&Sha256::digest(req_iv)[..16]);
+    out
+}

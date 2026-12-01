@@ -46,7 +46,11 @@
 | block 出站 | outbound/block | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
 | SOCKS5 出站 | outbound/socks | rbx-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
 | HTTP CONNECT 出站 | outbound/http | rbx-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
-| shadowsocks / vmess / vless / trojan / hysteria / tuic / anytls / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
+| shadowsocks（AEAD） | protocol/shadow.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| trojan（TLS） | protocol/trojan.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| vless（TLS，vision 显式拒绝） | protocol/vless.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| vmess（AEAD，alter_id=0） | protocol/vmess.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| hysteria / tuic / anytls / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
 
 ## 路由/代理组
 

@@ -19,6 +19,9 @@ pub mod http;
 pub mod mixed;
 pub mod shadow;
 pub mod socks;
+pub mod trojan;
+pub mod vless;
+pub mod vmess;
 
 #[derive(Clone)]
 pub struct InboundContext {

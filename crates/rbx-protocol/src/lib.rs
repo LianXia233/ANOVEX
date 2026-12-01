@@ -8,6 +8,10 @@ pub mod inbound;
 pub mod outbound;
 pub mod outbound_clients;
 pub mod shadow;
+pub mod tls_server;
+pub mod trojan;
+pub mod vless;
+pub mod vmess;
 
 pub use inbound::direct::DirectInbound;
 pub use inbound::http::HttpInbound;

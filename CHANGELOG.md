@@ -2,6 +2,9 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- VMess AEAD 数据面（EAuID/ALength/AHeader、aes-128-gcm 标准分块、入站/出站、e2e；alter_id>0 明确拒绝）
+- VLESS 数据面（UUID 头编解码、TLS 入站/出站、e2e；xtls-rprx-vision 显式不支持）
+- Trojan 数据面（SHA-224 口令头、TLS 入站/出站、e2e；仅 CONNECT）
 - DNS 分流组：[[dns.groups]] 组内并发择优、组独立缓存，规则/默认可直接引用组标签
 - 依赖安全：lru 升级至 0.16.4（修复 Dependabot #1/#2）
 - Shadowsocks AEAD 数据面（三种方法、帧读写、入站/出站、e2e）

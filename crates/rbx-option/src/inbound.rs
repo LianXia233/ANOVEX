@@ -21,7 +21,70 @@ pub enum InboundKind {
     Mixed(MixedInboundOptions),
     Direct(DirectInboundOptions),
     Shadowsocks(ShadowsocksInboundOptions),
+    Trojan(TrojanInboundOptions),
+    Vless(VlessInboundOptions),
+    Vmess(VmessInboundOptions),
     Tun(TunInboundOptions),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessUser {
+    pub uuid: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub users: Vec<VlessUser>,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmessUser {
+    pub uuid: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub alter_id: Option<u32>,
+    #[serde(default)]
+    pub security: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmessInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub users: Vec<VmessUser>,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrojanInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    pub password: String,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -215,13 +278,16 @@ impl Inbound {
             "mixed" => InboundKind::Mixed(typed(&kind, opts)?),
             "direct" => InboundKind::Direct(typed(&kind, opts)?),
             "shadowsocks" => InboundKind::Shadowsocks(typed(&kind, opts)?),
+            "trojan" => InboundKind::Trojan(typed(&kind, opts)?),
+            "vless" => InboundKind::Vless(typed(&kind, opts)?),
+            "vmess" => InboundKind::Vmess(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, tun)"
                     ),
                 ))
             }
@@ -248,6 +314,18 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Direct(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Vless(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Vmess(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Trojan(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),
