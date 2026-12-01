@@ -76,5 +76,5 @@
 | TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
 | DNS 接管 CLI | 自研 | `rustbox takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
-| REST API（status/dns resolve/purge/audit） | rbx-api | rbx-api | IMPLEMENTED | TESTED | experimental/clash-api, v2ray-api | PLANNED |
+| REST API（status/dns resolve/purge/audit） | rbx-api | rbx-api | IMPLEMENTED | TESTED（1 项集成） |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |
