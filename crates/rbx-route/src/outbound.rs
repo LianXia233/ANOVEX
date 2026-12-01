@@ -53,7 +53,7 @@ impl OutboundTarget {
     /// Resolves the target into a socket address, using the DNS engine when attached.
     pub async fn resolve(
         &self,
-        resolver: Option<&rbx_dns::engine::DnsEngine>,
+        resolver: Option<&std::sync::Arc<rbx_dns::engine::DnsEngine>>,
     ) -> Result<SocketAddr, OutboundError> {
         if let Some(addr) = self.addr {
             return Ok(addr);
@@ -63,6 +63,7 @@ impl OutboundTarget {
         })?;
         let ips = match resolver {
             Some(engine) => engine
+                .clone()
                 .resolve(
                     domain,
                     rbx_dns::router::Strategy::PreferIpv4,

@@ -36,5 +36,12 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 新增 rbx-platform dns_takeover：权限/后端/冲突预检、resolv.conf 字节级备份、nft 与 iptables 规则生成、应用后验证、失败自动回滚、simulate 模式；5 项测试
 - CLI 新增 `rustbox takeover --simulate/--rollback`，simulate 实跑输出规则
 
+### 续 3
+- 推送 GitHub 私有仓库 LianXia233/rustbox（原子推送，令牌仅环境变量）
+- 原生 Shadowsocks AEAD（aes-128/256-gcm、chacha20-ietf-poly1305）：EVP_BytesToKey + HKDF-SHA1、帧读写、入站/出站、e2e 测试
+- OutboundStream 装箱化，代理型出站可自持分帧
+- 新增 AtomDNS 参考分析（docs/reference-analysis/ATOMDNS_ANALYSIS.md）
+- DNS 增强：乐观缓存 + 后台刷新、查询审计环、上游成功率统计、spawn_prewarm
+
 ### 下一步
-Shadowsocks AEAD 数据面；VMess/VLESS/Trojan；DoQ/DoH3；Recovery 接入 runtime；REST API
+路由目标扩展 Group(tag) + 组独立缓存；TCP/DoH 连接复用；SRS 规则集；VMess/VLESS/Trojan

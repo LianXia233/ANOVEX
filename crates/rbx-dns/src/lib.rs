@@ -4,6 +4,7 @@
 //! transports (UDP/TCP/DoT/DoH), the cache with request coalescing, rule-based routing,
 //! the server side and FakeIP allocation. No external resolver is used as a backend.
 
+pub mod audit;
 pub mod cache;
 pub mod client;
 pub mod engine;

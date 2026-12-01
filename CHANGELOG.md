@@ -2,6 +2,8 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- Shadowsocks AEAD 数据面（三种方法、帧读写、入站/出站、e2e）
+- DNS 乐观缓存与后台刷新、查询审计、上游统计、预热任务
 - rbx-recovery 恢复引擎（退避/熔断/验证/历史）
 - rbx-platform 事务式 DNS 接管（nftables/iptables 规则生成、备份、验证、回滚、simulate）+ CLI takeover
 - rbx-probe 原生异步网络测试引擎（DNS/TCP/TLS/HTTP/ICMP 分阶段计时、优先级队列、单飞合并、历史统计）

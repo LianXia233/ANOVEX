@@ -117,6 +117,43 @@ impl DnsCache {
         Some(message)
     }
 
+    /// Read that tolerates expired entries: returns `(message, stale)` while still inside the
+    /// optimistic window, so the caller can answer immediately and refresh in the background.
+    pub fn get_optimistic(&self, key: &CacheKey, window: Duration) -> Option<(Message, bool)> {
+        let mut guard = self.inner.lock();
+        let now = Instant::now();
+        let entry = guard.peek(key)?.clone();
+        let age = now.duration_since(entry.inserted);
+        let fresh = age < entry.ttl;
+        if !fresh && age >= entry.ttl + window {
+            guard.pop(key);
+            self.expired.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut message = entry.message.clone();
+        message.header.id = 0;
+        for record in message
+            .answers
+            .iter_mut()
+            .chain(message.authorities.iter_mut())
+            .chain(message.additionals.iter_mut())
+        {
+            record.ttl = if fresh {
+                (entry.ttl.as_secs() as u32)
+                    .saturating_sub(age.as_secs() as u32)
+                    .min(record.ttl)
+            } else {
+                1
+            };
+        }
+        if fresh {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.expired.fetch_add(1, Ordering::Relaxed);
+        }
+        Some((message, !fresh))
+    }
+
     /// Inserts a response, applying negative caching rules for empty answers.
     pub fn insert(&self, key: CacheKey, mut message: Message) {
         let rcode = message.response_code();
@@ -270,5 +307,60 @@ mod tests {
         let key = CacheKey::from_query(&query).unwrap();
         cache.insert(key.clone(), m);
         assert!(cache.get(&key).is_none());
+    }
+}
+
+#[cfg(test)]
+mod optimistic_tests {
+    use super::*;
+    use crate::message::Message;
+    use crate::message::Record;
+    use crate::record::{RData, RecordType};
+
+    fn response(name: &str, ttl: u32) -> (Message, CacheKey) {
+        let key_name = Name::parse(name).unwrap();
+        let mut msg = Message::new_query(1, key_name.clone(), RecordType::A);
+        msg.answers.push(Record {
+            name: key_name,
+            rtype: RecordType::A,
+            class: 1,
+            ttl,
+            rdata: RData::A(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+        });
+        let key = CacheKey::from_query(&Message::new_query(
+            1,
+            Name::parse(name).unwrap(),
+            RecordType::A,
+        ))
+        .unwrap();
+        (msg, key)
+    }
+
+    #[test]
+    fn fresh_entry_is_not_stale() {
+        let cache = DnsCache::new(8, 1, 60);
+        let (msg, key) = response("a.example", 30);
+        cache.insert(key.clone(), msg);
+        let (_, stale) = cache
+            .get_optimistic(&key, Duration::from_secs(300))
+            .unwrap();
+        assert!(!stale);
+    }
+
+    #[test]
+    fn expired_entry_is_served_as_stale_inside_window_then_dropped() {
+        let cache = DnsCache::new(8, 1, 2);
+        let (msg, key) = response("b.example", 2);
+        cache.insert(key.clone(), msg);
+        // Force expiry without sleeping: replace with zero-age entry by clearing and inserting
+        // a message whose clamp yields the minimum TTL, then sleep past it.
+        std::thread::sleep(Duration::from_millis(2100));
+        let (served, stale) = cache
+            .get_optimistic(&key, Duration::from_secs(300))
+            .unwrap();
+        assert!(stale);
+        assert_eq!(served.answers[0].ttl, 1);
+        // Past the optimistic window the entry is gone.
+        assert!(cache.get_optimistic(&key, Duration::ZERO).is_none());
     }
 }

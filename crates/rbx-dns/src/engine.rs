@@ -49,6 +49,8 @@ impl Health {
 #[derive(Debug)]
 pub struct DnsEngine {
     config: DnsEngineConfig,
+    audit: Arc<crate::audit::AuditLog>,
+    optimistic_window: Duration,
     inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
     health: Mutex<HashMap<String, Health>>,
 }
@@ -56,6 +58,8 @@ pub struct DnsEngine {
 impl DnsEngine {
     pub fn new(config: DnsEngineConfig) -> Arc<Self> {
         Arc::new(Self {
+            audit: crate::audit::AuditLog::new(4096),
+            optimistic_window: Duration::from_secs(300),
             config,
             inflight: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
@@ -64,6 +68,51 @@ impl DnsEngine {
 
     pub fn router(&self) -> &Arc<DnsRouter> {
         &self.config.router
+    }
+
+    /// Optimistic cache window: expired entries are still served for this long while refreshing.
+    pub fn set_optimistic_window(&mut self, window: Duration) {
+        self.optimistic_window = window;
+    }
+
+    pub fn audit(&self) -> &Arc<crate::audit::AuditLog> {
+        &self.audit
+    }
+
+    /// Query log + per-upstream statistics, for the monitoring API.
+    pub fn audit_recent(&self, limit: usize) -> Vec<crate::audit::QueryRecord> {
+        self.audit.recent(limit)
+    }
+
+    pub fn upstream_stats(&self) -> Vec<(String, crate::audit::UpstreamStat)> {
+        self.audit.upstream_stats()
+    }
+
+    /// Re-resolves `domains` every `interval` so caches stay warm for hot names.
+    pub fn spawn_prewarm(
+        self: &Arc<Self>,
+        domains: Vec<String>,
+        interval: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        for domain in &domains {
+                            let meta = crate::router::DnsQueryMeta::default();
+                            if let Err(e) = engine.resolve(domain, crate::router::Strategy::PreferIpv4, &meta).await {
+                                tracing::debug!(%domain, error = %e, "prewarm resolve failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn cache(&self) -> Option<&Arc<DnsCache>> {
@@ -82,7 +131,7 @@ impl DnsEngine {
     }
 
     /// Always produces a DNS response suitable for sending back to the client.
-    pub async fn handle(&self, query: &Message, meta: &DnsQueryMeta<'_>) -> Message {
+    pub async fn handle(self: &Arc<Self>, query: &Message, meta: &DnsQueryMeta<'_>) -> Message {
         if !query.header.is_response() && query.header.opcode() != 0 {
             return Message::response_for(query, ResponseCode::NOTIMP);
         }
@@ -107,10 +156,11 @@ impl DnsEngine {
     }
 
     pub async fn query(
-        &self,
+        self: &Arc<Self>,
         query: &Message,
         meta: &DnsQueryMeta<'_>,
     ) -> Result<Message, DnsError> {
+        let started = std::time::Instant::now();
         let question = query
             .question()
             .cloned()
@@ -120,6 +170,69 @@ impl DnsEngine {
             .dns_queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let target = self.config.router.route(query, meta);
+        let target_tag = match &target {
+            DnsTarget::Server(tag) => tag.clone(),
+            DnsTarget::Reject => "reject".to_string(),
+            DnsTarget::FakeIp => "fakeip".to_string(),
+            DnsTarget::Hosts => "hosts".to_string(),
+        };
+        let key = CacheKey::from_query(query);
+        if let (Some(cache), Some(key)) = (&self.config.cache, &key) {
+            if !matches!(target, DnsTarget::Reject) {
+                if let Some((mut cached, stale)) = cache.get_optimistic(key, self.optimistic_window)
+                {
+                    cached.header.id = query.header.id;
+                    let rcode = cached.response_code().code();
+                    if stale {
+                        // Serve the stale answer now and refresh it in the background.
+                        let me = self.clone();
+                        let q = query.clone();
+                        let tag = target_tag.clone();
+                        tokio::spawn(async move {
+                            let _ = me.query_upstream(&tag, &q).await;
+                        });
+                    }
+                    self.audit.record(crate::audit::QueryRecord {
+                        name: question.name.to_string(),
+                        qtype: question.qtype.code(),
+                        upstream: target_tag,
+                        rcode: rcode as i16,
+                        latency_ms: 0,
+                        cache_hit: true,
+                        stale,
+                        failure: false,
+                        at_unix_ms: crate::audit::now_ms_public(),
+                    });
+                    return Ok(cached);
+                }
+            }
+        }
+        let outcome = self.dispatch(query, &question, target, meta).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.audit.record(crate::audit::QueryRecord {
+            name: question.name.to_string(),
+            qtype: question.qtype.code(),
+            upstream: target_tag,
+            rcode: outcome
+                .as_ref()
+                .map(|r| r.response_code().code() as i16)
+                .unwrap_or(-1),
+            latency_ms,
+            cache_hit: false,
+            stale: false,
+            failure: outcome.is_err(),
+            at_unix_ms: crate::audit::now_ms_public(),
+        });
+        outcome
+    }
+
+    async fn dispatch(
+        &self,
+        query: &Message,
+        question: &crate::message::Question,
+        target: DnsTarget,
+        _meta: &DnsQueryMeta<'_>,
+    ) -> Result<Message, DnsError> {
         match target {
             DnsTarget::Reject => {
                 let mut response = Message::response_for(query, ResponseCode::REFUSED);
@@ -347,7 +460,7 @@ impl DnsEngine {
 
     /// Resolves a domain to addresses following the configured strategy.
     pub async fn resolve(
-        &self,
+        self: &Arc<Self>,
         domain: &str,
         strategy: Strategy,
         meta: &DnsQueryMeta<'_>,

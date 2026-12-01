@@ -75,7 +75,7 @@ impl Outbound for DirectOutbound {
         &self,
         target: &OutboundTarget,
     ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, OutboundError> {
-        let addr = self.apply_override(target.resolve(self.dns.as_deref()).await?);
+        let addr = self.apply_override(target.resolve(self.dns.as_ref()).await?);
         if self.bind_interface.is_some() {
             tracing::debug!(interface = ?self.bind_interface, "bind_interface is not applied yet (needs SO_BINDTODEVICE); dialing normally");
         }
@@ -83,7 +83,7 @@ impl Outbound for DirectOutbound {
     }
 
     async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
-        let addr = self.apply_override(target.resolve(self.dns.as_deref()).await?);
+        let addr = self.apply_override(target.resolve(self.dns.as_ref()).await?);
         let bind = match addr {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),

@@ -5,12 +5,12 @@
 - 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai；本地只读副本 `/tmp/sing-box-ref`，1235 个 Go 文件、约 201708 行）
 - 技术栈：Rust stable 1.100.1 / Tokio 1.x / TOML / async-trait / rustls / hickory-free 自研 DNS 报文层
 - 当前阶段：Phase 3-6 前半（网络基础 + 探针引擎 + DNS 引擎 + 基础协议数据面）
-- 总体完成度：约 38%（按功能矩阵加权：配置系统与匹配引擎基本成型，DNS 引擎报文/传输/缓存/路由/服务端已实现并通过单测；协议、探针、恢复、平台接管、API、CLI 未实现）
+- 总体完成度：约 42%（按功能矩阵加权：配置系统与匹配引擎基本成型，DNS 引擎报文/传输/缓存/路由/服务端已实现并通过单测；协议、探针、恢复、平台接管、API、CLI 未实现）
 - 当前架构：Cargo workspace，12 个 crate（rbx-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：main（仓库尚未有提交，见 SESSION_LOG）
 - 最新提交：无
 - 当前编译状态：`cargo build --workspace` 通过
-- 当前测试状态：`cargo test --workspace` 通过，72 项（common 9 + option 9 + match 12 + dns 21 + probe 6 + runtime e2e 5 + recovery 5 + platform 5）
+- 当前测试状态：`cargo test --workspace` 通过，76 项（common 9 + option 9 + match 12 + dns 25 + probe 6 + runtime 8 + recovery 5 + platform 5 + protocol 1）
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer trait + DirectDialer（rbx-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、校验（约 900 行语义校验）、热加载 diff、sing-box JSON→TOML 转换（rbx-option）
