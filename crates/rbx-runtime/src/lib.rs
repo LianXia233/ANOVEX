@@ -93,6 +93,29 @@ impl Runtime {
                 .map_err(|e| BuildError::Inbound(e.to_string()))?;
         }
 
+        if config.experimental.api.enabled {
+            let listen = config.experimental.api.listen.clone();
+            let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
+                BuildError::Config(format!("experimental.api.listen `{listen}`: {e}"))
+            })?;
+            let state = Arc::new(rbx_api::ApiState {
+                dns: built.dns.clone(),
+                inbound_tags: built.inbound_tags.clone(),
+                outbound_tags: built.outbound_tags.clone(),
+                started: std::time::Instant::now(),
+                secret: config.experimental.api.secret.clone(),
+            });
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| BuildError::Config(format!("experimental.api.listen: {e}")))?;
+            let token = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = rbx_api::serve(listener, state, token).await {
+                    tracing::error!(error = %e, "rest api stopped");
+                }
+            }));
+        }
+
         if let Some(group) = &built.urltest_refresh {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }

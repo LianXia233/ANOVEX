@@ -58,3 +58,7 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 ## 2026-12-02 AnyTLS 落地
 - `protocol/anytls.rs` + `inbound/anytls.rs`：SHA-256 认证、padding0、settings/SYNACK/PSH/FIN/heartbeat 帧、服务端多流分发、客户端单流会话、TLS e2e。
 - workspace 107 项测试通过，clippy 无 error。
+
+## 2026-12-02 REST API 落地
+- `rbx-api`：axum 路由 status/dns resolve/purge/audit，Bearer secret，Runtime 同步绑定监听并在 shutdown 时优雅退出；集成测试覆盖 401/200 与字段。
+- workspace 108 项测试通过，clippy 无 error。

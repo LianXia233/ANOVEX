@@ -470,9 +470,7 @@ mod tests {
         let hash = password_hash("secret");
         assert_eq!(hash.len(), 32);
         assert_ne!(hash, password_hash("other"));
-        assert_eq!(
-            hash[0], 0x2b
-        );
+        assert_eq!(hash[0], 0x2b);
     }
 
     #[test]

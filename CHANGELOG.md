@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- REST API（axum）：/status、/dns/resolve、/dns/purge、/dns/audit，Bearer 鉴权，随 runtime 启停
 - AnyTLS 数据面（SHA-256 认证、会话帧、多流服务端、单流出站、e2e）
 - Naive 数据面（HTTP/2 CONNECT over TLS、Basic 认证、入站/出站、e2e）
 - VMess AEAD 数据面（EAuID/ALength/AHeader、aes-128-gcm 标准分块、入站/出站、e2e；alter_id>0 明确拒绝）
