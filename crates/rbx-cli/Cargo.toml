@@ -19,7 +19,6 @@ rbx-protocol.workspace = true
 rbx-probe.workspace = true
 rbx-recovery.workspace = true
 rbx-platform.workspace = true
-rbx-api.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

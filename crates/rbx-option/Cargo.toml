@@ -6,12 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rbx-common.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 url.workspace = true

@@ -10,18 +10,13 @@ use crate::fakeip::FakeIpPool;
 use crate::hosts::Hosts;
 use crate::message::Message;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
+    #[default]
     PreferIpv4,
     PreferIpv6,
     Ipv4Only,
     Ipv6Only,
-}
-
-impl Default for Strategy {
-    fn default() -> Self {
-        Strategy::PreferIpv4
-    }
 }
 
 impl Strategy {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundKind {

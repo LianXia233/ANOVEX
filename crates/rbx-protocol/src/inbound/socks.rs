@@ -20,6 +20,7 @@ pub struct SocksInbound {
     listen: String,
     port: u16,
     users: Vec<(String, String)>,
+    #[allow(dead_code)] // negotiated UDP idle timeout: reserved for association expiry
     udp_timeout: Duration,
 }
 
@@ -29,6 +30,7 @@ impl SocksInbound {
         listen: impl Into<String>,
         port: u16,
         users: Vec<(String, String)>,
+        #[allow(dead_code)] // negotiated UDP idle timeout: reserved for association expiry
         udp_timeout: Duration,
     ) -> Self {
         Self {

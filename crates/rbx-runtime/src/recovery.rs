@@ -82,7 +82,7 @@ impl RecoveryHandler for RuntimeHandler {
                 .dns
                 .as_ref()
                 .and_then(|dns| dns.cache())
-                .is_some_and(|cache| cache.len() == 0),
+                .is_some_and(|cache| cache.is_empty()),
             _ => false,
         }
     }

@@ -893,13 +893,14 @@ fn validate_transport(transport: Option<&TransportOptions>, tag: &str) -> Result
             ))
         }
     }
-    if ty == TRANSPORT_WS || ty == TRANSPORT_HTTPUPGRADE {
-        if transport.path.as_deref().unwrap_or("").is_empty() && ty == TRANSPORT_HTTPUPGRADE {
-            return Err(ConfigError::invalid(
-                format!("outbounds[{tag}].transport"),
-                "httpupgrade requires `path`",
-            ));
-        }
+    if (ty == TRANSPORT_WS || ty == TRANSPORT_HTTPUPGRADE)
+        && transport.path.as_deref().unwrap_or("").is_empty()
+        && ty == TRANSPORT_HTTPUPGRADE
+    {
+        return Err(ConfigError::invalid(
+            format!("outbounds[{tag}].transport"),
+            "httpupgrade requires `path`",
+        ));
     }
     Ok(())
 }
@@ -1125,7 +1126,7 @@ fn validate_rule(
         }
         if action == "route" && rule.outbound.is_none() {
             return Err(ConfigError::invalid(
-                format!("{context}"),
+                context.to_string(),
                 "action `route` requires `outbound`",
             ));
         }
@@ -1186,7 +1187,7 @@ fn validate_common_rule(rule: &Rule, context: &str, dns: bool) -> Result<(), Con
     }
     if rule.network_is_expensive || rule.network_is_constrained {
         return Err(ConfigError::unsupported(
-            format!("{context}"),
+            context.to_string(),
             "network cost/constraint matching requires platform APIs not available in this build",
         ));
     }

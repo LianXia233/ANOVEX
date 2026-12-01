@@ -10,7 +10,7 @@ use rbx_common::dial::Dialer;
 use rbx_dns::engine::DnsEngine;
 use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 pub struct Socks5Outbound {
     tag: String,

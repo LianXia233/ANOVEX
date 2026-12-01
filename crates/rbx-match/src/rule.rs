@@ -294,7 +294,7 @@ fn compile_matcher(
             ));
         }
         let mut children = Vec::with_capacity(nested.len());
-        for (i, child) in nested.iter().enumerate() {
+        for child in nested.iter() {
             children.push(compile_matcher(child, kind, store)?);
         }
         return Ok(match mode {

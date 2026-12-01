@@ -150,15 +150,21 @@ mod tests {
     #[test]
     fn logical_rules() {
         let store = RuleSetTable::new();
-        let mut sub1 = Rule::default();
-        sub1.domain_suffix = Some(vec!["example.com".into()]);
-        let mut sub2 = Rule::default();
-        sub2.port = Some(vec![443]);
-        let mut logical = Rule::default();
-        logical.rule_type = "logical".into();
-        logical.mode = Some("and".into());
-        logical.rules = Some(vec![sub1, sub2]);
-        logical.action = Some("reject".into());
+        let sub1 = Rule {
+            domain_suffix: Some(vec!["example.com".into()]),
+            ..Rule::default()
+        };
+        let sub2 = Rule {
+            port: Some(vec![443]),
+            ..Rule::default()
+        };
+        let logical = Rule {
+            rule_type: "logical".into(),
+            mode: Some("and".into()),
+            rules: Some(vec![sub1, sub2]),
+            action: Some("reject".into()),
+            ..Rule::default()
+        };
         let compiled = compile_rule(&logical, RuleKind::Route, 0, &store).unwrap();
         let mut c = MatchContext {
             domain: Some("a.example.com"),
@@ -173,10 +179,12 @@ mod tests {
     #[test]
     fn zone_suffix_rule_compiles() {
         let store = RuleSetTable::new();
-        let mut rule = Rule::default();
-        rule.domain_suffix = Some(vec![".ads.net".into()]);
-        rule.outbound = Some("block".into());
-        rule.action = Some("route".into());
+        let rule = Rule {
+            domain_suffix: Some(vec![".ads.net".into()]),
+            outbound: Some("block".into()),
+            action: Some("route".into()),
+            ..Rule::default()
+        };
         let compiled = compile_rule(&rule, RuleKind::Route, 0, &store).unwrap();
         assert!(compiled.matches(&ctx("x.ads.net", &store)));
         assert!(!compiled.matches(&ctx("ads.net.evil.com", &store)));

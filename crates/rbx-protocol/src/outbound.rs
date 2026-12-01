@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use rbx_common::net::dial_tcp;
 use rbx_dns::engine::DnsEngine;
 use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 
 pub struct DirectOutbound {
     tag: String,

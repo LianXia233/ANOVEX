@@ -59,7 +59,7 @@ impl Header {
     }
 
     pub fn rcode_low(&self) -> ResponseCode {
-        ResponseCode::from_code((self.flags & 0x0F) as u16)
+        ResponseCode::from_code(self.flags & 0x0F)
     }
 
     pub fn set_rcode_low(&mut self, code: ResponseCode) {

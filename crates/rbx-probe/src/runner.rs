@@ -135,7 +135,7 @@ pub async fn run_once(engine: &ProbeEngine, req: &ProbeRequest, seq: u16) -> Att
                 Ok(Ok(mut tls_stream)) => {
                     timings.tls_ms = Some(ms(tls_started.elapsed()));
                     match http_check(req, &mut tls_stream, deadline).await {
-                        Ok((status, ttfb, total, body)) => {
+                        Ok((status, ttfb, total, _body)) => {
                             timings.ttfb_ms = Some(ms(ttfb));
                             let elapsed = started.elapsed();
                             return Attempt {
@@ -242,7 +242,7 @@ async fn run_icmp(
     let target_ip = match &req.target {
         Target::Ip(ip) => *ip,
         Target::Socket(s) => s.ip(),
-        Target::Host(host) => match resolve(engine, req).await {
+        Target::Host(_host) => match resolve(engine, req).await {
             Ok((ips, _)) => match ips.first() {
                 Some(ip) => *ip,
                 None => return Attempt::failure("no address resolved", started.elapsed()),

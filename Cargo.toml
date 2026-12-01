@@ -18,10 +18,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
 license = "GPL-3.0-or-later"
-authors = ["rustbox contributors"]
-repository = "https://github.com/rustbox/rustbox"
 
 [workspace.dependencies]
 rbx-common = { path = "crates/rbx-common" }
@@ -34,7 +31,6 @@ rbx-protocol = { path = "crates/rbx-protocol" }
 rbx-probe = { path = "crates/rbx-probe" }
 rbx-recovery = { path = "crates/rbx-recovery" }
 rbx-platform = { path = "crates/rbx-platform" }
-rbx-api = { path = "crates/rbx-api" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -49,9 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt",
 anyhow = "1"
 thiserror = "2"
 rand = "0.8"
-uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
-sha2 = "0.10"
 hmac = "0.12"
 sha1 = "0.10"
 md-5 = "0.10"
@@ -71,9 +65,7 @@ socket2 = { version = "0.5", features = ["all"] }
 parking_lot = "0.12"
 ipnet = "2"
 regex = "1"
-percent-encoding = "2"
 url = "2"
-hex = "0.4"
 
 [profile.release]
 opt-level = 3

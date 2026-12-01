@@ -42,8 +42,7 @@ where
 
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 512];
-    let mut ttfb = None;
-    loop {
+    let ttfb = loop {
         let n = stream
             .read(&mut buf)
             .await
@@ -55,14 +54,13 @@ where
         }
         head.extend_from_slice(&buf[..n]);
         if let Some(pos) = find_headers_end(&head) {
-            ttfb = Some(started.elapsed());
             head.truncate(pos);
-            break;
+            break started.elapsed();
         }
         if head.len() > 64 * 1024 {
             return Err(crate::ProbeError::Http("response headers too large".into()));
         }
-    }
+    };
 
     let status = parse_status(&head)?;
     let mut body_bytes = 0usize;
@@ -83,7 +81,7 @@ where
     }
     Ok(HttpOutcome {
         status,
-        ttfb: ttfb.unwrap_or_else(|| started.elapsed()),
+        ttfb,
         total: started.elapsed(),
         body_bytes,
     })

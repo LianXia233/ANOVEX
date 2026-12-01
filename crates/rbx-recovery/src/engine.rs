@@ -70,25 +70,13 @@ pub enum RecoveryOutcome {
     Exhausted { attempts: u32, message: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ComponentState {
     attempts: u32,
     failed_recoveries: u32,
     breaker_until: Option<Instant>,
     next_attempt: Option<Instant>,
     last_action: Option<RecoveryAction>,
-}
-
-impl Default for ComponentState {
-    fn default() -> Self {
-        Self {
-            attempts: 0,
-            failed_recoveries: 0,
-            breaker_until: None,
-            next_attempt: None,
-            last_action: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]

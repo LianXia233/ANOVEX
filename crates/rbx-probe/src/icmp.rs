@@ -39,6 +39,10 @@ pub async fn ping(
 
     let request = echo_request(seq);
     let started = Instant::now();
+    // `with_interest` is deprecated for I/O-safety reasons, but this function owns the socket
+    // for its whole lifetime and never exposes it to third-party code, so the unsound edge case
+    // cannot occur here. Revisit when tokio's `register_with_interest` is available in our MSRV.
+    #[allow(deprecated)]
     let fd = AsyncFd::with_interest(socket, Interest::READABLE | Interest::WRITABLE)?;
 
     let mut guard = fd.writable().await?;

@@ -8,7 +8,7 @@ use rbx_common::addr::SocksAddr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use super::{open_tcp, peer_of, Inbound, InboundContext, InboundError};
+use super::{open_tcp, Inbound, InboundContext, InboundError};
 
 pub struct DirectInbound {
     tag: String,

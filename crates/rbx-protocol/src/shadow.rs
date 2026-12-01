@@ -424,7 +424,7 @@ impl SsStream {
     }
 
     /// Server handshake: read the first frame, which carries the requested destination.
-    pub async fn accept(mut stream: TcpStream, key: SsKey) -> io::Result<(Self, SocksAddr)> {
+    pub async fn accept(stream: TcpStream, key: SsKey) -> io::Result<(Self, SocksAddr)> {
         use tokio::io::AsyncReadExt;
         let mut this = Self::from_stream(stream, key);
         let mut buf = vec![0u8; 259];

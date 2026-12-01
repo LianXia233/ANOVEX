@@ -220,11 +220,13 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
     })
 }
 
+type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
+
 fn build_dns(
     opts: &DnsOptions,
     rule_sets: Arc<RuleSetTable>,
     counters: Arc<Counters>,
-) -> Result<(Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>), BuildError> {
+) -> Result<DnsBuild, BuildError> {
     if opts.servers.is_empty() && opts.rules.is_empty() {
         return Ok((None, None));
     }
@@ -503,12 +505,14 @@ fn build_probe(config: &Config, counters: Arc<Counters>) -> Result<Arc<ProbeEngi
     Ok(engine)
 }
 
+type RouteBuild = (Vec<Arc<dyn Outbound>>, Arc<Router>, Vec<String>);
+
 fn build_route(
     config: &Config,
     rule_sets: Arc<RuleSetTable>,
     probe: &Arc<ProbeEngine>,
     urltest_refresh: &mut Option<Arc<RefreshHandle>>,
-) -> Result<(Vec<Arc<dyn Outbound>>, Arc<Router>, Vec<String>), BuildError> {
+) -> Result<RouteBuild, BuildError> {
     let registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
     let mut simple: Vec<Arc<dyn Outbound>> = Vec::new();
     let mut all: Vec<Arc<dyn Outbound>> = Vec::new();

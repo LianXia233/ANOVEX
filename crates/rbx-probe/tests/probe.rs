@@ -56,9 +56,11 @@ async fn http_server(body: &'static str, delay: Duration) -> (u16, tokio::task::
 }
 
 fn engine() -> std::sync::Arc<ProbeEngine> {
-    let mut config = ProbeConfig::default();
-    config.concurrency = 8;
-    config.timeout = Duration::from_secs(2);
+    let config = ProbeConfig {
+        concurrency: 8,
+        timeout: Duration::from_secs(2),
+        ..ProbeConfig::default()
+    };
     ProbeEngine::new(config).unwrap()
 }
 

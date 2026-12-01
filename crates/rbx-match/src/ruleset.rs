@@ -290,7 +290,7 @@ impl RuleSetLoader {
         match set_type {
             RULESET_INLINE => {
                 let rules = opt.rules.as_deref().unwrap_or_default();
-                return crate::compile_rule_set(tag, rules, RuleSetLoader::empty_store());
+                crate::compile_rule_set(tag, rules, RuleSetLoader::empty_store())
             }
             RULESET_LOCAL => {
                 let path = opt.path.as_ref().ok_or_else(|| RuleSetError::Invalid {

@@ -30,9 +30,7 @@ pub struct FakeIpPool {
 
 impl FakeIpPool {
     pub fn new(inet4_range: Option<&str>, inet6_range: Option<&str>) -> Result<Arc<Self>, String> {
-        let (v4_start, v4_size) = match inet4_range.unwrap_or("198.18.0.0/15") {
-            range => parse_v4_range(range)?,
-        };
+        let (v4_start, v4_size) = parse_v4_range(inet4_range.unwrap_or("198.18.0.0/15"))?;
         let v6 = inet6_range.map(parse_v6_range).transpose()?;
         Ok(Arc::new(Self {
             v4_start,

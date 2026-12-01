@@ -38,11 +38,7 @@ pub struct UpstreamStat {
 
 impl UpstreamStat {
     pub fn avg_latency_ms(&self) -> u64 {
-        if self.queries == 0 {
-            0
-        } else {
-            self.total_latency_ms / self.queries
-        }
+        self.total_latency_ms.checked_div(self.queries).unwrap_or(0)
     }
 
     pub fn success_ratio(&self) -> f64 {
@@ -130,7 +126,7 @@ impl AuditLog {
     pub fn upstream_stats(&self) -> Vec<(String, UpstreamStat)> {
         let stats = self.upstreams.lock();
         let mut rows: Vec<_> = stats.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        rows.sort_by(|a, b| b.1.queries.cmp(&a.1.queries));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.1.queries));
         rows
     }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use rbx_probe::{ProbeEngine, ProbeRequest};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
 use crate::outbound::{Outbound, OutboundError, OutboundKind, OutboundRegistry, OutboundTarget};

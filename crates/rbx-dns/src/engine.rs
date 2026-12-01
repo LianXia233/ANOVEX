@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use rbx_common::stats::Counters;
 
 use crate::cache::{CacheKey, CacheStats, DnsCache};
-use crate::client::{DnsError, Exchange};
+use crate::client::DnsError;
 use crate::message::{Message, Question, Record, ResponseCode};
 use crate::name::Name;
 use crate::record::{RData, RecordType};
@@ -239,9 +239,9 @@ impl DnsEngine {
                 response.answers.clear();
                 Ok(response)
             }
-            DnsTarget::FakeIp => Ok(self.fakeip_response(query, &question)),
+            DnsTarget::FakeIp => Ok(self.fakeip_response(query, question)),
             DnsTarget::Hosts => {
-                if let Some(response) = self.hosts_response(query, &question) {
+                if let Some(response) = self.hosts_response(query, question) {
                     return Ok(response);
                 }
                 // Hosts miss: fall back to the first configured upstream.
@@ -513,7 +513,7 @@ impl DnsEngine {
         };
         ips.dedup();
         if ips.is_empty() {
-            return Err(last_error.unwrap_or_else(|| DnsError::Rcode(ResponseCode::NXDOMAIN)));
+            return Err(last_error.unwrap_or(DnsError::Rcode(ResponseCode::NXDOMAIN)));
         }
         Ok(ips)
     }

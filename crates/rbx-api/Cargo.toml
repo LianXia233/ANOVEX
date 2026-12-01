@@ -6,11 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rbx-common.workspace = true
 rbx-option.workspace = true
-rbx-dns.workspace = true
-rbx-probe.workspace = true
-rbx-recovery.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
