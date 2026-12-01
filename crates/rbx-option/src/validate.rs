@@ -751,6 +751,27 @@ impl Config {
         if let Some(strategy) = &self.dns.strategy {
             validate_strategy(strategy, "dns.strategy")?;
         }
+        if let Some(tls) = &self.dns.tls {
+            if tls.enabled {
+                if !self.dns.tcp {
+                    return Err(ConfigError::invalid(
+                        "dns.tcp",
+                        "DNS over TLS needs dns.tcp = true",
+                    ));
+                }
+                if self.dns.listen_port.is_none() {
+                    return Err(ConfigError::invalid(
+                        "dns.listen_port",
+                        "DNS over TLS needs dns.listen_port",
+                    ));
+                }
+                require_inbound_certificate(
+                    tls.certificate_path.as_deref(),
+                    tls.key_path.as_deref(),
+                    "dns",
+                )?;
+            }
+        }
         if let Some(port) = self.dns.listen_port {
             if port == 0 {
                 return Err(ConfigError::invalid(

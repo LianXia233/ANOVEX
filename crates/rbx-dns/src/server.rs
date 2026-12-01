@@ -41,11 +41,29 @@ impl Default for DnsServerConfig {
 pub struct DnsServer {
     engine: Arc<DnsEngine>,
     config: DnsServerConfig,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
 }
 
 impl DnsServer {
     pub fn new(engine: Arc<DnsEngine>, config: DnsServerConfig) -> Arc<Self> {
-        Arc::new(Self { engine, config })
+        Arc::new(Self {
+            engine,
+            config,
+            acceptor: None,
+        })
+    }
+
+    /// Enables DNS-over-TLS on the TCP listener (`udp` stays independent).
+    pub fn with_tls(
+        engine: Arc<DnsEngine>,
+        config: DnsServerConfig,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            config,
+            acceptor: Some(acceptor),
+        })
     }
 
     /// Runs both listeners until `shutdown` is cancelled.
@@ -65,7 +83,14 @@ impl DnsServer {
                 async move { server.serve_udp(udp, token).await },
             ));
         }
-        if self.config.tcp {
+        if self.config.tcp && self.acceptor.is_some() {
+            let listener = TcpListener::bind(addr).await?;
+            let server = Arc::clone(&self);
+            let token = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                server.serve_dot(listener, token).await
+            }));
+        } else if self.config.tcp {
             let listener = TcpListener::bind(addr).await?;
             let server = Arc::clone(&self);
             let token = shutdown.clone();
@@ -83,6 +108,7 @@ impl DnsServer {
             listen = %addr,
             udp = self.config.udp,
             tcp = self.config.tcp,
+            tls = self.acceptor.is_some(),
             "DNS server started"
         );
         let mut result = Ok(());
@@ -192,12 +218,66 @@ impl DnsServer {
         }
     }
 
-    async fn handle_tcp_connection(
-        &self,
-        mut stream: TcpStream,
-        peer: SocketAddr,
+    async fn serve_dot(
+        self: Arc<Self>,
+        listener: TcpListener,
+        shutdown: CancellationToken,
     ) -> io::Result<()> {
+        let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency));
+        let acceptor = self
+            .acceptor
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "DNS TLS not configured"))?;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if is_fatal(&e) { return Err(e); }
+                            tracing::debug!(error = %e, "DNS DoT accept error");
+                            continue;
+                        }
+                    };
+                    let permit = match Arc::clone(&semaphore).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => return Ok(()),
+                    };
+                    let server = Arc::clone(&self);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let tls = match acceptor.accept(stream).await {
+                            Ok(tls) => tls,
+                            Err(e) => {
+                                tracing::debug!(peer = %peer, error = %e, "DNS DoT handshake error");
+                                return;
+                            }
+                        };
+                        if let Err(e) = server.handle_dns_stream(tls, peer, "tls").await {
+                            tracing::debug!(peer = %peer, error = %e, "DNS DoT connection error");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    async fn handle_tcp_connection(&self, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
         let _ = stream.set_nodelay(true);
+        self.handle_dns_stream(stream, peer, "tcp").await
+    }
+
+    async fn handle_dns_stream<S>(
+        &self,
+        mut stream: S,
+        peer: SocketAddr,
+        network: &'static str,
+    ) -> io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let idle = self.config.tcp_idle_timeout;
         loop {
             let mut len_buf = [0u8; 2];
@@ -227,7 +307,7 @@ impl DnsServer {
                 source_ip: Some(peer.ip()),
                 source_port: Some(peer.port()),
                 inbound: Some(self.config.inbound_tag.as_str()),
-                network: Some("tcp"),
+                network: Some(network),
                 query_type: query.question().map(|q| q.qtype.code()),
             };
             let response = self.engine.handle(&query, &meta).await;

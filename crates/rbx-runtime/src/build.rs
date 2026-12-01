@@ -456,16 +456,28 @@ fn build_dns(
                 .parse()
                 .map_err(|_| BuildError::Config("dns.listen must be an IP address".into()))?;
             let addr = SocksAddr::new_ip(ip, port);
-            Some(DnsServer::new(
-                Arc::clone(&engine),
-                DnsServerConfig {
-                    listen: addr,
-                    inbound_tag: "dns-in".into(),
-                    udp: opts.udp,
-                    tcp: opts.tcp,
-                    ..Default::default()
-                },
-            ))
+            let config = DnsServerConfig {
+                listen: addr,
+                inbound_tag: "dns-in".into(),
+                udp: opts.udp,
+                tcp: opts.tcp,
+                ..Default::default()
+            };
+            let acceptor = match &opts.tls {
+                Some(tls) if tls.enabled => {
+                    let cert_pem =
+                        read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                    let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                    let alpn = tls.alpn.clone().unwrap_or_default();
+                    let cfg = rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                    Some(tokio_rustls::TlsAcceptor::from(cfg))
+                }
+                _ => None,
+            };
+            Some(match acceptor {
+                Some(acceptor) => DnsServer::with_tls(Arc::clone(&engine), config, acceptor),
+                None => DnsServer::new(Arc::clone(&engine), config),
+            })
         }
         None => None,
     };

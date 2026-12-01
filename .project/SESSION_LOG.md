@@ -62,3 +62,7 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 ## 2026-12-02 REST API 落地
 - `rbx-api`：axum 路由 status/dns resolve/purge/audit，Bearer secret，Runtime 同步绑定监听并在 shutdown 时优雅退出；集成测试覆盖 401/200 与字段。
 - workspace 108 项测试通过，clippy 无 error。
+
+## 2026-12-02 DoT 服务端
+- `rbx-dns::server` 支持 DNS over TLS（独立 TLS 监听、长度帧复用 TCP 处理）；配置 `[dns.tls]` 与校验（需 tcp=true + listen_port）；e2e 用自签证书+本地 mock UDP 上游验证应答。
+- workspace 110 项测试通过，clippy 无 error。

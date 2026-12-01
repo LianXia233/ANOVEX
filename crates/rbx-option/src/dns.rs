@@ -58,6 +58,9 @@ pub struct DnsOptions {
     pub udp: bool,
     #[serde(default = "default_true_dns")]
     pub tcp: bool,
+    /// Optional DNS-over-TLS: enabling this turns the TCP listener into DoT.
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
 }
 
 fn default_true_dns() -> bool {
