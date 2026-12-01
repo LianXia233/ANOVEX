@@ -301,6 +301,27 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     Duration::from_secs(10),
                 ))
             }
+            InboundKind::AnyTls(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| BuildError::Config("anytls inbound requires TLS".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let config = rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                Arc::new(rbx_protocol::inbound::anytls::AnyTlsInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    opts.password.clone(),
+                    acceptor,
+                    Duration::from_secs(10),
+                ))
+            }
             InboundKind::Tun(_) => return Err(BuildError::Unsupported(
                 "tun inbound needs CAP_NET_ADMIN and a TUN device; not implemented on this host"
                     .into(),
@@ -755,6 +776,27 @@ fn build_route(
                     outbound.tag.clone(),
                     parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
                     opts.username.clone(),
+                    opts.password.clone(),
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::AnyTls(opts) => {
+                let tls = opts.tls.as_ref();
+                if !tls.map(|t| t.enabled).unwrap_or(false) {
+                    return Err(BuildError::Config(format!(
+                        "outbound `{}`: anytls requires TLS",
+                        outbound.tag
+                    )));
+                }
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                Arc::new(rbx_protocol::anytls::AnyTlsOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
                     opts.password.clone(),
                     server_name,
                     insecure,

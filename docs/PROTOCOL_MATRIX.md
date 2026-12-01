@@ -11,7 +11,8 @@
 | 入站 | vmess | 是 | AEAD 认证 + aes-128-gcm 标准分块，TCP | IMPLEMENTED / TESTED |
 | 入站 | hysteria / hysteria2 / tuic | 是（配置） | 无 | PLANNED（依赖 QUIC） |
 | 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
-| 入站 | anytls / shadowtls / ssh | 是（配置） | 无 | PLANNED |
+| 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
+| 入站 | shadowtls / ssh | 是（配置） | 无 | PLANNED |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
 | 入站 | tun / redirect / tproxy | 是（配置） | 无 | NOT_SUPPORTED（平台权限） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
@@ -22,7 +23,8 @@
 | 出站 | vmess | 是 | AEAD + aes-128-gcm，alter_id=0 | IMPLEMENTED / TESTED |
 | 出站 | selector / urltest / fallback / loadbalance | 是 | 手动/延迟/轮询 | IMPLEMENTED（fallback 仅手动） |
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
-| 出站 | wireguard (endpoint) / tor / ssh / shadowtls / anytls | 部分 | 无 | PLANNED |
+| 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
+| 出站 | wireguard (endpoint) / tor / ssh / shadowtls | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / http / http2 / grpc / quic / reality | 配置类型 | 无 | PLANNED |
 | 已移除（参考项目不再支持） | shadowsocksr、wireguard outbound、dns outbound | — | — | NOT_SUPPORTED（对齐参考） |
 

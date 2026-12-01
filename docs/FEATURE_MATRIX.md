@@ -51,7 +51,8 @@
 | vless（TLS，vision 显式拒绝） | protocol/vless.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | vmess（AEAD，alter_id=0） | protocol/vmess.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| hysteria / tuic / anytls / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
+| anytls（TLS + 多路复用） | protocol/anytls.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
 
 ## 路由/代理组
 

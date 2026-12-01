@@ -4,6 +4,7 @@
 //! direct and block outbounds are implemented natively on Tokio. Protocols that are only typed
 //! at the configuration layer currently return an explicit error instead of pretending to work.
 
+pub mod anytls;
 pub mod inbound;
 pub mod naive;
 pub mod outbound;

@@ -10,7 +10,7 @@
 - 当前分支：main（仓库尚未有提交，见 SESSION_LOG）
 - 最新提交：无
 - 当前编译状态：`cargo build --workspace` 通过
-- 当前测试状态：`cargo test --workspace` 通过，101 项（common 9 + option 9 + match 12 + dns 27 + probe 6 + protocol 9 + runtime 19 + recovery 5 + platform 5 + cli 等）
+- 当前测试状态：`cargo test --workspace` 通过，107 项（common 9 + option 9 + match 12 + dns 27 + probe 6 + protocol 10 + runtime 23 + recovery 5 + platform 5 + cli 等）
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer trait + DirectDialer（rbx-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、校验（约 900 行语义校验）、热加载 diff、sing-box JSON→TOML 转换（rbx-option）

@@ -54,3 +54,7 @@ crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
 ## 2026-12-02 Naive 落地
 - `crates/rbx-protocol/src/naive.rs` + `inbound/naive.rs`：h2 客户端/服务端、CONNECT、Basic 认证、双向桥接；TOML `type="naive"`（TLS 强制）、校验、runtime 装配、TLS e2e。
 - workspace 101 项测试通过，clippy 无 error。
+
+## 2026-12-02 AnyTLS 落地
+- `protocol/anytls.rs` + `inbound/anytls.rs`：SHA-256 认证、padding0、settings/SYNACK/PSH/FIN/heartbeat 帧、服务端多流分发、客户端单流会话、TLS e2e。
+- workspace 107 项测试通过，clippy 无 error。

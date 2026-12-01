@@ -25,6 +25,7 @@ pub enum InboundKind {
     Vless(VlessInboundOptions),
     Vmess(VmessInboundOptions),
     Naive(NaiveInboundOptions),
+    AnyTls(AnyTlsInboundOptions),
     Tun(TunInboundOptions),
 }
 
@@ -67,6 +68,19 @@ pub struct NaiveInboundOptions {
     pub listen_port: Option<u16>,
     #[serde(default)]
     pub users: Vec<NaiveUser>,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnyTlsInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub password: String,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
 }
@@ -303,13 +317,14 @@ impl Inbound {
             "vless" => InboundKind::Vless(typed(&kind, opts)?),
             "vmess" => InboundKind::Vmess(typed(&kind, opts)?),
             "naive" => InboundKind::Naive(typed(&kind, opts)?),
+            "anytls" => InboundKind::AnyTls(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, tun)"
                     ),
                 ))
             }
@@ -348,6 +363,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Naive(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::AnyTls(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),
