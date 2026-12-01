@@ -1,0 +1,16 @@
+[package]
+name = "rbx-recovery"
+description = "Fault detection, backoff, circuit breaker and recovery actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rbx-common.workspace = true
+rbx-option.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true

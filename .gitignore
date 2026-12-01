@@ -1,0 +1,4 @@
+/target
+.tmp-tool-results/
+*.log
+.DS_Store

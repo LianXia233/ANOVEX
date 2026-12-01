@@ -1,0 +1,14 @@
+# Changelog
+
+## [0.1.0] - 2026-12-02（开发中，未发布）
+### Added
+- rbx-probe 原生异步网络测试引擎（DNS/TCP/TLS/HTTP/ICMP 分阶段计时、优先级队列、单飞合并、历史统计）
+- rbx-route 路由引擎与 selector/urltest/loadbalance 代理组
+- rbx-protocol SOCKS5（含 UDP associate）/HTTP/mixed/direct 入站，direct/block/SOCKS5/HTTP 出站
+- rbx-runtime 组件装配与优雅退出，rbx-cli（run/check/convert/probe）
+- 端到端测试：socks 隧道、HTTP 转发、规则拒绝、mixed 分流、socks 出站链路
+- Cargo workspace（12 crate）与持久化研发状态系统
+- rbx-common：SocksAddr、consts、net、bufpool、stats、Dialer/DirectDialer
+- rbx-option：TOML 配置全量类型化解析 + 语义校验 + 热加载 diff + JSON→TOML 转换
+- rbx-match：域名/IP/端口匹配、规则编译、规则集加载与缓存
+- rbx-dns：DNS 报文编解码、LRU/负缓存、单飞合并、UDP/TCP/DoT/DoH 客户端、hosts、fakeip、路由、引擎、UDP/TCP 服务端

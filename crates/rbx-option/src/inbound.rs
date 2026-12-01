@@ -1,0 +1,252 @@
+//! Inbound option schema and typed parsing (type-specific tables are validated strictly).
+
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+use crate::duration::DurationValue;
+use crate::tls::InboundTlsOptions;
+use crate::ConfigError;
+
+#[derive(Debug, Clone)]
+pub struct Inbound {
+    pub tag: String,
+    pub kind: InboundKind,
+    pub raw: Table,
+}
+
+#[derive(Debug, Clone)]
+pub enum InboundKind {
+    Socks(SocksInboundOptions),
+    Http(HttpInboundOptions),
+    Mixed(MixedInboundOptions),
+    Direct(DirectInboundOptions),
+    Tun(TunInboundOptions),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocksInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    #[serde(default)]
+    pub tcp_multi_path: bool,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub users: Vec<AuthUser>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    #[serde(default)]
+    pub tcp_multi_path: bool,
+    #[serde(default)]
+    pub users: Vec<AuthUser>,
+    #[serde(default)]
+    pub tls: Option<InboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixedInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    #[serde(default)]
+    pub tcp_multi_path: bool,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub users: Vec<AuthUser>,
+    #[serde(default)]
+    pub tls: Option<InboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub override_address: Option<String>,
+    #[serde(default)]
+    pub override_port: Option<u16>,
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunInboundOptions {
+    #[serde(default)]
+    pub interface_name: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub address: Option<Vec<String>>,
+    #[serde(default)]
+    pub inet4_address: Option<String>,
+    #[serde(default)]
+    pub inet6_address: Option<String>,
+    #[serde(default)]
+    pub auto_route: bool,
+    #[serde(default)]
+    pub strict_route: bool,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default)]
+    pub auto_redirect: bool,
+    #[serde(default)]
+    pub endpoint_independent_nat: bool,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub sniff_override_destination: bool,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+    #[serde(default)]
+    pub include_interface: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_interface: Option<Vec<String>>,
+    #[serde(default)]
+    pub include_uid: Option<Vec<u32>>,
+    #[serde(default)]
+    pub exclude_uid: Option<Vec<u32>>,
+    #[serde(default)]
+    pub route_address: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude_route_address: Option<Vec<String>>,
+    #[serde(default)]
+    pub platform: Option<Table>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthUser {
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+impl Inbound {
+    pub fn parse(table: Table) -> Result<Self, ConfigError> {
+        let tag = table
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let kind = table
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ConfigError::invalid(format!("inbounds[{tag}]"), "missing `type`"))?
+            .to_string();
+
+        let mut opts = table.clone();
+        opts.remove("tag");
+        opts.remove("type");
+
+        let kind = match kind.as_str() {
+            "socks" => InboundKind::Socks(typed(&kind, opts)?),
+            "http" => InboundKind::Http(typed(&kind, opts)?),
+            "mixed" => InboundKind::Mixed(typed(&kind, opts)?),
+            "direct" => InboundKind::Direct(typed(&kind, opts)?),
+            "tun" => InboundKind::Tun(typed(&kind, opts)?),
+            other => {
+                return Err(ConfigError::unsupported(
+                    format!("inbounds[{tag}]"),
+                    format!(
+                        "inbound type `{other}` is not implemented in this build \
+                         (implemented: socks, http, mixed, direct, tun)"
+                    ),
+                ))
+            }
+        };
+        Ok(Inbound {
+            tag,
+            kind,
+            raw: table,
+        })
+    }
+
+    pub fn listen_addr(&self) -> Option<(&str, u16)> {
+        match &self.kind {
+            InboundKind::Socks(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Http(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Mixed(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Direct(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Tun(_) => None,
+        }
+    }
+
+    pub fn to_table(&self) -> Table {
+        self.raw.clone()
+    }
+}
+
+fn typed<T: serde::de::DeserializeOwned>(kind: &str, table: Table) -> Result<T, ConfigError> {
+    let value = toml::Value::Table(table);
+    T::deserialize(value)
+        .map_err(|e| ConfigError::invalid(format!("inbound `{kind}`"), e.to_string()))
+}

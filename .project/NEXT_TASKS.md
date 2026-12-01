@@ -1,0 +1,26 @@
+# Next Tasks
+
+## P0 - Critical
+- [x] PROBE-001 探针引擎骨架（分阶段计时、Semaphore、取消、优先级队列、单飞合并、历史统计）
+- [x] RT-001 rbx-runtime：装配 DNS/探针/路由/入站，启动即绑定，Ctrl-C 优雅退出
+- [ ] CFG-001 配置热加载实际生效路径（当前只有 diff，无应用/回滚）
+
+## P1 - High
+- [ ] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（连续采样，RTT 与 HTTP 延迟严格分离）
+- [ ] PROBE-003 HTTP 下载/上传吞吐测试
+- [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
+- [ ] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站
+- [ ] PROTO-003 VMess / VLESS / Trojan 出站（含 TLS/WS 传输）
+- [ ] DNS-021 DNS over QUIC（DoQ）与 DoH3
+- [ ] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
+- [ ] REC-001 Recovery Engine 状态机（退避/熔断/回滚/验证）
+
+## P2 - Medium
+- [ ] PROBE-004 历史记录与聚合统计（成功率、P50/P95、抖动）
+- [ ] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 缓存策略
+- [ ] MATCH-001 规则集 SRS(binary) 格式解析
+- [ ] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
+
+## P3 - Low
+- [ ] 文档补全：docs/* 架构图与协议兼容性说明
+- [ ] benches：DNS 缓存、规则匹配、探针并发调度

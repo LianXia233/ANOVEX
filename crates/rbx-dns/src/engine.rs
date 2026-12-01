@@ -1,0 +1,407 @@
+//! DNS engine: request pipeline (hosts → rules → FakeIP/reject/upstream), cache with
+//! request coalescing, retry with failover and server health tracking.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio::sync::broadcast;
+
+use rbx_common::stats::Counters;
+
+use crate::cache::{CacheKey, CacheStats, DnsCache};
+use crate::client::{DnsError, Exchange};
+use crate::message::{Message, Question, Record, ResponseCode};
+use crate::name::Name;
+use crate::record::{RData, RecordType};
+use crate::router::{DnsQueryMeta, DnsRouter, DnsTarget, Strategy};
+
+const MAX_INFLIGHT_WAITERS: usize = 16;
+const FAILURE_THRESHOLD: u32 = 3;
+const COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct DnsEngineConfig {
+    pub router: Arc<DnsRouter>,
+    pub cache: Option<Arc<DnsCache>>,
+    pub timeout: Duration,
+    pub retries: usize,
+    pub counters: Arc<Counters>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Health {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl Health {
+    fn available(&self) -> bool {
+        match self.cooldown_until {
+            Some(until) => Instant::now() >= until,
+            None => true,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DnsEngine {
+    config: DnsEngineConfig,
+    inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
+    health: Mutex<HashMap<String, Health>>,
+}
+
+impl DnsEngine {
+    pub fn new(config: DnsEngineConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            inflight: Mutex::new(HashMap::new()),
+            health: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn router(&self) -> &Arc<DnsRouter> {
+        &self.config.router
+    }
+
+    pub fn cache(&self) -> Option<&Arc<DnsCache>> {
+        self.config.cache.as_ref()
+    }
+
+    pub fn cache_stats(&self) -> Option<CacheStats> {
+        self.config.cache.as_ref().map(|c| c.stats())
+    }
+
+    pub fn purge_cache(&self) -> usize {
+        match &self.config.cache {
+            Some(cache) => cache.purge_expired(),
+            None => 0,
+        }
+    }
+
+    /// Always produces a DNS response suitable for sending back to the client.
+    pub async fn handle(&self, query: &Message, meta: &DnsQueryMeta<'_>) -> Message {
+        if !query.header.is_response() && query.header.opcode() != 0 {
+            return Message::response_for(query, ResponseCode::NOTIMP);
+        }
+        let Some(question) = query.question() else {
+            return Message::response_for(query, ResponseCode::FORMERR);
+        };
+        if question.qclass != 1 && question.qclass != 255 {
+            return Message::response_for(query, ResponseCode::NOTIMP);
+        }
+        let mut response = match self.query(query, meta).await {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::debug!(error = %e, question = %question.name, "DNS query failed");
+                Message::response_for(query, ResponseCode::SERVFAIL)
+            }
+        };
+        response.header.id = query.header.id;
+        if query.edns().is_some() && response.edns().is_none() {
+            response.set_edns(1232, query.dnssec_ok());
+        }
+        response
+    }
+
+    pub async fn query(
+        &self,
+        query: &Message,
+        meta: &DnsQueryMeta<'_>,
+    ) -> Result<Message, DnsError> {
+        let question = query
+            .question()
+            .cloned()
+            .ok_or_else(|| DnsError::Protocol("query has no question".into()))?;
+        self.config
+            .counters
+            .dns_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let target = self.config.router.route(query, meta);
+        match target {
+            DnsTarget::Reject => {
+                let mut response = Message::response_for(query, ResponseCode::REFUSED);
+                response.answers.clear();
+                Ok(response)
+            }
+            DnsTarget::FakeIp => Ok(self.fakeip_response(query, &question)),
+            DnsTarget::Hosts => {
+                if let Some(response) = self.hosts_response(query, &question) {
+                    return Ok(response);
+                }
+                // Hosts miss: fall back to the first configured upstream.
+                match self.fallback_server() {
+                    Some(tag) => self.query_upstream(&tag, query).await,
+                    None => Err(DnsError::NoServer(
+                        "hosts miss and no upstream configured".into(),
+                    )),
+                }
+            }
+            DnsTarget::Server(tag) => self.query_upstream(&tag, query).await,
+        }
+    }
+
+    fn fallback_server(&self) -> Option<String> {
+        let mut tags = self.config.router.server_tags();
+        tags.sort();
+        tags.first().cloned()
+    }
+
+    async fn query_upstream(&self, tag: &str, query: &Message) -> Result<Message, DnsError> {
+        let key = CacheKey::from_query(query);
+        if let (Some(cache), Some(key)) = (&self.config.cache, &key) {
+            if let Some(mut cached) = cache.get(key) {
+                cached.header.id = query.header.id;
+                return Ok(cached);
+            }
+        }
+        let result = match &key {
+            Some(key) => self.coalesced(key, query, tag).await,
+            None => self.exchange_with_failover(tag, query).await,
+        };
+        let mut response = result?;
+        response.header.id = query.header.id;
+        Ok(response)
+    }
+
+    /// Ensures only one upstream request per cache key is in flight; concurrent callers wait.
+    async fn coalesced(
+        &self,
+        key: &CacheKey,
+        query: &Message,
+        tag: &str,
+    ) -> Result<Message, DnsError> {
+        let waiter = {
+            let mut inflight = self.inflight.lock();
+            match inflight.get(key) {
+                Some(tx) => Some(tx.subscribe()),
+                None => {
+                    let (tx, _) = broadcast::channel(MAX_INFLIGHT_WAITERS);
+                    inflight.insert(key.clone(), tx);
+                    None
+                }
+            }
+        };
+        if let Some(mut rx) = waiter {
+            return match rx.recv().await {
+                Ok(result) => result,
+                Err(_) => Err(DnsError::NoServer("upstream request was cancelled".into())),
+            };
+        }
+
+        let result = self.exchange_with_failover(tag, query).await;
+        if let Ok(response) = &result {
+            if let Some(cache) = &self.config.cache {
+                cache.insert(key.clone(), response.clone());
+            }
+        }
+        // Wake all followers, then drop the entry.
+        if let Some(tx) = self.inflight.lock().remove(key) {
+            let _ = tx.send(result.clone());
+        }
+        result
+    }
+
+    async fn exchange_with_failover(
+        &self,
+        preferred: &str,
+        query: &Message,
+    ) -> Result<Message, DnsError> {
+        let mut candidates = vec![preferred.to_string()];
+        for tag in self.config.router.server_tags() {
+            if tag != preferred {
+                candidates.push(tag);
+            }
+        }
+        let mut last_error = None;
+        let attempts = self.config.retries.max(1) + 1;
+        for attempt in 0..attempts {
+            for tag in &candidates {
+                if !self.server_available(tag) {
+                    continue;
+                }
+                let Some(server) = self.config.router.server(tag) else {
+                    continue;
+                };
+                match server.exchange(query).await {
+                    Ok(response) => {
+                        if !response.response_code().is_success()
+                            && !response.response_code().is_nxdomain()
+                        {
+                            self.record_failure(tag);
+                            last_error = Some(DnsError::Rcode(response.response_code()));
+                            continue;
+                        }
+                        self.record_success(tag);
+                        return Ok(response);
+                    }
+                    Err(e) => {
+                        tracing::debug!(server = tag, attempt, error = %e, "upstream DNS failed");
+                        self.record_failure(tag);
+                        last_error = Some(e);
+                    }
+                }
+            }
+            if attempt + 1 < attempts {
+                tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| DnsError::NoServer("no healthy upstream".into())))
+    }
+
+    fn server_available(&self, tag: &str) -> bool {
+        self.health
+            .lock()
+            .get(tag)
+            .map(|h| h.available())
+            .unwrap_or(true)
+    }
+
+    fn record_failure(&self, tag: &str) {
+        let mut health = self.health.lock();
+        let entry = health.entry(tag.to_string()).or_default();
+        entry.consecutive_failures += 1;
+        if entry.consecutive_failures >= FAILURE_THRESHOLD {
+            entry.cooldown_until = Some(Instant::now() + COOLDOWN);
+            entry.consecutive_failures = 0;
+            tracing::warn!(
+                server = tag,
+                "DNS upstream entering cooldown after repeated failures"
+            );
+        }
+    }
+
+    fn record_success(&self, tag: &str) {
+        let mut health = self.health.lock();
+        let entry = health.entry(tag.to_string()).or_default();
+        entry.consecutive_failures = 0;
+        entry.cooldown_until = None;
+    }
+
+    pub fn server_health(&self) -> Vec<(String, u32, bool)> {
+        self.health
+            .lock()
+            .iter()
+            .map(|(tag, h)| (tag.clone(), h.consecutive_failures, h.available()))
+            .collect()
+    }
+
+    fn fakeip_response(&self, query: &Message, question: &Question) -> Message {
+        let mut response = Message::response_for(query, ResponseCode::NOERROR);
+        let Some(pool) = self.config.router.fakeip() else {
+            response.header.set_rcode_low(ResponseCode::SERVFAIL);
+            return response;
+        };
+        let ipv6 = question.qtype == RecordType::Aaaa;
+        if !matches!(
+            question.qtype,
+            RecordType::A | RecordType::Aaaa | RecordType::Any
+        ) {
+            return response;
+        }
+        let Some(ip) = pool.allocate(&question.name.to_string(), ipv6) else {
+            response.header.set_rcode_low(ResponseCode::SERVFAIL);
+            return response;
+        };
+        let rdata = match ip {
+            IpAddr::V4(v4) => RData::A(v4),
+            IpAddr::V6(v6) => RData::Aaaa(v6),
+        };
+        response.answers.push(Record {
+            name: question.name.clone(),
+            rtype: rdata.record_type(),
+            class: 1,
+            ttl: 0,
+            rdata,
+        });
+        response
+    }
+
+    fn hosts_response(&self, query: &Message, question: &Question) -> Option<Message> {
+        let hosts = self.config.router.hosts();
+        let ips = hosts.lookup(&question.name.to_string())?;
+        let mut response = Message::response_for(query, ResponseCode::NOERROR);
+        for ip in ips {
+            let rdata = match (ip, question.qtype) {
+                (IpAddr::V4(v4), RecordType::A) => RData::A(*v4),
+                (IpAddr::V6(v6), RecordType::Aaaa) => RData::Aaaa(*v6),
+                (IpAddr::V4(v4), RecordType::Any) => RData::A(*v4),
+                (IpAddr::V6(v6), RecordType::Any) => RData::Aaaa(*v6),
+                _ => continue,
+            };
+            response.answers.push(Record {
+                name: question.name.clone(),
+                rtype: rdata.record_type(),
+                class: 1,
+                ttl: 3600,
+                rdata,
+            });
+        }
+        if response.answers.is_empty() {
+            return None;
+        }
+        Some(response)
+    }
+
+    /// Resolves a domain to addresses following the configured strategy.
+    pub async fn resolve(
+        &self,
+        domain: &str,
+        strategy: Strategy,
+        meta: &DnsQueryMeta<'_>,
+    ) -> Result<Vec<IpAddr>, DnsError> {
+        let name = Name::parse(domain).map_err(|e| DnsError::Protocol(e.to_string()))?;
+        let mut families = Vec::new();
+        if strategy.allow_ipv4() {
+            families.push(RecordType::A);
+        }
+        if strategy.allow_ipv6() {
+            families.push(RecordType::Aaaa);
+        }
+        if families.is_empty() {
+            return Err(DnsError::Unsupported("no address family allowed".into()));
+        }
+        let mut queries = Vec::with_capacity(families.len());
+        for (idx, qtype) in families.iter().enumerate() {
+            let mut query =
+                Message::new_query(rand::random::<u16>() ^ idx as u16, name.clone(), *qtype);
+            query.set_edns(1232, false);
+            queries.push(query);
+        }
+        let futures: Vec<_> = queries
+            .iter()
+            .map(|query| self.query(query, meta))
+            .collect();
+        let results = futures::future::join_all(futures).await;
+        let mut ipv4 = Vec::new();
+        let mut ipv6 = Vec::new();
+        let mut last_error = None;
+        for result in results {
+            match result {
+                Ok(response) => {
+                    for ip in response.answer_ips() {
+                        match ip {
+                            IpAddr::V4(_) => ipv4.push(ip),
+                            IpAddr::V6(_) => ipv6.push(ip),
+                        }
+                    }
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let mut ips = if strategy.prefer_ipv6() {
+            ipv6.extend(ipv4);
+            ipv6
+        } else {
+            ipv4.extend(ipv6);
+            ipv4
+        };
+        ips.dedup();
+        if ips.is_empty() {
+            return Err(last_error.unwrap_or_else(|| DnsError::Rcode(ResponseCode::NXDOMAIN)));
+        }
+        Ok(ips)
+    }
+}

@@ -1,0 +1,85 @@
+# rustbox 示例配置（TOML 为唯一主配置格式）
+# 启动：cargo run -p rbx-cli -- run -c examples/config.toml
+
+[log]
+level = "info"
+format = "text"
+
+[dns]
+# 内置 DNS 服务端（UDP + TCP），供本机/局域网使用
+listen = "127.0.0.1"
+listen_port = 5353
+strategy = "prefer_ipv4"
+cache_capacity = 8192
+timeout = "5s"
+
+[[dns.servers]]
+tag = "dns-direct"
+address = "223.5.5.5"
+
+[[dns.servers]]
+tag = "dns-remote"
+address = "https://dns.google/dns-query"
+
+[[dns.rules]]
+domain_suffix = ["internal.example"]
+server = "dns-direct"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1"
+listen_port = 2080
+
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = 2081
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "block"
+type = "block"
+
+# 通过上游 SOCKS5 出站转发（可与另一个 rustbox / 任意标准 SOCKS5 服务链式组合）
+[[outbounds]]
+tag = "upstream"
+type = "socks"
+server = "127.0.0.1"
+server_port = 1080
+
+[[outbounds]]
+tag = "auto"
+type = "urltest"
+outbounds = ["direct", "upstream"]
+interval = "60s"
+tolerance = 50
+
+[route]
+final = "direct"
+
+[[route.rules]]
+domain_suffix = ["blocked.example"]
+outbound = "block"
+
+[[route.rules]]
+inbound = ["socks-in"]
+outbound = "auto"
+
+[testing]
+enabled = true
+interval = "60s"
+timeout = "5s"
+parallelism = 8
+test_url = "https://www.gstatic.com/generate_204"
+
+[recovery]
+enabled = true
+max_retries = 5
+retry_interval = "3s"
+backoff = "exponential"
+max_backoff = "60s"

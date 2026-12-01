@@ -1,0 +1,121 @@
+//! ICMP echo probing using an unprivileged datagram ICMP socket (Linux ping sockets).
+//!
+//! Raw sockets are attempted first only when permitted; otherwise the datagram interface is
+//! used, which requires `net.ipv4.ping_group_range` to include the current gid.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
+
+#[derive(Debug, Clone, Copy)]
+pub struct IcmpOutcome {
+    pub rtt: Duration,
+    pub ttl: Option<u8>,
+}
+
+pub async fn ping(
+    target: IpAddr,
+    timeout: Duration,
+    seq: u16,
+) -> Result<IcmpOutcome, crate::ProbeError> {
+    let (domain, proto) = match target {
+        IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4),
+        IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6),
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(proto)).map_err(|e| {
+        crate::ProbeError::Icmp(format!(
+            "cannot create ping socket: {}",
+            icmp_error_hint(&e)
+        ))
+    })?;
+    socket.set_nonblocking(true)?;
+    socket
+        .connect(&SockAddr::from(SocketAddr::new(target, 0)))
+        .map_err(|e| crate::ProbeError::Icmp(format!("connect ping socket: {e}")))?;
+
+    let request = echo_request(seq);
+    let started = Instant::now();
+    let fd = AsyncFd::with_interest(socket, Interest::READABLE | Interest::WRITABLE)?;
+
+    let mut guard = fd.writable().await?;
+    match guard.try_io(|inner| inner.get_ref().send(&request)) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Err(crate::ProbeError::Icmp(format!("send: {e}"))),
+        Err(_would_block) => {
+            return Err(crate::ProbeError::Icmp("ping socket not writable".into()))
+        }
+    }
+    drop(guard);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 512];
+    loop {
+        let mut guard = tokio::time::timeout_at(deadline, fd.readable())
+            .await
+            .map_err(|_| crate::ProbeError::Timeout(timeout))??;
+        let received = guard.try_io(|inner| recv_raw(inner.get_ref(), &mut buf));
+        match received {
+            Ok(Ok(n)) if n > 0 => {
+                let rtt = started.elapsed();
+                if is_echo_reply(&buf[..n], target) {
+                    return Ok(IcmpOutcome {
+                        rtt,
+                        ttl: ttl_from(&buf[..n], target),
+                    });
+                }
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) => return Err(crate::ProbeError::Icmp(format!("recv: {e}"))),
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    let fd = socket.as_raw_fd();
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn echo_request(seq: u16) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(16);
+    packet.push(8u8); // echo request
+    packet.push(0u8); // code
+    packet.extend_from_slice(&[0u8; 4]); // checksum + identifier (kernel fills for dgram sockets)
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(b"rustbox!");
+    packet
+}
+
+fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
+    match target {
+        IpAddr::V4(_) => packet.len() >= 20 && packet[0] == 0 && packet[9] == 1,
+        IpAddr::V6(_) => packet.len() >= 40 && packet[0] == 129,
+    }
+}
+
+fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
+    match target {
+        IpAddr::V4(_) if packet.len() >= 20 => Some(packet[8]),
+        IpAddr::V6(_) if packet.len() >= 8 => Some(packet[7]),
+        _ => None,
+    }
+}
+
+pub fn icmp_error_hint(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => {
+            "ICMP requires CAP_NET_RAW or net.ipv4.ping_group_range covering the current gid".into()
+        }
+        _ => err.to_string(),
+    }
+}

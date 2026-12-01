@@ -1,0 +1,20 @@
+[package]
+name = "rbx-common"
+description = "Shared primitives for rustbox: addresses, constants, buffering, statistics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+async-trait.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+rand.workspace = true
+socket2.workspace = true
+libc.workspace = true
+tracing.workspace = true

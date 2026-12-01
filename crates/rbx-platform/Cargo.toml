@@ -1,0 +1,16 @@
+[package]
+name = "rbx-platform"
+description = "Linux platform adapters: resolv.conf, nftables/iptables, interface state, DNS takeover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rbx-common.workspace = true
+rbx-option.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true

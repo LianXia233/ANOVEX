@@ -1,0 +1,1194 @@
+//! Semantic validation: references, ranges, and explicit rejection of unimplemented features.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::config::{Config, BACKOFF_MODES, LOG_FORMATS, LOG_LEVELS};
+use crate::dns::{DnsServer, SUPPORTED_DNS_TYPES};
+use crate::inbound::InboundKind;
+use crate::outbound::{Outbound, OutboundKind};
+use crate::route::{
+    RuleSetOptions, FORMAT_BINARY, FORMAT_SOURCE, RULESET_INLINE, RULESET_LOCAL, RULESET_REMOTE,
+};
+use crate::rule::Rule;
+use crate::tls::OutboundTlsOptions;
+use crate::transport::{
+    TransportOptions, TRANSPORT_GRPC, TRANSPORT_HTTP, TRANSPORT_HTTP2, TRANSPORT_HTTPUPGRADE,
+    TRANSPORT_QUIC, TRANSPORT_TCP, TRANSPORT_WS,
+};
+use crate::ConfigError;
+
+const SS_METHODS: &[&str] = &["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"];
+
+pub const STRATEGIES: &[&str] = &["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"];
+
+impl Config {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_log()?;
+        self.validate_inbounds()?;
+        self.validate_outbounds()?;
+        self.validate_dns()?;
+        self.validate_route()?;
+        self.validate_testing_recovery()?;
+        Ok(())
+    }
+
+    fn validate_log(&self) -> Result<(), ConfigError> {
+        if !LOG_LEVELS.contains(&self.log.level.as_str()) {
+            return Err(ConfigError::invalid(
+                "log.level",
+                format!("`{}` is not one of {:?}", self.log.level, LOG_LEVELS),
+            ));
+        }
+        if !LOG_FORMATS.contains(&self.log.format.as_str()) {
+            return Err(ConfigError::invalid(
+                "log.format",
+                format!("`{}` is not one of {:?}", self.log.format, LOG_FORMATS),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_inbounds(&self) -> Result<(), ConfigError> {
+        let mut tags = HashSet::new();
+        let mut listeners = HashSet::new();
+        for inbound in &self.inbounds {
+            if inbound.tag.is_empty() {
+                return Err(ConfigError::invalid(
+                    "inbounds",
+                    "every inbound requires a `tag`",
+                ));
+            }
+            if !tags.insert(inbound.tag.clone()) {
+                return Err(ConfigError::DuplicateTag {
+                    kind: "inbound",
+                    tag: inbound.tag.clone(),
+                });
+            }
+            match &inbound.kind {
+                InboundKind::Socks(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                }
+                InboundKind::Http(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                    if let Some(tls) = &o.tls {
+                        if tls.enabled {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                    }
+                    validate_users(&o.users, &inbound.tag)?;
+                }
+                InboundKind::Mixed(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                    if let Some(tls) = &o.tls {
+                        if tls.enabled {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                    }
+                    validate_users(&o.users, &inbound.tag)?;
+                }
+                InboundKind::Direct(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                }
+                InboundKind::Tun(o) => {
+                    if o.interface_name.as_deref().unwrap_or("").is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}]", inbound.tag),
+                            "tun requires `interface_name`",
+                        ));
+                    }
+                    if std::env::consts::OS != "linux" {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}]", inbound.tag),
+                            format!(
+                                "TUN is only implemented on Linux in this build (host: {})",
+                                std::env::consts::OS
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let InboundKind::Socks(o) = &inbound.kind {
+                validate_users(&o.users, &inbound.tag)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_outbounds(&self) -> Result<(), ConfigError> {
+        let tags = self.outbound_tags();
+        let mut seen = HashSet::new();
+        for outbound in &self.outbounds {
+            if !seen.insert(outbound.tag.clone()) {
+                return Err(ConfigError::DuplicateTag {
+                    kind: "outbound",
+                    tag: outbound.tag.clone(),
+                });
+            }
+            match &outbound.kind {
+                OutboundKind::Direct(o) => {
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Block => {}
+                OutboundKind::Socks(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if o.version
+                        .as_deref()
+                        .is_some_and(|v| !matches!(v, "4" | "4a" | "5"))
+                    {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "socks `version` must be 4, 4a or 5",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Http(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if o.username.is_some() != o.password.is_some() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "http username and password must be provided together",
+                        ));
+                    }
+                    validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Shadowsocks(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if !SS_METHODS.contains(&o.method.as_str()) {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            format!(
+                                "shadowsocks method `{}` is not implemented (supported: {:?})",
+                                o.method, SS_METHODS
+                            ),
+                        ));
+                    }
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "shadowsocks requires a non-empty password",
+                        ));
+                    }
+                    if o.plugin.is_some() {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            "shadowsocks SIP003 plugins are not implemented",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Vmess(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    validate_uuid(&o.uuid, &outbound.tag)?;
+                    validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    validate_transport(o.transport.as_ref(), &outbound.tag)?;
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Vless(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    validate_uuid(&o.uuid, &outbound.tag)?;
+                    validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    validate_transport(o.transport.as_ref(), &outbound.tag)?;
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                    if o.flow
+                        .as_deref()
+                        .is_some_and(|f| !f.is_empty() && f != "xtls-rprx-vision")
+                    {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            format!(
+                                "vless flow `{}` is not implemented",
+                                o.flow.as_deref().unwrap_or_default()
+                            ),
+                        ));
+                    }
+                    if o.flow.as_deref() == Some("xtls-rprx-vision") {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            "vless XTLS Vision flow requires uTLS/reality support which is not implemented",
+                        ));
+                    }
+                }
+                OutboundKind::Trojan(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "trojan requires a non-empty password",
+                        ));
+                    }
+                    match o.tls.as_ref() {
+                        Some(tls) if tls.enabled => validate_tls(Some(tls), &outbound.tag)?,
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}]", outbound.tag),
+                                "trojan requires `tls.enabled = true`",
+                            ))
+                        }
+                    }
+                    validate_transport(o.transport.as_ref(), &outbound.tag)?;
+                    if o.multiplex.is_some() {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}]", outbound.tag),
+                            "multiplexing is not implemented",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Selector(o) | OutboundKind::Fallback(o) => {
+                    validate_group(&o.outbounds, &outbound.tag, &tags)?;
+                    if let Some(default) = &o.default {
+                        if !tags.contains(default.as_str()) {
+                            return Err(ConfigError::UnknownReference {
+                                kind: "outbound",
+                                tag: default.clone(),
+                                context: format!("outbounds[{}].default", outbound.tag),
+                            });
+                        }
+                    }
+                    if let Some(detour) = &o.detour {
+                        check_detour(&tags, Some(detour.as_str()), &outbound.tag)?;
+                    }
+                }
+                OutboundKind::UrlTest(o) => {
+                    validate_group(&o.outbounds, &outbound.tag, &tags)?;
+                    if let Some(url) = &o.url {
+                        validate_url(url, &format!("outbounds[{}].url", outbound.tag))?;
+                    }
+                    if let Some(detour) = &o.detour {
+                        check_detour(&tags, Some(detour.as_str()), &outbound.tag)?;
+                    }
+                }
+                OutboundKind::LoadBalance(o) => {
+                    validate_group(&o.outbounds, &outbound.tag, &tags)?;
+                    if o.strategy.as_deref().is_some_and(|s| {
+                        !matches!(s, "round-robin" | "consistent-hash" | "least-conn")
+                    }) {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].strategy", outbound.tag),
+                            "loadbalance strategy must be round-robin, consistent-hash or least-conn",
+                        ));
+                    }
+                    if let Some(detour) = &o.detour {
+                        check_detour(&tags, Some(detour.as_str()), &outbound.tag)?;
+                    }
+                }
+            }
+        }
+        self.check_detour_cycles()?;
+        Ok(())
+    }
+
+    fn check_detour_cycles(&self) -> Result<(), ConfigError> {
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        for outbound in &self.outbounds {
+            let mut targets = Vec::new();
+            if let Some(members) = outbound.group_members() {
+                targets.extend(members.iter().map(|s| s.as_str()));
+            }
+            if let Some(detour) = outbound_detour(outbound) {
+                targets.push(detour);
+            }
+            edges.insert(outbound.tag.as_str(), targets);
+        }
+        fn visit<'a>(
+            node: &'a str,
+            edges: &HashMap<&'a str, Vec<&'a str>>,
+            visiting: &mut HashSet<&'a str>,
+            done: &mut HashSet<&'a str>,
+        ) -> Result<(), &'a str> {
+            if done.contains(node) {
+                return Ok(());
+            }
+            if !visiting.insert(node) {
+                return Err(node);
+            }
+            for next in edges.get(node).cloned().unwrap_or_default() {
+                if edges.contains_key(next) {
+                    visit(next, edges, visiting, done)?;
+                }
+            }
+            visiting.remove(node);
+            done.insert(node);
+            Ok(())
+        }
+        let mut done = HashSet::new();
+        for tag in edges.keys() {
+            let mut visiting = HashSet::new();
+            if let Err(cycle) = visit(tag, &edges, &mut visiting, &mut done) {
+                return Err(ConfigError::invalid(
+                    format!("outbounds[{cycle}]"),
+                    "outbound detour/group chain contains a cycle",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_dns(&self) -> Result<(), ConfigError> {
+        let mut tags = HashSet::new();
+        for server in &self.dns.servers {
+            if server.tag.is_empty() {
+                return Err(ConfigError::invalid(
+                    "dns.servers",
+                    "every DNS server requires a `tag`",
+                ));
+            }
+            if !tags.insert(server.tag.clone()) {
+                return Err(ConfigError::DuplicateTag {
+                    kind: "dns server",
+                    tag: server.tag.clone(),
+                });
+            }
+            let kind = server.resolve_type()?;
+            if !SUPPORTED_DNS_TYPES.contains(&kind.as_str()) {
+                return Err(ConfigError::unsupported(
+                    format!("dns.servers[{}]", server.tag),
+                    format!("DNS transport `{kind}` is not implemented"),
+                ));
+            }
+            match kind.as_str() {
+                "udp" | "tcp" => {
+                    require_dns_host(server)?;
+                }
+                "tls" | "https" => {
+                    require_dns_host(server)?;
+                }
+                "hosts" => {
+                    if server.path.is_none() && server.predefined.is_none() {
+                        return Err(ConfigError::invalid(
+                            format!("dns.servers[{}]", server.tag),
+                            "hosts transport requires `path` or `predefined`",
+                        ));
+                    }
+                }
+                "fakeip" => {
+                    validate_cidr(
+                        server.inet4_range.as_deref().unwrap_or("198.18.0.0/15"),
+                        "dns.fakeip.inet4_range",
+                    )?;
+                    if let Some(r) = &server.inet6_range {
+                        validate_cidr(r, "dns.fakeip.inet6_range")?;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(detour) = &server.detour {
+                if !self.outbound_tags().contains(detour.as_str()) {
+                    return Err(ConfigError::UnknownReference {
+                        kind: "outbound",
+                        tag: detour.clone(),
+                        context: format!("dns.servers[{}].detour", server.tag),
+                    });
+                }
+            }
+            if let Some(strategy) = &server.strategy {
+                validate_strategy(strategy, &format!("dns.servers[{}].strategy", server.tag))?;
+            }
+        }
+        if let Some(final_server) = &self.dns.final_server {
+            if !tags.contains(final_server.as_str()) {
+                return Err(ConfigError::UnknownReference {
+                    kind: "dns server",
+                    tag: final_server.clone(),
+                    context: "dns.final".into(),
+                });
+            }
+        }
+        if let Some(strategy) = &self.dns.strategy {
+            validate_strategy(strategy, "dns.strategy")?;
+        }
+        if let Some(port) = self.dns.listen_port {
+            if port == 0 {
+                return Err(ConfigError::invalid(
+                    "dns.listen_port",
+                    "must be greater than zero",
+                ));
+            }
+            if !self.dns.udp && !self.dns.tcp {
+                return Err(ConfigError::invalid(
+                    "dns",
+                    "at least one of `udp`/`tcp` must be enabled",
+                ));
+            }
+        }
+        if let Some(capacity) = self.dns.cache_capacity {
+            if capacity == 0 {
+                return Err(ConfigError::invalid(
+                    "dns.cache_capacity",
+                    "must be greater than zero",
+                ));
+            }
+        }
+        if let Some(timeout) = self.dns.timeout {
+            if timeout.is_zero() {
+                return Err(ConfigError::invalid(
+                    "dns.timeout",
+                    "must be greater than zero",
+                ));
+            }
+        }
+        let mut seen_tags: HashSet<&str> = HashSet::new();
+        for tag in self
+            .dns
+            .server_tags()
+            .into_iter()
+            .chain(self.route.rule_set.iter().map(|r| r.tag.as_str()))
+        {
+            if !seen_tags.insert(tag) {
+                return Err(ConfigError::invalid(
+                    "dns/route",
+                    format!("duplicate tag `{tag}`"),
+                ));
+            }
+        }
+        for rule in &self.dns.rules {
+            validate_dns_rule(rule, &tags, &self.dns)?;
+        }
+        Ok(())
+    }
+
+    fn validate_route(&self) -> Result<(), ConfigError> {
+        let outbounds = self.outbound_tags();
+        if let Some(final_outbound) = &self.route.final_outbound {
+            if !outbounds.contains(final_outbound.as_str()) {
+                return Err(ConfigError::UnknownReference {
+                    kind: "outbound",
+                    tag: final_outbound.clone(),
+                    context: "route.final".into(),
+                });
+            }
+        }
+        if let Some(iface) = &self.route.default_interface {
+            if iface.is_empty() {
+                return Err(ConfigError::invalid(
+                    "route.default_interface",
+                    "must not be empty",
+                ));
+            }
+        }
+        if self.route.geoip.is_some() || self.route.geosite.is_some() {
+            return Err(ConfigError::unsupported(
+                "route.geoip/geosite",
+                "legacy GeoIP/GeoSite databases are not implemented; use `rule_set` with a geo rule set instead",
+            ));
+        }
+        let mut rule_set_tags = HashSet::new();
+        for set in &self.route.rule_set {
+            validate_rule_set(set)?;
+            if !rule_set_tags.insert(set.tag.clone()) {
+                return Err(ConfigError::DuplicateTag {
+                    kind: "rule set",
+                    tag: set.tag.clone(),
+                });
+            }
+        }
+        for (idx, rule) in self.route.rules.iter().enumerate() {
+            validate_rule(
+                rule,
+                &outbounds,
+                &rule_set_tags,
+                &format!("route.rules[{idx}]"),
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_testing_recovery(&self) -> Result<(), ConfigError> {
+        let t = &self.testing;
+        if t.enabled {
+            if t.parallelism == 0 || t.parallelism > 1024 {
+                return Err(ConfigError::invalid(
+                    "testing.parallelism",
+                    "must be within 1..=1024",
+                ));
+            }
+            if t.interval.is_zero() {
+                return Err(ConfigError::invalid(
+                    "testing.interval",
+                    "must be greater than zero",
+                ));
+            }
+            if t.timeout.is_zero() {
+                return Err(ConfigError::invalid(
+                    "testing.timeout",
+                    "must be greater than zero",
+                ));
+            }
+            validate_url(&t.test_url, "testing.test_url")?;
+            if !(0.0..=1.0).contains(&t.unhealthy_loss_ratio) {
+                return Err(ConfigError::invalid(
+                    "testing.unhealthy_loss_ratio",
+                    "must be within 0..=1",
+                ));
+            }
+        }
+        let r = &self.recovery;
+        if !BACKOFF_MODES.contains(&r.backoff.as_str()) {
+            return Err(ConfigError::invalid(
+                "recovery.backoff",
+                format!("`{}` is not one of {:?}", r.backoff, BACKOFF_MODES),
+            ));
+        }
+        if r.max_retries == 0 {
+            return Err(ConfigError::invalid(
+                "recovery.max_retries",
+                "must be greater than zero",
+            ));
+        }
+        if r.max_backoff.is_zero() || r.retry_interval.is_zero() {
+            return Err(ConfigError::invalid(
+                "recovery.backoff",
+                "intervals must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn outbound_detour(outbound: &Outbound) -> Option<&str> {
+    match &outbound.kind {
+        OutboundKind::Direct(o) => o.detour.as_deref(),
+        OutboundKind::Socks(o) => o.detour.as_deref(),
+        OutboundKind::Http(o) => o.detour.as_deref(),
+        OutboundKind::Shadowsocks(o) => o.detour.as_deref(),
+        OutboundKind::Vmess(o) => o.detour.as_deref(),
+        OutboundKind::Vless(o) => o.detour.as_deref(),
+        OutboundKind::Trojan(o) => o.detour.as_deref(),
+        OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
+        OutboundKind::UrlTest(o) => o.detour.as_deref(),
+        OutboundKind::LoadBalance(o) => o.detour.as_deref(),
+        OutboundKind::Block => None,
+    }
+}
+
+fn require_port(port: Option<u16>, tag: &str) -> Result<(), ConfigError> {
+    match port {
+        Some(0) | None => Err(ConfigError::invalid(
+            format!("inbounds[{tag}]"),
+            "`listen_port` is required and must be non-zero",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn register_listener(
+    listeners: &mut HashSet<(String, u16, &'static str)>,
+    listen: Option<&str>,
+    port: Option<u16>,
+    network: &'static str,
+    tag: &str,
+) -> Result<(), ConfigError> {
+    let Some(port) = port else { return Ok(()) };
+    let host = listen.unwrap_or("").to_string();
+    let key = (host, port, network);
+    if !listeners.insert(key) {
+        return Err(ConfigError::invalid(
+            format!("inbounds[{tag}]"),
+            format!(
+                "duplicate listener on {}:{}",
+                if listen.unwrap_or("").is_empty() {
+                    "*"
+                } else {
+                    listen.unwrap_or("")
+                },
+                port
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn require_inbound_certificate(
+    cert: Option<&str>,
+    key: Option<&str>,
+    tag: &str,
+) -> Result<(), ConfigError> {
+    let cert = cert.ok_or_else(|| {
+        ConfigError::invalid(
+            format!("inbounds[{tag}].tls"),
+            "`certificate_path` is required when TLS is enabled",
+        )
+    })?;
+    let key = key.ok_or_else(|| {
+        ConfigError::invalid(
+            format!("inbounds[{tag}].tls"),
+            "`key_path` is required when TLS is enabled",
+        )
+    })?;
+    for path in [cert, key] {
+        if !std::path::Path::new(path).exists() {
+            return Err(ConfigError::invalid(
+                format!("inbounds[{tag}].tls"),
+                format!("file `{path}` does not exist"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_users(users: &[crate::inbound::AuthUser], tag: &str) -> Result<(), ConfigError> {
+    for user in users {
+        if user.username.is_empty() {
+            return Err(ConfigError::invalid(
+                format!("inbounds[{tag}].users"),
+                "username must not be empty",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_server(server: &str, tag: &str) -> Result<(), ConfigError> {
+    if server.trim().is_empty() {
+        return Err(ConfigError::invalid(
+            format!("outbounds[{tag}]"),
+            "`server` must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+fn require_dns_host(server: &DnsServer) -> Result<(), ConfigError> {
+    if server.upstream_host().unwrap_or_default().is_empty() {
+        return Err(ConfigError::invalid(
+            format!("dns.servers[{}]", server.tag),
+            "missing upstream host",
+        ));
+    }
+    Ok(())
+}
+
+fn check_detour(
+    tags: &std::collections::BTreeSet<&str>,
+    detour: Option<&str>,
+    tag: &str,
+) -> Result<(), ConfigError> {
+    if let Some(detour) = detour {
+        if detour == tag {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}].detour"),
+                "detour must not reference itself",
+            ));
+        }
+        if !tags.contains(detour) {
+            return Err(ConfigError::UnknownReference {
+                kind: "outbound",
+                tag: detour.to_string(),
+                context: format!("outbounds[{tag}].detour"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_group(
+    members: &[String],
+    tag: &str,
+    tags: &std::collections::BTreeSet<&str>,
+) -> Result<(), ConfigError> {
+    if members.is_empty() {
+        return Err(ConfigError::invalid(
+            format!("outbounds[{tag}]"),
+            "group requires at least one outbound",
+        ));
+    }
+    for member in members {
+        if member == tag {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}]"),
+                "group must not contain itself",
+            ));
+        }
+        if !tags.contains(member.as_str()) {
+            return Err(ConfigError::UnknownReference {
+                kind: "outbound",
+                tag: member.clone(),
+                context: format!("outbounds[{tag}].outbounds"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_tls(tls: Option<&OutboundTlsOptions>, tag: &str) -> Result<(), ConfigError> {
+    let Some(tls) = tls else { return Ok(()) };
+    if let Some(utls) = &tls.utls {
+        if utls.enabled {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].tls.utls"),
+                "uTLS fingerprint impersonation is not implemented",
+            ));
+        }
+    }
+    if let Some(reality) = &tls.reality {
+        if reality.enabled {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].tls.reality"),
+                "REALITY transport is not implemented",
+            ));
+        }
+    }
+    if let Some(ech) = &tls.ech {
+        if ech.enabled {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].tls.ech"),
+                "ECH is not implemented",
+            ));
+        }
+    }
+    if let Some(frag) = &tls.fragment {
+        if frag.enabled {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].tls.fragment"),
+                "TLS record fragmentation is not implemented",
+            ));
+        }
+    }
+    for version in [tls.min_version.as_deref(), tls.max_version.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(version, "1.0" | "1.1" | "1.2" | "1.3") {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}].tls"),
+                format!("unsupported TLS version `{version}`"),
+            ));
+        }
+    }
+    if let Some(cert) = &tls.certificate_path {
+        if !std::path::Path::new(cert).exists() {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}].tls"),
+                format!("certificate file `{cert}` does not exist"),
+            ));
+        }
+    }
+    if tls.certificate_path.is_none() && tls.certificate.is_none() {
+        // system roots are used; nothing to verify here
+    }
+    Ok(())
+}
+
+fn validate_transport(transport: Option<&TransportOptions>, tag: &str) -> Result<(), ConfigError> {
+    let Some(transport) = transport else {
+        return Ok(());
+    };
+    let ty = transport.transport_type.as_str();
+    match ty {
+        TRANSPORT_TCP | TRANSPORT_WS | TRANSPORT_HTTPUPGRADE | TRANSPORT_HTTP => {}
+        TRANSPORT_GRPC | TRANSPORT_HTTP2 | TRANSPORT_QUIC => {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].transport"),
+                format!("transport `{ty}` is not implemented in this build"),
+            ))
+        }
+        other => {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}].transport"),
+                format!("unknown transport type `{other}`"),
+            ))
+        }
+    }
+    if ty == TRANSPORT_WS || ty == TRANSPORT_HTTPUPGRADE {
+        if transport.path.as_deref().unwrap_or("").is_empty() && ty == TRANSPORT_HTTPUPGRADE {
+            return Err(ConfigError::invalid(
+                format!("outbounds[{tag}].transport"),
+                "httpupgrade requires `path`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_uuid(uuid: &str, tag: &str) -> Result<(), ConfigError> {
+    let ok = uuid.len() == 36
+        && uuid.chars().filter(|c| *c == '-').count() == 4
+        && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+    if !ok {
+        return Err(ConfigError::invalid(
+            format!("outbounds[{tag}].uuid"),
+            format!("`{uuid}` is not a valid UUID"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_strategy(strategy: &str, context: &str) -> Result<(), ConfigError> {
+    if !STRATEGIES.contains(&strategy) {
+        return Err(ConfigError::invalid(
+            context,
+            format!("unknown strategy `{strategy}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cidr(cidr: &str, context: &str) -> Result<(), ConfigError> {
+    cidr.parse::<ipnet::IpNet>()
+        .map_err(|e| ConfigError::invalid(context, format!("invalid CIDR `{cidr}`: {e}")))?;
+    Ok(())
+}
+
+pub fn validate_url(url: &str, context: &str) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| ConfigError::invalid(context, format!("invalid URL `{url}`: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ConfigError::invalid(
+            context,
+            format!("`{url}` must be an http(s) URL"),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ConfigError::invalid(
+            context,
+            format!("`{url}` is missing a host"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
+    if set.tag.is_empty() {
+        return Err(ConfigError::invalid(
+            "route.rule_set",
+            "rule set requires a `tag`",
+        ));
+    }
+    let set_type = if set.set_type.is_empty() {
+        RULESET_INLINE
+    } else {
+        set.set_type.as_str()
+    };
+    match set_type {
+        RULESET_INLINE => {
+            if set.rules.as_ref().map(|r| r.is_empty()).unwrap_or(true) {
+                return Err(ConfigError::invalid(
+                    format!("route.rule_set[{}]", set.tag),
+                    "inline rule set requires non-empty `rules`",
+                ));
+            }
+        }
+        RULESET_LOCAL => {
+            if set.path.is_none() {
+                return Err(ConfigError::invalid(
+                    format!("route.rule_set[{}]", set.tag),
+                    "local rule set requires `path`",
+                ));
+            }
+            let format = set.effective_format();
+            if format != FORMAT_SOURCE && format != FORMAT_BINARY {
+                return Err(ConfigError::invalid(
+                    format!("route.rule_set[{}].format", set.tag),
+                    "format must be `source` or `binary`",
+                ));
+            }
+            if format == FORMAT_BINARY {
+                return Err(ConfigError::unsupported(
+                    format!("route.rule_set[{}]", set.tag),
+                    "binary SRS rule sets are not implemented; use `format = \"source\"`",
+                ));
+            }
+        }
+        RULESET_REMOTE => {
+            if set.url.is_none() {
+                return Err(ConfigError::invalid(
+                    format!("route.rule_set[{}]", set.tag),
+                    "remote rule set requires `url`",
+                ));
+            }
+            if let Some(url) = &set.url {
+                validate_url(url, &format!("route.rule_set[{}].url", set.tag))?;
+            }
+            if set.effective_format() == FORMAT_BINARY {
+                return Err(ConfigError::unsupported(
+                    format!("route.rule_set[{}]", set.tag),
+                    "binary SRS rule sets are not implemented; use `format = \"source\"`",
+                ));
+            }
+        }
+        other => {
+            return Err(ConfigError::invalid(
+                format!("route.rule_set[{}].type", set.tag),
+                format!("unknown rule set type `{other}`"),
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn validate_dns_rule(
+    rule: &Rule,
+    server_tags: &HashSet<String>,
+    _dns: &crate::dns::DnsOptions,
+) -> Result<(), ConfigError> {
+    validate_common_rule(rule, "dns.rules", false)?;
+    let action = rule.action.as_deref();
+    if action.is_none() && rule.server.is_none() && rule.outbound.is_none() {
+        return Err(ConfigError::invalid(
+            "dns.rules",
+            "DNS rule requires `server` or `action`",
+        ));
+    }
+    if let Some(action) = action {
+        if !matches!(action, "route" | "reject" | "predefined") {
+            return Err(ConfigError::invalid(
+                "dns.rules",
+                format!("DNS rule action `{action}` is not valid"),
+            ));
+        }
+    }
+    if let Some(server) = &rule.server {
+        if !server_tags.contains(server) {
+            return Err(ConfigError::UnknownReference {
+                kind: "dns server",
+                tag: server.clone(),
+                context: "dns.rules.server".into(),
+            });
+        }
+    }
+    if rule.ip_cidr.is_some() {
+        return Err(ConfigError::unsupported(
+            "dns.rules.ip_cidr",
+            "matching resolved response addresses in DNS rules is not implemented",
+        ));
+    }
+    if rule.rewrite_ttl.is_some() {
+        return Err(ConfigError::unsupported(
+            "dns.rules.rewrite_ttl",
+            "TTL rewriting is not implemented",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rule(
+    rule: &Rule,
+    outbounds: &std::collections::BTreeSet<&str>,
+    rule_sets: &HashSet<String>,
+    context: &str,
+    dns: bool,
+) -> Result<(), ConfigError> {
+    validate_common_rule(rule, context, dns)?;
+    if rule.is_logical() {
+        let mode = rule.mode.as_deref().unwrap_or("");
+        if mode != "and" && mode != "or" {
+            return Err(ConfigError::invalid(
+                format!("{context}.mode"),
+                "logical rule mode must be `and` or `or`",
+            ));
+        }
+        if rule.rules.as_ref().map(|r| r.is_empty()).unwrap_or(true) {
+            return Err(ConfigError::invalid(
+                format!("{context}.rules"),
+                "logical rule requires nested rules",
+            ));
+        }
+        if let Some(nested) = &rule.rules {
+            for (i, child) in nested.iter().enumerate() {
+                validate_rule(
+                    child,
+                    outbounds,
+                    rule_sets,
+                    &format!("{context}.rules[{i}]"),
+                    dns,
+                )?;
+            }
+        }
+    } else if rule.rule_type.is_empty() || rule.rule_type == "default" {
+        if !rule.has_matcher() {
+            return Err(ConfigError::invalid(
+                context,
+                "rule requires at least one match condition",
+            ));
+        }
+    } else {
+        return Err(ConfigError::invalid(
+            format!("{context}.type"),
+            format!("unknown rule type `{}`", rule.rule_type),
+        ));
+    }
+
+    let action = rule.action.as_deref();
+    if let Some(action) = action {
+        if !matches!(
+            action,
+            "route" | "reject" | "hijack-dns" | "sniff" | "resolve" | "bypass"
+        ) {
+            return Err(ConfigError::invalid(
+                format!("{context}.action"),
+                format!("unknown action `{action}`"),
+            ));
+        }
+        if action == "route" && rule.outbound.is_none() {
+            return Err(ConfigError::invalid(
+                format!("{context}"),
+                "action `route` requires `outbound`",
+            ));
+        }
+    }
+    if let Some(outbound) = &rule.outbound {
+        if !outbounds.contains(outbound.as_str()) {
+            return Err(ConfigError::UnknownReference {
+                kind: "outbound",
+                tag: outbound.clone(),
+                context: format!("{context}.outbound"),
+            });
+        }
+    }
+    if let Some(sets) = &rule.rule_set {
+        for tag in sets {
+            if !rule_sets.contains(tag) {
+                return Err(ConfigError::UnknownReference {
+                    kind: "rule set",
+                    tag: tag.clone(),
+                    context: format!("{context}.rule_set"),
+                });
+            }
+        }
+    }
+    for cidr in rule
+        .ip_cidr
+        .iter()
+        .chain(rule.source_ip_cidr.iter())
+        .flatten()
+    {
+        validate_cidr(cidr, &format!("{context}.ip_cidr"))?;
+    }
+    for range in rule
+        .port_range
+        .iter()
+        .chain(rule.source_port_range.iter())
+        .flatten()
+    {
+        parse_port_range(range)
+            .map_err(|e| ConfigError::invalid(format!("{context}.port_range"), e))?;
+    }
+    Ok(())
+}
+
+fn validate_common_rule(rule: &Rule, context: &str, dns: bool) -> Result<(), ConfigError> {
+    // Platform-specific matchers are parsed but rejected where they cannot be honoured.
+    if rule.package_name.is_some() || rule.package_name_regex.is_some() {
+        return Err(ConfigError::unsupported(
+            format!("{context}.package_name"),
+            "Android package matching is only available on Android",
+        ));
+    }
+    if rule.wifi_ssid.is_some() || rule.wifi_bssid.is_some() || rule.network_type.is_some() {
+        return Err(ConfigError::unsupported(
+            format!("{context}.network_type"),
+            "Wi-Fi/network type matching requires platform APIs not available in this build",
+        ));
+    }
+    if rule.network_is_expensive || rule.network_is_constrained {
+        return Err(ConfigError::unsupported(
+            format!("{context}"),
+            "network cost/constraint matching requires platform APIs not available in this build",
+        ));
+    }
+    if rule.geoip.is_some() || rule.geosite.is_some() || rule.source_geoip.is_some() {
+        return Err(ConfigError::unsupported(
+            format!("{context}.geoip"),
+            "GeoIP/GeoSite databases are not implemented; use `rule_set` instead",
+        ));
+    }
+    if rule.client.is_some() {
+        return Err(ConfigError::unsupported(
+            format!("{context}.client"),
+            "client (application) matching is not implemented",
+        ));
+    }
+    if dns && rule.protocol.is_some() {
+        return Err(ConfigError::invalid(
+            format!("{context}.protocol"),
+            "protocol matching is not valid in DNS rules",
+        ));
+    }
+    // Validate regexes eagerly so a bad pattern fails at reload time, not at connect time.
+    for pattern in rule
+        .domain_regex
+        .iter()
+        .chain(rule.process_path_regex.iter())
+        .flatten()
+    {
+        regex::Regex::new(pattern).map_err(|e| {
+            ConfigError::invalid(
+                format!("{context}.regex"),
+                format!("invalid regex `{pattern}`: {e}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub fn parse_port_range(input: &str) -> Result<(u16, u16), String> {
+    let s = input.trim();
+    if let Some((a, b)) = s.split_once('-') {
+        let start: u16 = a
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port range `{input}`"))?;
+        let end: u16 = b
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid port range `{input}`"))?;
+        if start == 0 || end == 0 || start > end {
+            return Err(format!("invalid port range `{input}`"));
+        }
+        Ok((start, end))
+    } else if let Some((a, b)) = s.split_once(':') {
+        parse_port_range(&format!("{a}-{b}"))
+    } else {
+        let port: u16 = s
+            .parse()
+            .map_err(|_| format!("invalid port range `{input}`"))?;
+        if port == 0 {
+            return Err(format!("invalid port `{input}`"));
+        }
+        Ok((port, port))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_ranges() {
+        assert_eq!(parse_port_range("1000-2000").unwrap(), (1000, 2000));
+        assert_eq!(parse_port_range("443").unwrap(), (443, 443));
+        assert!(parse_port_range("2000-1000").is_err());
+    }
+}

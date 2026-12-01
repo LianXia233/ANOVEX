@@ -1,0 +1,585 @@
+//! Component construction from the typed configuration.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use rbx_common::addr::SocksAddr;
+use rbx_common::dial::DirectDialer;
+use rbx_common::stats::Counters;
+use rbx_dns::cache::DnsCache;
+use rbx_dns::client::https::HttpsTransport;
+use rbx_dns::client::stream::StreamTransport;
+use rbx_dns::client::udp::UdpTransport;
+use rbx_dns::client::Exchange;
+use rbx_dns::engine::{DnsEngine, DnsEngineConfig};
+use rbx_dns::fakeip::FakeIpPool;
+use rbx_dns::hosts::Hosts;
+use rbx_dns::router::{compile_dns_rules, DnsRouter, Strategy};
+use rbx_dns::server::{DnsServer, DnsServerConfig};
+use rbx_match::ruleset::RuleSetTable;
+use rbx_option::dns::{DnsOptions, DnsServer as DnsServerOption};
+use rbx_option::outbound::OutboundKind;
+use rbx_option::{Config, InboundKind};
+use rbx_probe::engine::ProbeConfig;
+use rbx_probe::ProbeEngine;
+use rbx_protocol::inbound::{Inbound, InboundContext};
+use rbx_protocol::{
+    BlockOutbound, DirectInbound, DirectOutbound, HttpInbound, HttpOutbound, MixedInbound,
+    Socks5Outbound, SocksInbound,
+};
+use rbx_route::group::{LoadBalanceGroup, SelectorGroup, UrlTestGroup};
+use rbx_route::outbound::{Outbound, OutboundRegistry};
+use rbx_route::router::RouterBuilder;
+use rbx_route::Router;
+
+pub struct Built {
+    pub dns: Option<Arc<DnsEngine>>,
+    pub dns_server: Option<Arc<DnsServer>>,
+    pub probe: Arc<ProbeEngine>,
+    pub router: Arc<Router>,
+    pub inbounds: Vec<Arc<dyn Inbound>>,
+    pub inbound_context: InboundContext,
+    pub inbound_tags: Vec<String>,
+    pub outbound_tags: Vec<String>,
+    pub counters: Arc<Counters>,
+    pub urltest_refresh: Option<Arc<RefreshHandle>>,
+}
+
+pub struct RefreshHandle {
+    group: Arc<UrlTestGroup>,
+    period: Duration,
+}
+
+impl RefreshHandle {
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+    pub fn spawn_refresh(
+        &self,
+        period: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        self.group.spawn_refresh(period, cancel)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("configuration error: {0}")]
+    Config(String),
+    #[error("unsupported feature: {0}")]
+    Unsupported(String),
+    #[error("inbound error: {0}")]
+    Inbound(String),
+    #[error("dns error: {0}")]
+    Dns(String),
+    #[error("route error: {0}")]
+    Route(String),
+    #[error("probe error: {0}")]
+    Probe(String),
+}
+
+pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
+    let rule_sets = Arc::new(RuleSetTable::new());
+
+    let (dns, dns_server) = build_dns(&config.dns, rule_sets.clone(), counters.clone())?;
+
+    let probe = build_probe(config, counters.clone())?;
+    if let Some(engine) = &dns {
+        probe.set_dns_engine(Arc::clone(engine));
+    }
+
+    let mut urltest_refresh = None;
+    let (outbounds, router, outbound_tags) =
+        build_route(config, rule_sets.clone(), &probe, &mut urltest_refresh)?;
+    let _ = outbounds;
+
+    let udp_timeout = Duration::from_secs(60);
+    let inbound_context = InboundContext {
+        tag: String::new(),
+        router: Arc::clone(&router),
+        dns: dns.clone(),
+        counters: counters.clone(),
+        udp_timeout,
+        auth_users: Vec::new(),
+    };
+
+    let mut inbounds: Vec<Arc<dyn Inbound>> = Vec::new();
+    let mut inbound_tags = Vec::new();
+    for inbound in &config.inbounds {
+        let object: Arc<dyn Inbound> = match &inbound.kind {
+            InboundKind::Socks(opts) => Arc::new(SocksInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(1080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+                opts.udp_timeout.map(|v| v.get()).unwrap_or(udp_timeout),
+            )),
+            InboundKind::Http(opts) => Arc::new(HttpInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(8080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+            )),
+            InboundKind::Mixed(opts) => Arc::new(MixedInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(1080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+            )),
+            InboundKind::Direct(opts) => {
+                let address = opts.override_address.clone().ok_or_else(|| {
+                    BuildError::Config("direct inbound requires override_address".into())
+                })?;
+                Arc::new(DirectInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    address,
+                    opts.override_port.unwrap_or(0),
+                ))
+            }
+            InboundKind::Tun(_) => return Err(BuildError::Unsupported(
+                "tun inbound needs CAP_NET_ADMIN and a TUN device; not implemented on this host"
+                    .into(),
+            )),
+        };
+        inbound_tags.push(inbound.tag.clone());
+        inbounds.push(object);
+    }
+
+    Ok(Built {
+        dns,
+        dns_server,
+        probe,
+        router,
+        inbounds,
+        inbound_context,
+        inbound_tags,
+        outbound_tags,
+        counters,
+        urltest_refresh,
+    })
+}
+
+fn build_dns(
+    opts: &DnsOptions,
+    rule_sets: Arc<RuleSetTable>,
+    counters: Arc<Counters>,
+) -> Result<(Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>), BuildError> {
+    if opts.servers.is_empty() && opts.rules.is_empty() {
+        return Ok((None, None));
+    }
+    let timeout = opts
+        .timeout
+        .map(|v| v.get())
+        .unwrap_or_else(|| Duration::from_secs(5));
+
+    let mut hosts = Hosts::new();
+    let mut fakeip = None;
+    for server in &opts.servers {
+        match transport_type(server).as_str() {
+            "hosts" => {
+                if let Some(predefined) = &server.predefined {
+                    for (domain, ips) in predefined {
+                        let parsed: Vec<std::net::IpAddr> =
+                            ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+                        hosts.insert(domain, parsed);
+                    }
+                }
+            }
+            "fakeip" => {
+                fakeip = Some(
+                    FakeIpPool::new(server.inet4_range.as_deref(), server.inet6_range.as_deref())
+                        .map_err(BuildError::Dns)?,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+    for server in &opts.servers {
+        let kind = transport_type(server);
+        if matches!(kind.as_str(), "hosts" | "fakeip") {
+            continue;
+        }
+        let exchange = build_exchange(server, &kind, timeout, counters.clone())?;
+        transports.insert(server.tag.clone(), exchange);
+    }
+
+    let rules = compile_dns_rules(&opts.rules, &rule_sets).map_err(BuildError::Dns)?;
+    let strategy = opts
+        .strategy
+        .as_deref()
+        .and_then(Strategy::parse)
+        .unwrap_or(Strategy::PreferIpv4);
+    let default = opts
+        .final_server
+        .clone()
+        .or_else(|| opts.servers.first().map(|s| s.tag.clone()));
+
+    let router = DnsRouter::new(
+        rules,
+        default,
+        transports,
+        fakeip,
+        Arc::new(hosts),
+        strategy,
+        rule_sets,
+    );
+    let cache = if opts.disable_cache {
+        None
+    } else {
+        let capacity = opts.cache_capacity.unwrap_or(4096) as usize;
+        Some(DnsCache::new(capacity, 10, 3600))
+    };
+    let engine = DnsEngine::new(DnsEngineConfig {
+        router: Arc::new(router),
+        cache,
+        timeout,
+        retries: 2,
+        counters,
+    });
+
+    let dns_server = match opts.listen_port {
+        Some(port) => {
+            let listen = opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into());
+            let ip: std::net::IpAddr = listen
+                .parse()
+                .map_err(|_| BuildError::Config("dns.listen must be an IP address".into()))?;
+            let addr = SocksAddr::new_ip(ip, port);
+            Some(DnsServer::new(
+                Arc::clone(&engine),
+                DnsServerConfig {
+                    listen: addr,
+                    inbound_tag: "dns-in".into(),
+                    udp: opts.udp,
+                    tcp: opts.tcp,
+                    ..Default::default()
+                },
+            ))
+        }
+        None => None,
+    };
+
+    Ok((Some(engine), dns_server))
+}
+
+fn transport_type(server: &DnsServerOption) -> String {
+    if let Some(kind) = &server.server_type {
+        return kind.to_ascii_lowercase();
+    }
+    let address = server
+        .server
+        .clone()
+        .or_else(|| server.address.clone())
+        .unwrap_or_default();
+    if address.starts_with("https://") {
+        "https".into()
+    } else if address.starts_with("tls://") {
+        "tls".into()
+    } else if address.starts_with("tcp://") {
+        "tcp".into()
+    } else if address.starts_with("quic://") {
+        "quic".into()
+    } else if address.starts_with("h3://") {
+        "h3".into()
+    } else {
+        "udp".into()
+    }
+}
+
+fn server_addr(server: &DnsServerOption, default_port: u16) -> Result<(String, u16), BuildError> {
+    let raw = server
+        .server
+        .clone()
+        .or_else(|| server.address.clone())
+        .ok_or_else(|| BuildError::Dns(format!("dns server `{}` has no address", server.tag)))?;
+    let raw = raw
+        .trim_start_matches("https://")
+        .trim_start_matches("tls://")
+        .trim_start_matches("tcp://")
+        .trim_start_matches("udp://");
+    let without_path = raw.split('/').next().unwrap_or(raw);
+    let port = server.server_port.unwrap_or(default_port);
+    let (host, embedded_port) = split_host_port(without_path, port)?;
+    Ok((host, embedded_port))
+}
+
+fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16), BuildError> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| BuildError::Dns(format!("invalid IPv6 address `{input}`")))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        return Ok((host.to_string(), port));
+    }
+    if input.matches(':').count() == 1 {
+        let (host, port) = input.rsplit_once(':').unwrap();
+        if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
+            return Ok((
+                host.to_string(),
+                port.parse()
+                    .map_err(|_| BuildError::Dns("bad port".into()))?,
+            ));
+        }
+    }
+    Ok((input.to_string(), default_port))
+}
+
+fn build_exchange(
+    server: &DnsServerOption,
+    kind: &str,
+    timeout: Duration,
+    _counters: Arc<Counters>,
+) -> Result<Arc<dyn Exchange>, BuildError> {
+    if server.detour.is_some() && kind == "udp" {
+        return Err(BuildError::Unsupported(format!(
+            "dns server `{}` uses udp with detour `{}`; UDP over proxy (UOT) is not implemented yet",
+            server.tag,
+            server.detour.clone().unwrap_or_default()
+        )));
+    }
+    if server.detour.is_some() && kind != "https" {
+        return Err(BuildError::Unsupported(format!(
+            "dns server `{}`: detour is only supported for https transport today",
+            server.tag
+        )));
+    }
+    let dialer = DirectDialer::new("dns-direct", timeout);
+    match kind {
+        "udp" => {
+            let (host, port) = server_addr(server, 53)?;
+            let addr = parse_host_addr(&host, port);
+            Ok(Arc::new(UdpTransport::new(server.tag.clone(), addr, dialer, timeout, None)))
+        }
+        "tcp" => {
+            let (host, port) = server_addr(server, 53)?;
+            Ok(Arc::new(StreamTransport::tcp(server.tag.clone(), parse_host_addr(&host, port), dialer, timeout)))
+        }
+        "tls" => {
+            let (host, port) = server_addr(server, 853)?;
+            let config = rbx_dns::tls_client::client_config(&Default::default())
+                .map_err(|e| BuildError::Dns(e.to_string()))?;
+            Ok(Arc::new(StreamTransport::tls(
+                server.tag.clone(),
+                parse_host_addr(&host, port),
+                dialer,
+                timeout,
+                config,
+                host,
+            )))
+        }
+        "https" => {
+            let (host, port) = server_addr(server, 443)?;
+            let url = match &server.server {
+                Some(s) if s.starts_with("https://") => s.clone(),
+                _ => {
+                    let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                    format!("https://{host}:{port}{path}")
+                }
+            };
+            Ok(Arc::new(
+                HttpsTransport::new(server.tag.clone(), url, timeout, false, server.method.as_deref(), server.headers.clone())
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+            ))
+        }
+        "quic" | "h3" => Err(BuildError::Unsupported(format!(
+            "dns transport `{kind}` requires a QUIC stack that is not implemented yet (server `{}`)",
+            server.tag
+        ))),
+        "local" | "dhcp" | "mdns" => Err(BuildError::Unsupported(format!(
+            "dns transport `{kind}` is platform specific and not implemented yet (server `{})",
+            server.tag
+        ))),
+        other => Err(BuildError::Unsupported(format!("unknown dns transport `{other}`"))),
+    }
+}
+
+fn parse_host_addr(host: &str, port: u16) -> SocksAddr {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => SocksAddr::new_ip(ip, port),
+        Err(_) => SocksAddr::new_domain(host, port),
+    }
+}
+
+fn build_probe(config: &Config, counters: Arc<Counters>) -> Result<Arc<ProbeEngine>, BuildError> {
+    let testing = &config.testing;
+    let probe_config = ProbeConfig {
+        concurrency: testing.parallelism.max(1),
+        timeout: testing.timeout.get(),
+        samples: 1,
+        sample_interval: Duration::from_millis(100),
+        history_capacity: 512,
+        max_body_bytes: 64 * 1024,
+        retries: 1,
+    };
+    let engine = ProbeEngine::new(probe_config).map_err(|e| BuildError::Probe(e.to_string()))?;
+    let _ = counters;
+    Ok(engine)
+}
+
+fn build_route(
+    config: &Config,
+    rule_sets: Arc<RuleSetTable>,
+    probe: &Arc<ProbeEngine>,
+    urltest_refresh: &mut Option<Arc<RefreshHandle>>,
+) -> Result<(Vec<Arc<dyn Outbound>>, Arc<Router>, Vec<String>), BuildError> {
+    let registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let mut simple: Vec<Arc<dyn Outbound>> = Vec::new();
+    let mut all: Vec<Arc<dyn Outbound>> = Vec::new();
+    let mut tags = Vec::new();
+
+    // Pass 1: non-group outbounds.
+    for outbound in &config.outbounds {
+        let object: Arc<dyn Outbound> = match &outbound.kind {
+            OutboundKind::Direct(opts) => Arc::new(
+                DirectOutbound::new(outbound.tag.clone(), None)
+                    .with_override(opts.override_address.clone(), opts.override_port)
+                    .with_bind_interface(opts.bind_interface.clone()),
+            ),
+            OutboundKind::Block => Arc::new(BlockOutbound::new(outbound.tag.clone())),
+            OutboundKind::Socks(opts) => {
+                let port = opts.server_port.unwrap_or(1080);
+                Arc::new(Socks5Outbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    None,
+                    opts.username.clone(),
+                    opts.password.clone(),
+                ))
+            }
+            OutboundKind::Http(opts) => {
+                let port = opts.server_port.unwrap_or(8080);
+                Arc::new(HttpOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    opts.username.clone(),
+                    opts.password.clone(),
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::Shadowsocks(_)
+            | OutboundKind::Vmess(_)
+            | OutboundKind::Vless(_)
+            | OutboundKind::Trojan(_) => {
+                return Err(BuildError::Unsupported(format!(
+                    "outbound `{}` ({}): protocol data plane is not implemented yet",
+                    outbound.tag,
+                    outbound.outbound_type()
+                )));
+            }
+            OutboundKind::Selector(_)
+            | OutboundKind::UrlTest(_)
+            | OutboundKind::Fallback(_)
+            | OutboundKind::LoadBalance(_) => continue,
+        };
+        registry
+            .write()
+            .insert(outbound.tag.clone(), Arc::clone(&object));
+        tags.push(outbound.tag.clone());
+        simple.push(Arc::clone(&object));
+    }
+
+    // Pass 2: groups see all simple members through the registry.
+    let mut refresh: Option<Arc<RefreshHandle>> = None;
+    for outbound in &config.outbounds {
+        let object: Arc<dyn Outbound> = match &outbound.kind {
+            OutboundKind::Selector(opts) => {
+                let default = opts
+                    .default
+                    .clone()
+                    .or_else(|| opts.outbounds.first().cloned())
+                    .ok_or_else(|| {
+                        BuildError::Config(format!("selector `{}` has no outbounds", outbound.tag))
+                    })?;
+                Arc::new(SelectorGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    default,
+                ))
+            }
+            OutboundKind::Fallback(opts) => {
+                let default = opts
+                    .default
+                    .clone()
+                    .or_else(|| opts.outbounds.first().cloned())
+                    .ok_or_else(|| {
+                        BuildError::Config(format!("fallback `{}` has no outbounds", outbound.tag))
+                    })?;
+                Arc::new(SelectorGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    default,
+                ))
+            }
+            OutboundKind::LoadBalance(opts) => Arc::new(LoadBalanceGroup::new(
+                outbound.tag.clone(),
+                registry.clone(),
+                opts.outbounds.clone(),
+            )),
+            OutboundKind::UrlTest(opts) => {
+                let group = Arc::new(UrlTestGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    Arc::clone(probe),
+                    opts.tolerance.unwrap_or(50) as f64,
+                ));
+                let period = opts
+                    .interval
+                    .map(|v| v.get())
+                    .unwrap_or_else(|| Duration::from_secs(60));
+                refresh = Some(Arc::new(RefreshHandle {
+                    group: Arc::clone(&group),
+                    period,
+                }));
+                group
+            }
+            _ => continue,
+        };
+        registry
+            .write()
+            .insert(outbound.tag.clone(), Arc::clone(&object));
+        tags.push(outbound.tag.clone());
+        all.push(object);
+    }
+
+    let default_outbound = config
+        .route
+        .final_outbound
+        .clone()
+        .or_else(|| tags.first().cloned());
+
+    let mut builder = RouterBuilder::new(rule_sets).rules(config.route.rules.clone());
+    if let Some(tag) = default_outbound {
+        builder = builder.default_outbound(tag);
+    }
+    for outbound in simple.into_iter().chain(all) {
+        builder = builder.add_outbound(outbound);
+    }
+    let router = Arc::new(
+        builder
+            .build()
+            .map_err(|e| BuildError::Route(e.to_string()))?,
+    );
+    *urltest_refresh = refresh;
+    Ok((Vec::new(), router, tags))
+}

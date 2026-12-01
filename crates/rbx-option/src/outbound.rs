@@ -1,0 +1,328 @@
+//! Outbound option schema and typed parsing.
+
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+use crate::duration::DurationValue;
+use crate::tls::OutboundTlsOptions;
+use crate::transport::TransportOptions;
+use crate::ConfigError;
+
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    pub tag: String,
+    pub kind: OutboundKind,
+    pub raw: Table,
+}
+
+impl Outbound {
+    pub fn outbound_type(&self) -> &'static str {
+        match &self.kind {
+            OutboundKind::Direct(_) => "direct",
+            OutboundKind::Block => "block",
+            OutboundKind::Socks(_) => "socks",
+            OutboundKind::Http(_) => "http",
+            OutboundKind::Shadowsocks(_) => "shadowsocks",
+            OutboundKind::Vmess(_) => "vmess",
+            OutboundKind::Vless(_) => "vless",
+            OutboundKind::Trojan(_) => "trojan",
+            OutboundKind::Selector(_) => "selector",
+            OutboundKind::UrlTest(_) => "urltest",
+            OutboundKind::Fallback(_) => "fallback",
+            OutboundKind::LoadBalance(_) => "loadbalance",
+        }
+    }
+
+    pub fn group_members(&self) -> Option<&[String]> {
+        match &self.kind {
+            OutboundKind::Selector(o) => Some(&o.outbounds),
+            OutboundKind::UrlTest(o) => Some(&o.outbounds),
+            OutboundKind::Fallback(o) => Some(&o.outbounds),
+            OutboundKind::LoadBalance(o) => Some(&o.outbounds),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum OutboundKind {
+    Direct(DirectOutboundOptions),
+    Block,
+    Socks(SocksOutboundOptions),
+    Http(HttpOutboundOptions),
+    Shadowsocks(ShadowsocksOutboundOptions),
+    Vmess(VmessOutboundOptions),
+    Vless(VlessOutboundOptions),
+    Trojan(TrojanOutboundOptions),
+    Selector(GroupOutboundOptions),
+    UrlTest(UrlTestOutboundOptions),
+    Fallback(GroupOutboundOptions),
+    LoadBalance(LoadBalanceOptions),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectOutboundOptions {
+    #[serde(default)]
+    pub override_address: Option<String>,
+    #[serde(default)]
+    pub override_port: Option<u16>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SocksOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub udp_over_tcp: Option<bool>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub headers: Option<Table>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowsocksOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    pub method: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub plugin: Option<String>,
+    #[serde(default)]
+    pub plugin_opts: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub udp_over_tcp: Option<bool>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmessOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    pub uuid: String,
+    #[serde(default)]
+    pub security: Option<String>,
+    #[serde(default)]
+    pub alter_id: Option<u32>,
+    #[serde(default)]
+    pub global_padding: Option<bool>,
+    #[serde(default)]
+    pub authenticated_length: Option<bool>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub transport: Option<TransportOptions>,
+    #[serde(default)]
+    pub packet_encoding: Option<String>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    pub uuid: String,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub transport: Option<TransportOptions>,
+    #[serde(default)]
+    pub packet_encoding: Option<String>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrojanOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    pub password: String,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub transport: Option<TransportOptions>,
+    #[serde(default)]
+    pub multiplex: Option<Table>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupOutboundOptions {
+    #[serde(default)]
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub interrupt_exist_connections: bool,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlTestOutboundOptions {
+    #[serde(default)]
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub interval: Option<DurationValue>,
+    #[serde(default)]
+    pub tolerance: Option<u16>,
+    #[serde(default)]
+    pub idle_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub interrupt_exist_connections: bool,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadBalanceOptions {
+    #[serde(default)]
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub interrupt_exist_connections: bool,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+impl Outbound {
+    pub fn parse(table: Table) -> Result<Self, ConfigError> {
+        let tag = table
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ConfigError::invalid("outbounds", "every outbound requires a `tag`"))?
+            .to_string();
+        let kind = table
+            .get("type")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ConfigError::invalid(format!("outbounds[{tag}]"), "missing `type`"))?
+            .to_string();
+
+        let mut opts = table.clone();
+        opts.remove("tag");
+        opts.remove("type");
+
+        let context = format!("outbounds[{tag}]");
+        let kind = match kind.as_str() {
+            "direct" => OutboundKind::Direct(typed(&context, opts)?),
+            "block" => OutboundKind::Block,
+            "socks" => OutboundKind::Socks(typed(&context, opts)?),
+            "http" => OutboundKind::Http(typed(&context, opts)?),
+            "shadowsocks" => OutboundKind::Shadowsocks(typed(&context, opts)?),
+            "vmess" => OutboundKind::Vmess(typed(&context, opts)?),
+            "vless" => OutboundKind::Vless(typed(&context, opts)?),
+            "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
+            "selector" => OutboundKind::Selector(typed(&context, opts)?),
+            "urltest" => OutboundKind::UrlTest(typed(&context, opts)?),
+            "fallback" => OutboundKind::Fallback(typed(&context, opts)?),
+            "loadbalance" => OutboundKind::LoadBalance(typed(&context, opts)?),
+            other => {
+                return Err(ConfigError::unsupported(
+                    context,
+                    format!(
+                        "outbound type `{other}` is not implemented in this build (implemented: \
+                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, selector, \
+                         urltest, fallback, loadbalance)"
+                    ),
+                ))
+            }
+        };
+        Ok(Outbound {
+            tag,
+            kind,
+            raw: table,
+        })
+    }
+
+    pub fn to_table(&self) -> Table {
+        self.raw.clone()
+    }
+}
+
+fn typed<T: serde::de::DeserializeOwned>(context: &str, table: Table) -> Result<T, ConfigError> {
+    let value = toml::Value::Table(table);
+    T::deserialize(value).map_err(|e| ConfigError::invalid(context, e.to_string()))
+}

@@ -1,0 +1,274 @@
+//! DNS cache with TTL clamping, negative caching, LRU eviction and hit statistics.
+
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lru::LruCache;
+use parking_lot::Mutex;
+
+use crate::message::Message;
+use crate::name::Name;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CacheKey {
+    pub name: Name,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+impl CacheKey {
+    pub fn from_query(msg: &Message) -> Option<CacheKey> {
+        let q = msg.question()?;
+        Some(CacheKey {
+            name: q.name.clone(),
+            qtype: q.qtype.code(),
+            qclass: q.qclass,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    message: Message,
+    inserted: Instant,
+    ttl: Duration,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+    pub expired: u64,
+}
+
+#[derive(Debug)]
+pub struct DnsCache {
+    inner: Mutex<LruCache<CacheKey, CacheEntry>>,
+    ttl_min: u32,
+    ttl_max: u32,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    inserts: AtomicU64,
+    evictions: AtomicU64,
+    expired: AtomicU64,
+    capacity: usize,
+}
+
+impl DnsCache {
+    pub fn new(capacity: usize, ttl_min: u32, ttl_max: u32) -> Arc<Self> {
+        let capacity = capacity.max(1);
+        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
+        Arc::new(Self {
+            inner: Mutex::new(LruCache::new(cap)),
+            ttl_min: ttl_min.min(ttl_max),
+            ttl_max,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            capacity,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a cached response with TTLs decremented by the time spent in the cache.
+    pub fn get(&self, key: &CacheKey) -> Option<Message> {
+        let mut guard = self.inner.lock();
+        let now = Instant::now();
+        let expired = match guard.peek(key) {
+            Some(entry) => entry.inserted.elapsed() >= entry.ttl,
+            None => false,
+        };
+        if expired {
+            guard.pop(key);
+            self.expired.fetch_add(1, Ordering::Relaxed);
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let entry = guard.get(key)?.clone();
+        let elapsed = now.duration_since(entry.inserted).as_secs() as u32;
+        let mut message = entry.message;
+        let remaining = (entry.ttl.as_secs() as u32).saturating_sub(elapsed);
+        for record in message
+            .answers
+            .iter_mut()
+            .chain(message.authorities.iter_mut())
+            .chain(message.additionals.iter_mut())
+        {
+            record.ttl = record.ttl.min(remaining);
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(message)
+    }
+
+    /// Inserts a response, applying negative caching rules for empty answers.
+    pub fn insert(&self, key: CacheKey, mut message: Message) {
+        let rcode = message.response_code();
+        if !rcode.is_success() && !rcode.is_nxdomain() {
+            // SERVFAIL/REFUSED and other failures are never cached.
+            return;
+        }
+        let ttl = if !message.answers.is_empty() {
+            message.min_answer_ttl()
+        } else {
+            message.negative_ttl().unwrap_or(30).min(300)
+        };
+        let ttl = ttl.clamp(self.ttl_min, self.ttl_max);
+        if ttl == 0 {
+            return;
+        }
+        for record in message.answers.iter_mut() {
+            record.ttl = ttl;
+        }
+        for record in message
+            .authorities
+            .iter_mut()
+            .chain(message.additionals.iter_mut())
+        {
+            record.ttl = record.ttl.min(ttl);
+        }
+        message
+            .additionals
+            .retain(|r| r.rtype != crate::record::RecordType::Opt);
+        let mut guard = self.inner.lock();
+        if guard.len() >= self.capacity && !guard.contains(&key) {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        guard.put(
+            key,
+            CacheEntry {
+                message,
+                inserted: Instant::now(),
+                ttl: Duration::from_secs(ttl as u64),
+            },
+        );
+        self.inserts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn remove(&self, key: &CacheKey) -> bool {
+        self.inner.lock().pop(key).is_some()
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().clear();
+    }
+
+    pub fn purge_expired(&self) -> usize {
+        let mut guard = self.inner.lock();
+        let now = Instant::now();
+        let expired: Vec<CacheKey> = guard
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.inserted) >= entry.ttl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = expired.len();
+        for key in expired {
+            guard.pop(&key);
+        }
+        self.expired.fetch_add(count as u64, Ordering::Relaxed);
+        count
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            inserts: self.inserts.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            expired: self.expired.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn hit_ratio(&self) -> f64 {
+        let stats = self.stats();
+        let total = stats.hits + stats.misses;
+        if total == 0 {
+            0.0
+        } else {
+            stats.hits as f64 / total as f64
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::ResponseCode;
+    use crate::record::{RData, RecordType};
+    use std::net::Ipv4Addr;
+
+    fn response(ttl: u32) -> Message {
+        let query = Message::new_query(1, Name::parse("example.com").unwrap(), RecordType::A);
+        let mut m = Message::response_for(&query, ResponseCode::NOERROR);
+        m.answers.push(crate::message::Record {
+            name: Name::parse("example.com").unwrap(),
+            rtype: RecordType::A,
+            class: 1,
+            ttl,
+            rdata: RData::A(Ipv4Addr::new(1, 2, 3, 4)),
+        });
+        m
+    }
+
+    #[test]
+    fn hit_and_ttl_clamp() {
+        let cache = DnsCache::new(16, 10, 3600);
+        let key = CacheKey {
+            name: Name::parse("example.com").unwrap(),
+            qtype: 1,
+            qclass: 1,
+        };
+        cache.insert(key.clone(), response(5));
+        let hit = cache.get(&key).expect("cached");
+        assert_eq!(
+            hit.answers[0].ttl, 10,
+            "ttl is clamped to the configured minimum"
+        );
+        assert_eq!(
+            hit.answer_ips()[0],
+            "1.2.3.4".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(cache.stats().hits, 1);
+    }
+
+    #[test]
+    fn lru_eviction() {
+        let cache = DnsCache::new(2, 1, 100);
+        for name in ["a.com", "b.com", "c.com"] {
+            let key = CacheKey {
+                name: Name::parse(name).unwrap(),
+                qtype: 1,
+                qclass: 1,
+            };
+            cache.insert(key, response(60));
+        }
+        assert!(cache.len() <= 2);
+        assert_eq!(cache.stats().evictions, 1);
+    }
+
+    #[test]
+    fn does_not_cache_servfail() {
+        let cache = DnsCache::new(4, 1, 100);
+        let query = Message::new_query(1, Name::parse("x.com").unwrap(), RecordType::A);
+        let m = Message::response_for(&query, ResponseCode::SERVFAIL);
+        let key = CacheKey::from_query(&query).unwrap();
+        cache.insert(key.clone(), m);
+        assert!(cache.get(&key).is_none());
+    }
+}

@@ -1,0 +1,122 @@
+//! Direct and block outbounds, implemented on Tokio sockets.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use rbx_common::net::dial_tcp;
+use rbx_dns::engine::DnsEngine;
+use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
+use tokio::net::{TcpStream, UdpSocket};
+
+pub struct DirectOutbound {
+    tag: String,
+    dns: Option<Arc<DnsEngine>>,
+    override_address: Option<String>,
+    override_port: Option<u16>,
+    connect_timeout: Duration,
+    bind_interface: Option<String>,
+}
+
+impl DirectOutbound {
+    pub fn new(tag: impl Into<String>, dns: Option<Arc<DnsEngine>>) -> Self {
+        Self {
+            tag: tag.into(),
+            dns,
+            override_address: None,
+            override_port: None,
+            connect_timeout: Duration::from_secs(10),
+            bind_interface: None,
+        }
+    }
+
+    pub fn with_override(mut self, address: Option<String>, port: Option<u16>) -> Self {
+        self.override_address = address;
+        self.override_port = port;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_bind_interface(mut self, interface: Option<String>) -> Self {
+        self.bind_interface = interface;
+        self
+    }
+
+    pub fn dns(&self) -> Option<&Arc<DnsEngine>> {
+        self.dns.as_ref()
+    }
+
+    fn apply_override(&self, addr: SocketAddr) -> SocketAddr {
+        let ip = match &self.override_address {
+            Some(raw) => raw.parse::<IpAddr>().ok(),
+            None => None,
+        };
+        let port = self.override_port.unwrap_or_else(|| addr.port());
+        SocketAddr::new(ip.unwrap_or_else(|| addr.ip()), port)
+    }
+}
+
+#[async_trait]
+impl Outbound for DirectOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> OutboundKind {
+        OutboundKind::Direct
+    }
+
+    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+        let addr = self.apply_override(target.resolve(self.dns.as_deref()).await?);
+        if self.bind_interface.is_some() {
+            tracing::debug!(interface = ?self.bind_interface, "bind_interface is not applied yet (needs SO_BINDTODEVICE); dialing normally");
+        }
+        Ok(dial_tcp(addr, self.connect_timeout, None).await?)
+    }
+
+    async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
+        let addr = self.apply_override(target.resolve(self.dns.as_deref()).await?);
+        let bind = match addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(addr).await?;
+        Ok(socket)
+    }
+}
+
+pub struct BlockOutbound {
+    tag: String,
+}
+
+impl BlockOutbound {
+    pub fn new(tag: impl Into<String>) -> Self {
+        Self { tag: tag.into() }
+    }
+}
+
+#[async_trait]
+impl Outbound for BlockOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> OutboundKind {
+        OutboundKind::Block
+    }
+
+    async fn connect(&self, target: &OutboundTarget) -> Result<TcpStream, OutboundError> {
+        tracing::debug!(target = %target.display(), "blocked by outbound");
+        Err(OutboundError::Blocked)
+    }
+
+    async fn connect_udp(&self, _target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
+        Err(OutboundError::Blocked)
+    }
+}

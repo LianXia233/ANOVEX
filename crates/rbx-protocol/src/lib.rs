@@ -1,0 +1,17 @@
+//! Inbounds, outbounds and the data plane.
+//!
+//! SOCKS5 (including UDP associate), HTTP proxy (CONNECT and absolute-form), mixed sniffing,
+//! direct and block outbounds are implemented natively on Tokio. Protocols that are only typed
+//! at the configuration layer currently return an explicit error instead of pretending to work.
+
+pub mod inbound;
+pub mod outbound;
+pub mod outbound_clients;
+
+pub use inbound::direct::DirectInbound;
+pub use inbound::http::HttpInbound;
+pub use inbound::mixed::MixedInbound;
+pub use inbound::socks::SocksInbound;
+pub use inbound::{Inbound, InboundContext, InboundError};
+pub use outbound::{BlockOutbound, DirectOutbound};
+pub use outbound_clients::{HttpOutbound, Socks5Outbound};

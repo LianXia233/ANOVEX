@@ -1,0 +1,73 @@
+# Feature Matrix
+
+状态：NOT_ANALYZED / ANALYZED / PLANNED / IN_PROGRESS / IMPLEMENTED / TESTED / COMPATIBLE / STABLE / BLOCKED / NOT_SUPPORTED
+代码存在 ≠ 实现 ≠ 测试 ≠ 兼容 ≠ 稳定。
+
+## 基础设施
+
+| 功能 | sing-box 参考 | Rust 位置 | 实现 | 测试 | 兼容 | 备注 |
+|---|---|---|---|---|---|---|
+| 配置解析/校验 | option/*, common/json | crates/rbx-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
+| 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`RBX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
+| 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff） | IN_PROGRESS | TESTED(diff) | 部分 | 只有 diff，无应用/回滚 |
+| 规则集 inline/local/remote | option/rule_set + rule/rule_set | rbx-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline) | 部分 | 缺 SRS binary |
+| 规则集 binary(SRS) | rule/rule_set/binary | — | NOT_SUPPORTED | — | — | 需二进制格式解析，P2 |
+
+## DNS
+
+| 功能 | 参考 | Rust 位置 | 实现 | 测试 | 备注 |
+|---|---|---|---|---|---|
+| 报文编解码 | dns/message | rbx-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、扩展 rcode |
+| DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp |
+| 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
+| UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |
+| DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED(单元) | |
+| DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED(单元) | RFC8484 POST/GET |
+| DoQ / DoH3 | transport/quic,h3 | — | NOT_SUPPORTED | — | 需 quinn/h3 |
+| hosts | transport/hosts | hosts.rs | IMPLEMENTED | TESTED | |
+| fakeip | transport/fakeip | fakeip.rs | IMPLEMENTED | TESTED | v4/v6 池 + 持久化 |
+| local(mDNS/DHCP 等) | transport/local,mdns,dhcp | — | NOT_SUPPORTED | — | 平台相关 |
+| DNS 规则路由 | dns/router | router.rs | IMPLEMENTED | TESTED | 首条匹配 |
+| DNS 故障切换/健康 | dns/router + 自研 | engine.rs | IMPLEMENTED | TESTED | 3 次失败 5s 冷却 |
+| 内置 DNS 服务端 | dns/server? (inbound) | server.rs | IMPLEMENTED | 未集成 | UDP/TCP + 并发上限 |
+| DNS 接管（系统 DNS/防火墙） | daemon/platform | — | PLANNED | — | rbx-platform |
+
+## 协议
+
+见 `docs/PROTOCOL_MATRIX.md`。
+
+| 功能 | 参考 | Rust 位置 | 实现 | 测试 |
+|---|---|---|---|---|
+| SOCKS5 入站（CONNECT + UDP ASSOCIATE） | protocol/socks | rbx-protocol/inbound/socks.rs | IMPLEMENTED | TESTED（e2e 隧道 + 链路） |
+| HTTP 入站（CONNECT + absolute-form） | protocol/http | rbx-protocol/inbound/http.rs | IMPLEMENTED | TESTED（e2e） |
+| mixed 入站（首字节分流） | protocol/mixed | rbx-protocol/inbound/mixed.rs | IMPLEMENTED | TESTED（e2e 双协议） |
+| direct 入站（固定目标转发） | protocol/direct | rbx-protocol/inbound/direct.rs | IMPLEMENTED | 未集成测试 |
+| direct 出站（TCP/UDP） | outbound/direct | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED |
+| block 出站 | outbound/block | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
+| SOCKS5 出站 | outbound/socks | rbx-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
+| HTTP CONNECT 出站 | outbound/http | rbx-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
+| shadowsocks / vmess / vless / trojan / hysteria / tuic / anytls / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
+
+## 路由/代理组
+
+| 功能 | 参考 | Rust 位置 | 实现 | 测试 |
+|---|---|---|---|---|
+| 域名/IP/端口匹配 | route/rule + common | rbx-match | IMPLEMENTED | TESTED |
+| 进程/用户/接口/网络类型匹配 | route/rule | — | PLANNED | — |
+| GeoIP/GeoSite | route/geoip,geosite | — | PLANNED | — |
+| 路由引擎（rule→outbound + 默认出站） | route/router | rbx-route/router.rs | IMPLEMENTED | TESTED（e2e） |
+| selector（手动切换） | outbound/selector | rbx-route/group.rs | IMPLEMENTED | 单元级 |
+| urltest（延迟选路） | outbound/urltest | rbx-route/group.rs | IMPLEMENTED（按端点延迟） | 未测试切换行为 |
+| loadbalance（轮询） | outbound/loadbalance | rbx-route/group.rs | IMPLEMENTED | 未测试 |
+| fallback | outbound/fallback | rbx-route/group.rs（复用 selector） | IMPLEMENTED（仅手动） | — |
+
+## 探针 / 恢复 / 平台 / API
+
+| 功能 | 参考 | 实现 |
+|---|---|---|
+| 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
+| Recovery Engine | 自研（sing-box 无统一恢复） | PLANNED |
+| TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
+| nftables/iptables DNS 接管 | 自研 | PLANNED |
+| REST/WS API | experimental/clash-api, v2ray-api | PLANNED |
+| CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

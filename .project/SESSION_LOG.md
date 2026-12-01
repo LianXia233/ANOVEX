@@ -1,0 +1,35 @@
+# Development Session Log
+
+## 2026-12-02
+
+### 本次目标
+搭建 workspace 与持久化状态系统；实现 common/option/match；实现 DNS 引擎首版并编译测试通过。
+
+### 实际完成
+- 克隆并结构级分析 sing-box（1235 Go 文件 / 201708 行 / GPL-3.0），提取注册表、type 常量、规则字段、DNS 选项
+- 建立 Cargo workspace（12 crate）与目录结构
+- rbx-common：SocksAddr、consts、net（resolve/order_addrs/dial_tcp/bind_udp）、bufpool、stats、Dialer/DirectDialer
+- rbx-option：duration/tls/transport/rule/inbound/outbound/dns/route/config/validate/load/convert
+- rbx-match：domain/ip/port/rule/ruleset（含 remote 下载缓存）
+- rbx-dns：name/record/message/cache/tls_client/hosts/fakeip/router/engine/server + client{udp,stream,https}
+- 修复 8 个编译错误（serde_json 依赖、UdpSocket 共享、usize 截断、query 生命周期、rustls 版本切片、TTL clamp 语义、fakeip v6 分配、hosts 测试期望）
+
+### 修改文件
+crates/rbx-{common,option,match,dns}/**、Cargo.toml（workspace）
+
+### 测试结果
+`cargo build --workspace` OK；`cargo test --workspace` OK（rbx-dns 21、rbx-match 12、rbx-option 9）
+
+### 遗留问题
+协议/探针/恢复/平台/API/CLI 未实现；DNS 接管与 DoQ 未实现；无 git 提交
+
+### 续（同一会话）
+- 新增 rbx-probe：ProbeRequest/Report 分阶段计时（dns/tcp/tls/ttfb/total）、ICMP ping socket、HTTP/1.1 自研客户端、TLS 校验探测、Semaphore 并发上限、优先级队列 worker、单飞合并、历史与 P50/P95/丢包/抖动
+- 新增 rbx-route：Outbound trait + 注册表、规则→出站路由（拒绝/默认）、selector/urltest/loadbalance 组
+- 新增 rbx-protocol：socks5（含 UDP associate）、HTTP（CONNECT + absolute-form）、mixed、direct 入站；direct/block/socks/http 出站
+- 新增 rbx-runtime：从 TOML 装配 DNS 引擎/探针/路由/入站，启动即绑定，Ctrl-C 优雅退出；修复“所有入站共享空 tag”导致按 inbound 规则失效
+- 新增 rbx-cli：run/check/convert/probe；examples/config.toml 可校验并实际启动
+- 测试：新增 probe 6 项、runtime e2e 5 项（含 socks 出站链路），全 workspace 62 项通过
+
+### 下一步
+Shadowsocks AEAD 数据面；VMess/VLESS/Trojan；DoQ/DoH3；DNS 接管；Recovery Engine

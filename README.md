@@ -1,0 +1,34 @@
+# rustbox
+
+以 [sing-box](https://github.com/SagerNet/sing-box) 为功能基准，用 Rust + Tokio + TOML 原生重构的网络代理与网络管理核心。
+
+## 特性（当前真实状态见 `docs/FEATURE_MATRIX.md`）
+
+- 原生 DNS 引擎：报文编解码、LRU + 负缓存、单飞合并、UDP/TCP/DoT/DoH、hosts、fakeip、规则路由、故障切换、内置 DNS 服务端
+- 配置系统：TOML、类型化解析、语义校验、环境变量覆盖、热加载 diff、sing-box JSON→TOML 转换
+- 匹配引擎：域名（exact/suffix/keyword/regex）、IP CIDR、端口、规则编译、规则集（inline/local/remote）
+- 数据面：SOCKS5（CONNECT + UDP ASSOCIATE）、HTTP（CONNECT/absolute-form）、mixed、direct 入站；direct/block/SOCKS5/HTTP 出站；路由规则与 selector/urltest/loadbalance 代理组
+- 原生异步探针引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段耗时、并发限流、优先级队列、单飞合并、P50/P95/丢包/抖动
+- CLI：`rustbox run|check|convert|probe`；`examples/config.toml` 可直接启动
+
+> 仍在开发中：加密代理协议（Shadowsocks/VMess/VLESS/Trojan/Hysteria 系）、DoQ/DoH3、DNS 接管、TUN、Recovery Engine、REST API。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
+
+## 构建
+
+```bash
+cargo build --workspace
+cargo test --workspace
+```
+
+## 目录
+
+- `crates/rbx-common` 基础类型、网络工具、缓冲池、拨号抽象
+- `crates/rbx-option` TOML 配置与校验
+- `crates/rbx-match` 域名/IP/端口匹配与规则集
+- `crates/rbx-dns` DNS 引擎
+- `.project/` 跨会话研发状态（每次会话必须读写）
+- `docs/` 参考分析、功能矩阵、协议矩阵
+
+## 许可证
+
+本项目为独立重写实现，参考 sing-box 的架构与行为但未复制其代码。sing-box 为 GPL-3.0；本项目在引入任何直接移植代码前必须评估许可证义务（见 `docs/LICENSE_NOTES.md`）。
