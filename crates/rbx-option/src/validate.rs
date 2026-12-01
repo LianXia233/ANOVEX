@@ -1166,11 +1166,16 @@ fn validate_transport(transport: Option<&TransportOptions>, tag: &str) -> Result
     };
     let ty = transport.transport_type.as_str();
     match ty {
-        TRANSPORT_TCP | TRANSPORT_WS | TRANSPORT_HTTPUPGRADE | TRANSPORT_HTTP => {}
-        TRANSPORT_GRPC | TRANSPORT_HTTP2 | TRANSPORT_QUIC => {
+        TRANSPORT_TCP => {}
+        TRANSPORT_WS
+        | TRANSPORT_HTTPUPGRADE
+        | TRANSPORT_HTTP
+        | TRANSPORT_GRPC
+        | TRANSPORT_HTTP2
+        | TRANSPORT_QUIC => {
             return Err(ConfigError::unsupported(
                 format!("outbounds[{tag}].transport"),
-                format!("transport `{ty}` is not implemented in this build"),
+                format!("transport `{ty}` is not implemented in this build (only tcp)"),
             ))
         }
         other => {
