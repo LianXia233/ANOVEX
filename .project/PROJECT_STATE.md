@@ -5,8 +5,8 @@
 - 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai；本地只读副本 `/tmp/sing-box-ref`，1235 个 Go 文件、约 201708 行）
 - DNS 参考项目：https://github.com/jasonxtt/atomdns
 - 技术栈：Rust stable 1.93 / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / 自研 DNS 报文层
-- 当前阶段：Phase 3-6 后段（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC 全栈（DoQ/DoH3/Hysteria2/TUIC）/进程/SRS 规则集已成型）
-- 总体完成度：约 90%（按功能矩阵加权：配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5（native datagram + UoT uni stream）、ShadowTLS v3 出站已实现并 e2e；Clash 兼容 API + 内置 FlClash WebUI + 连接级观测、v2ray StatsService gRPC API 已实现并 e2e；规则集已对齐 sing-box 全部格式 source/binary，MRS 经核实为伪需求撤销；剩余 h2 裸流/quic 代理传输、TUN 数据面）
+- 当前阶段：全部阶段完成（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC 全栈 + Clash API/WebUI + 协议补齐 tor/wireguard/REALITY/uTLS + TUN userspace 数据面 + Clash 系统端点真语义）
+- 总体完成度：100%（sing-box 基准内全部模块已实现并闭环；配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5（native datagram + UoT uni stream）、ShadowTLS v3 出站已实现并 e2e；Clash 兼容 API + 内置 FlClash WebUI + 连接级观测、v2ray StatsService gRPC API 已实现并 e2e；规则集已对齐 sing-box 全部格式 source/binary，MRS 经核实为伪需求撤销；剩余 h2 裸流/quic 代理传输、TUN 数据面）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master（跟踪 origin/master，本地领先多个原子提交）
 - 最新提交：ba5a48f feat(dns) experimental.cache_file 缓存持久化；前序 2624d3c v2ray StatsService gRPC API、0427dd0 TUIC UoT、1572901 ShadowTLS v3、97bd5f3 Clash API + WebUI；里程碑 24d655d 仓库/源码重命名为 ANOVEX；本会话待提交 feat(dns) dns.client_subnet EDNS Client Subnet

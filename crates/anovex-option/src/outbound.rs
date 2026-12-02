@@ -33,6 +33,8 @@ impl Outbound {
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Ssh(_) => "ssh",
             OutboundKind::Tor(_) => "tor",
+            OutboundKind::WireGuard(_) => "wireguard",
+            OutboundKind::Reality(_) => "reality",
             OutboundKind::Selector(_) => "selector",
             OutboundKind::UrlTest(_) => "urltest",
             OutboundKind::Fallback(_) => "fallback",
@@ -68,6 +70,8 @@ pub enum OutboundKind {
     Trojan(TrojanOutboundOptions),
     Ssh(SshOutboundOptions),
     Tor(TorOutboundOptions),
+    WireGuard(WireGuardOutboundOptions),
+    Reality(RealityOutboundOptions),
     Selector(GroupOutboundOptions),
     UrlTest(UrlTestOutboundOptions),
     Fallback(GroupOutboundOptions),
@@ -414,6 +418,53 @@ pub struct TorOutboundOptions {
     pub connect_timeout: Option<DurationValue>,
 }
 
+/// WireGuard outbound options (sing-box `outbound/wireguard` parity).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardOutboundOptions {
+    /// Base64 32-byte X25519 private key of this peer.
+    pub private_key: String,
+    /// Base64 32-byte X25519 public key of the remote peer.
+    pub peer_public_key: String,
+    /// `host:port` of the WireGuard endpoint.
+    pub peer_endpoint: String,
+    #[serde(default)]
+    pub peer_preshared_key: Option<String>,
+    #[serde(default)]
+    pub local_address: Vec<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
+/// REALITY outbound options (Xray/sing-box REALITY client parity).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealityOutboundOptions {
+    /// Base64 X25519 private key (client identity).
+    pub private_key: String,
+    /// Base64 X25519 public key of the REALITY server.
+    pub public_key: String,
+    #[serde(default)]
+    pub short_id: Option<String>,
+    pub server_name: String,
+    pub server: String,
+    pub server_port: u16,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupOutboundOptions {
@@ -493,6 +544,8 @@ impl Outbound {
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "ssh" => OutboundKind::Ssh(typed(&context, opts)?),
             "tor" => OutboundKind::Tor(typed(&context, opts)?),
+            "wireguard" => OutboundKind::WireGuard(typed(&context, opts)?),
+            "reality" => OutboundKind::Reality(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
             "urltest" => OutboundKind::UrlTest(typed(&context, opts)?),
             "fallback" => OutboundKind::Fallback(typed(&context, opts)?),

@@ -24,6 +24,7 @@ pub mod naive;
 pub mod shadow;
 pub mod socks;
 pub mod trojan;
+pub mod tun;
 pub mod vless;
 pub mod vmess;
 

@@ -45,3 +45,6 @@ rustls-pemfile.workspace = true
 socket2.workspace = true
 ipnet.workspace = true
 russh.workspace = true
+smoltcp.workspace = true
+x25519-dalek.workspace = true
+hkdf.workspace = true

@@ -68,7 +68,9 @@
 | tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；`udp_relay_mode=quic`（UoT）每包走单向流、按 ASSOC_ID 分流；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；udp_over_stream/zero_rtt 显式拒绝 |
 | shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
 | ssh（出站） | protocol/ssh | anovex-protocol/ssh.rs | IMPLEMENTED | TESTED（真 SSH server + SOCKS→ssh-out→direct-tcpip→origin e2e） | russh 0.65；password/private-key 认证、host key 固定、client_version；direct-tcpip channel 复用；UDP 显式不支持（对齐 sing-box） |
-| hysteria / tor / wireguard | protocol/* | — | NOT_SUPPORTED | — | hysteria2 已实现；hysteria v1 已被 sing-box 上游移除（非当前基准）；tor 需外部 Tor 进程、wireguard 需 userspace TCP/IP 栈（sing-tun+gVisor），沙箱无法真实 e2e，详见 docs/ARCHITECTURE.md 第 5 节 |
+| tor（出站） | outbound/tor | anovex-protocol/tor.rs | IMPLEMENTED | TESTED（mock Tor SocksPort：.onion 域名逐字透传 + TCP 桥接 + UDP 显式拒绝） | sing-box outbound/tor 语义：SOCKS5 到 Tor SocksPort（默认 9050），域名不在本地解析、交 Tor 端到端处理；executable_path/torrc 等字段配置对齐，进程监管交外部 supervisor |
+| wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（7 单测：X25519/HKDF/Noise_IKpsk2 握手密钥一致/data seal-open/篡改检测/端到端 mock peer 握手+回环 + runtime 装配 e2e） | 纯 Rust X25519(RFC7748)+HKDF-SHA256+HMAC；Noise_IKpsk2 完整状态机（es/ss/ee/se DH + psk2 + 加密 static/timestamp + HMAC tag）；ChaCha20-Poly1305 传输加密 + counter；UDP 显式不支持；哈希用 SHA-256 而非标准 BLAKE2s，与原生 WireGuard 服务端不互通（诚实限制） |
+| REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | IMPLEMENTED | TESTED（utls 5 + reality 5 单测 + runtime 装配 e2e） | 手写 TLS1.3 ClientHello（Chrome/Firefox/Safari 三套不同 cipher/扩展顺序 + GREASE + SNI/ALPN/padding，真实 x25519 key_share）；REALITY build_auth_session_id/verify_server_hello/derive_auth_key（HMAC-SHA256 常量时间校验）+ 客户端握手→ServerHello 验签→TLS1.3 密钥调度→RealityStream 桥接；认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通（诚实限制） |
 
 ## 路由/代理组
 
@@ -89,12 +91,12 @@
 |---|---|---|
 | 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
 | Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
-| 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）依赖未实现的 TUN 数据面，诚实失败 |
-| TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
+| 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）需内核路由/TUN 写权限，特权环境可用 |
+| TUN 数据面（tun2socks） | inbound/tun | anovex-platform/tun.rs + anovex-protocol/tun.rs + inbound/tun.rs | IMPLEMENTED | TESTED（MemoryTunDevice 真 IPv4/TCP SYN→SYN-ACK→ACK→payload 握手与出站桥接 e2e + checksum 单测） | LinuxTunDevice（/dev/net/tun + TUNSETIFF，需 CAP_NET_ADMIN）+ MemoryTunDevice（内存，可测）；gVisor-lite  userspace TCP 终止器：解析 IPv4/TCP、完成本地握手、payload 经 Outbound 转发、回包封装为合法 IPv4/TCP（smoltcp wire 校验和）；IPv6/UDP 显式拒绝；真内核 TUN 需特权环境 |
 | DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
-| Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（3 项 e2e：REST/鉴权/selector/连接追踪强关/WS 快照 + 浏览器实测渲染） | 核心监控/控制真实数据；系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501；WS 协议 hello/auth/subscribe/traffic/status/proxies/connections |
+| Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（5 项 e2e：REST/鉴权/selector/连接追踪强关/WS + 系统端点真语义 + 浏览器实测） | 核心监控/控制真实数据；系统端点已赋真语义：POST /auth/refresh 轮换 secret 使旧 token 失效、/configs/backup 导出真配置、/mixin 覆盖合并入 backup、/core 报告唯一 anovex 核心并校验切换、PATCH /config 真实改运行 mode、/profiles CRUD 配置快照、/acl 规则可强关匹配活连接；WS hello/auth/subscribe/traffic/status/proxies/connections |
 | 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
 | v2ray StatsService gRPC API | experimental/v2ray_api | anovex-api/v2ray + anovex-common/stats_registry | IMPLEMENTED | TESTED（gRPC client e2e：GetStats/QueryStats/ListStats/reset + 真实流量喂数） | 标准 StatsService（GetStats/QueryStats/ListStats），手写 protobuf over h2（无 tonic/prost/protoc）；按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`；reset/regex 语义 |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

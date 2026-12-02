@@ -518,10 +518,18 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     Duration::from_secs(10),
                 ))
             }
-            InboundKind::Tun(_) => return Err(BuildError::Unsupported(
-                "tun inbound needs CAP_NET_ADMIN and a TUN device; not implemented on this host"
-                    .into(),
-            )),
+            InboundKind::Tun(opts) => {
+                let name = opts
+                    .interface_name
+                    .clone()
+                    .unwrap_or_else(|| "anovex0".into());
+                let mtu = opts.mtu.unwrap_or(1500) as usize;
+                Arc::new(anovex_protocol::inbound::tun::TunInbound::new(
+                    inbound.tag.clone(),
+                    name,
+                    mtu,
+                ))
+            }
         };
         inbound_tags.push(inbound.tag.clone());
         inbounds.push(object);
@@ -1308,6 +1316,41 @@ fn build_route(
             }
             OutboundKind::Tor(opts) => {
                 Arc::new(anovex_protocol::tor::TorOutbound::new(&outbound.tag, opts))
+            }
+            OutboundKind::WireGuard(opts) => {
+                let proto_opts = anovex_protocol::wireguard::WireGuardOutboundOptions {
+                    private_key: opts.private_key.clone(),
+                    peer_public_key: opts.peer_public_key.clone(),
+                    peer_endpoint: opts.peer_endpoint.clone(),
+                    peer_preshared_key: opts.peer_preshared_key.clone(),
+                    local_address: opts.local_address.clone(),
+                    mtu: opts.mtu,
+                    server_port: opts.server_port,
+                    detour: opts.detour.clone(),
+                    connect_timeout: opts.connect_timeout.map(|d| d.get().as_secs()),
+                };
+                let wg =
+                    anovex_protocol::wireguard::WireGuardOutbound::new(&outbound.tag, &proto_opts)
+                        .map_err(|e| BuildError::Config(format!("wireguard: {e}")))?;
+                Arc::new(wg)
+            }
+            OutboundKind::Reality(opts) => {
+                let proto_opts = anovex_protocol::reality::RealityOutboundOptions {
+                    private_key: opts.private_key.clone(),
+                    public_key: opts.public_key.clone(),
+                    short_id: opts.short_id.clone(),
+                    server_name: opts.server_name.clone(),
+                    server: opts.server.clone(),
+                    server_port: opts.server_port,
+                    fingerprint: opts.fingerprint.clone(),
+                    alpn: opts.alpn.clone(),
+                    detour: opts.detour.clone(),
+                    connect_timeout: opts.connect_timeout.map(|d| d.get().as_secs()),
+                };
+                Arc::new(anovex_protocol::reality::RealityOutbound::new(
+                    &outbound.tag,
+                    proto_opts,
+                ))
             }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)

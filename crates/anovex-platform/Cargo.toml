@@ -12,3 +12,4 @@ thiserror.workspace = true
 tracing.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+smoltcp.workspace = true

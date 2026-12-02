@@ -57,7 +57,7 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（251 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp/https)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道)/HTTP 吞吐测量 e2e）。
+- `cargo test --workspace`：**全部通过**（283 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp/https)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道)/HTTP 吞吐测量 e2e）。
 - 性能基准：criterion 三基准实测通过（`cargo bench -p anovex-dns|anovex-match|anovex-probe`）；架构与客观受限项见 `docs/ARCHITECTURE.md`。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram + UoT 单向流，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。

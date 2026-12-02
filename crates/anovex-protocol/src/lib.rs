@@ -31,3 +31,8 @@ pub use inbound::socks::SocksInbound;
 pub use inbound::{Inbound, InboundContext, InboundError};
 pub use outbound::{BlockOutbound, DirectOutbound};
 pub use outbound_clients::{HttpOutbound, Socks5Outbound};
+
+pub mod reality;
+pub mod tun;
+pub mod utls;
+pub mod wireguard;

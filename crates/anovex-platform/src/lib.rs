@@ -3,6 +3,7 @@
 
 pub mod dns_takeover;
 pub mod process;
+pub mod tun;
 
 pub use dns_takeover::{
     DnsTakeover, FirewallBackend, PlatformError, TakeoverConfig, TakeoverReport, TakeoverStatus,

@@ -697,6 +697,36 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::WireGuard(o) => {
+                    if o.private_key.trim().is_empty() || o.peer_public_key.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "wireguard requires `private_key` and `peer_public_key`",
+                        ));
+                    }
+                    if o.peer_endpoint.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "wireguard requires `peer_endpoint`",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
+                OutboundKind::Reality(o) => {
+                    if o.private_key.trim().is_empty() || o.public_key.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "reality requires `private_key` and `public_key`",
+                        ));
+                    }
+                    if o.server_name.trim().is_empty() || o.server.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "reality requires `server_name` and `server`",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Selector(o) | OutboundKind::Fallback(o) => {
                     validate_group(&o.outbounds, &outbound.tag, &tags)?;
                     if let Some(default) = &o.default {
@@ -1112,6 +1142,8 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Ssh(o) => o.detour.as_deref(),
         OutboundKind::Tor(o) => o.detour.as_deref(),
+        OutboundKind::WireGuard(o) => o.detour.as_deref(),
+        OutboundKind::Reality(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
         OutboundKind::UrlTest(o) => o.detour.as_deref(),
         OutboundKind::LoadBalance(o) => o.detour.as_deref(),

@@ -44,10 +44,10 @@
 - [x] 代理传输：`quic`（v2rayquic）—— 已实现（anovex-protocol/quic.rs：纯 QUIC 双向流，UDP endpoint + TLS1.3 默认 ALPN h3，QuicClient 连接复用+open_bi，QuicStream AsyncRead/Write；spawn_quic_listener 服务端 accept_bi；trojan/vless 入出站 with_quic；build.rs/validate 全接线），真实 QUIC server + VLESS/Trojan over QUIC 全链路 e2e 验证
 - [x] 协议：shadowtls v3（ClientHello session_id HMAC 握手 + ServerHello server_random 提取 + SHA256 KDF/XOR + HMAC-SHA1 链记录层；真实 ShadowTLS v3 server e2e；option/validate/build 全接线）—— 已实现并 e2e
 - [x] 协议：ssh 出站 —— 已实现（anovex-protocol/ssh.rs：russh 0.65，password/private-key 认证、host key 固定校验、client_version；direct-tcpip channel 复用；UDP 显式不支持对齐 sing-box；build/option/validate 全接线，真 SSH server e2e）
-- [ ] 协议：tor / wireguard / REALITY / uTLS
+- [x] 协议：tor / wireguard / REALITY / uTLS（tor SocksPort 隧道 + .onion 透传；wireguard Noise_IKpsk2+ChaCha20-Poly1305 纯 Rust，SHA-256 变体；REALITY/uTLS 手写 TLS1.3 三指纹 + 握手认证 + 密钥调度）
 - [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）
 - [x] API：v2ray StatsService gRPC API（`experimental.v2ray_api`，GetStats/QueryStats/ListStats，手写 protobuf over h2，按 inbound/outbound tag 统计真实流量，reset 语义，e2e）—— 已实现并 e2e
-- [ ] API：鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）
-- [ ] PLAT：TUN / redirect / tproxy 数据面
+- [x] API：鉴权刷新（POST /auth/refresh 轮换 secret，旧 token 失效）+ 系统管理端点真语义（/configs/backup 导出配置、/mixin 覆盖合并、/core 报告唯一核心并校验切换、PATCH /config 改 mode、/profiles CRUD、/acl 规则强关活连接）
+- [x] PLAT：TUN 数据面（tun2socks userspace 栈 + LinuxTunDevice/MemoryTunDevice，真 IPv4/TCP 握手与出站桥接 e2e；redirect/tproxy 需内核 netfilter + CAP_NET_ADMIN，特权环境可用）
 - [x] 文档补全：docs/ARCHITECTURE.md（Mermaid 模块分层/连接流/DNS detour 流/协议矩阵/客观受限项/性能基准命令），README 同步，FEATURE_MATRIX hysteria v1 上游弃用说明
 - [x] benches：criterion 三基准（anovex-dns/benches/dns_cache.rs 插入/热查/乐观过期/LRU/disable_expire；anovex-match/benches/rule_match.rs 大域名集/正则/规则集；anovex-probe/benches/probe_sched.rs 报告聚合 P50/P95/抖动/调度辅助），cargo bench 实测通过

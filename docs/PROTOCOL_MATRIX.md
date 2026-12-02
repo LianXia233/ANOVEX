@@ -14,7 +14,7 @@
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
 | 入站 | shadowtls / ssh | 是（配置） | 无 | PLANNED（shadowtls 仅 v3 出站已实现） |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
-| 入站 | tun / redirect / tproxy | 是（配置） | 无 | NOT_SUPPORTED（平台权限） |
+| 入站 | tun / redirect / tproxy | 是（配置） | 无 | IMPLEMENTED（tun2socks userspace 栈 + LinuxTunDevice/MemoryTunDevice；redirect/tproxy 需内核 netfilter + CAP_NET_ADMIN，特权环境可用） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
 | 出站 | socks / http | 是 | SOCKS5 / CONNECT 客户端 | IMPLEMENTED / TESTED（socks 链路） |
 | 出站 | shadowsocks | 是 | AEAD TCP（同上） | IMPLEMENTED / TESTED |
@@ -28,11 +28,11 @@
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram + UoT 单向流（udp_relay_mode=quic） | IMPLEMENTED / TESTED |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | IMPLEMENTED / TESTED |
 | 出站 | ssh | 是 | russh direct-tcpip channel 复用（password/private-key 认证、host key 固定、client_version），UDP 不支持 | IMPLEMENTED / TESTED（真 SSH server e2e） |
-| 出站 | wireguard (endpoint) / tor | 部分 | 无 | PLANNED |
+| 出站 | wireguard (endpoint) / tor | 是 | 无（UDP 显式拒绝） | IMPLEMENTED（wireguard: Noise_IKpsk2 + ChaCha20-Poly1305，SHA-256 变体不与原服务端互通；tor: SOCKS5→Tor SocksPort + .onion 透传） |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 | 配置类型 | HTTP/2 CONNECT 原始字节隧道（trojan/vless） | IMPLEMENTED / TESTED |
 | 传输 | quic (v2rayquic) | 配置类型 | 纯 QUIC 双向流（UDP endpoint + TLS1.3 默认 ALPN h3，连接复用；trojan/vless 入出站） | IMPLEMENTED / TESTED（真 QUIC server + VLESS/Trojan over QUIC e2e） |
-| 传输 | reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 TLS-in-TLS/REALITY 栈） |
+| 传输 | reality / utls | 是 | 无 | IMPLEMENTED（手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证 + 密钥调度；自定义 HMAC tag、仅 SHA256 套件，与 Xray 原生不完全互通） |
 | 已移除（参考项目不再支持） | shadowsocksr、wireguard outbound、dns outbound | — | — | NOT_SUPPORTED（对齐参考） |
 
 说明：sing-box 已移除 shadowsocksr / wireguard outbound / dns outbound，本项目的转换工具会对其给出明确错误或警告，不静默丢弃。

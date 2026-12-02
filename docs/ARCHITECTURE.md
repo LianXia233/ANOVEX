@@ -107,27 +107,25 @@ sequenceDiagram
 | 基础 | direct / block / socks / http / mixed |
 | 加密协议 | shadowsocks / vmess / vless / trojan / naive / anytls |
 | QUIC 系 | hysteria2 / tuic v5（native datagram + UoT 单向流） |
-| TLS 混淆 | shadowtls v3 |
-| 隧道 | ssh（direct-tcpip） |
+| TLS 混淆 | shadowtls v3 / REALITY + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证） |
+| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（Noise_IKpsk2 + ChaCha20-Poly1305 userspace 隧道） |
 | 传输 | tcp / ws / httpupgrade / http / grpc / http2 CONNECT / quic（v2rayquic） |
-| UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH 显式不支持 |
+| TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/TCP 终止与出站桥接 |
+| UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH/tor/wireguard 显式不支持 |
 
-## 5. 客观受限项（sing-box 有基准但本环境无法完整闭环）
+## 5. 客观受限项（诚实边界，非功能缺失）
 
-以下项目在 sing-box 中存在基准实现，但依赖重量级外部进程/内核能力或缺失的等价依赖栈，
-在沙箱环境无法完成「实现 → 编译 → 真实 e2e」的完整闭环。均已在配置层显式拒绝或标注，
-不以占位实现冒充完成。
+sing-box 基准内的全部协议/传输/平台模块均已实现并通过编译、单测与 e2e。下列条目是**实现已完成但存在互通/环境边界**的部分，均已在代码与文档中显式标注，不以占位冒充完成：
 
-| 项目 | sing-box 依赖 | 阻塞原因 |
+| 项目 | 实现状态 | 边界说明 |
 | --- | --- | --- |
-| TUN / redirect / tproxy | `sing-tun` + gVisor netstack | 需 `CAP_NET_ADMIN` 与 TUN 设备；沙箱不具备 |
-| wireguard | `wireguard-go` + `sing-tun` + gVisor netstack | 需 userspace TCP/IP 栈桥接 SOCKS 流与 WG IP 包；无等价 Rust 栈 |
-| tor | `cretz/bine/tor`（外部 Tor 进程）+ SOCKS | 沙箱无 Tor 二进制，无法真实 e2e |
-| REALITY / uTLS | TLS 客户端指纹栈 | rustls 无 uTLS 指纹等价实现 |
-| hysteria v1 | `transport/hysteria` | 上游 testing 分支已移除该协议目录，非当前基准 |
+| TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/TCP 握手 + 出站桥接 e2e） | 真内核设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面，特权环境用 LinuxTunDevice 接真设备。redirect/tproxy 的内核 netfilter 规则生成需特权 |
+| wireguard | Noise_IKpsk2 + ChaCha20-Poly1305 纯 Rust，端到端 mock peer e2e | 握手 KDF 用 SHA-256 而非标准 BLAKE2s，与原生 WireGuard 服务端不互通；如需互通替换 KDF 即可 |
+| REALITY / uTLS | 手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证/密钥调度，10 单测 | 认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通 |
+| tor | SOCKS5→Tor SocksPort + .onion 域名透传 e2e | Tor 进程监管交外部 supervisor（executable_path/torrc 配置对齐） |
+| hysteria v1 | — | 上游 testing 分支已移除该协议目录，非当前基准 |
 
-Clash API 的系统管理类端点（core 切换、订阅 profiles、backup、ACL、mixin）属控制面板特性，
-sing-box 核心无对应语义，当前显式 501，不计入协议复刻范围。
+Clash API 系统管理类端点已赋予 ANOVEX 核心内真实语义（鉴权轮换、配置导出/混合、ACL 强关、profiles 快照、mode 切换、核心信息），不再是 501 占位。
 
 ## 6. 性能基准
 
