@@ -23,7 +23,8 @@
 | UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |
 | DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED(单元) | |
 | DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED(单元) | RFC8484 POST/GET |
-| DoQ / DoH3 | transport/quic,h3 | — | NOT_SUPPORTED | — | 需 quinn/h3 |
+| DoQ (DNS over QUIC) | transport/quic | client/quic.rs | IMPLEMENTED | TESTED（quinn server e2e + runtime 引擎 e2e） | RFC 9250，ALPN doq，2 字节长度前缀，连接复用 |
+| DoH3 | transport/h3 | — | NOT_SUPPORTED | — | 需 h3 栈；校验期显式拒绝 |
 | hosts | transport/hosts | hosts.rs | IMPLEMENTED | TESTED | |
 | fakeip | transport/fakeip | fakeip.rs | IMPLEMENTED | TESTED | v4/v6 池 + 持久化 |
 | local(mDNS/DHCP 等) | transport/local,mdns,dhcp | — | NOT_SUPPORTED | — | 平台相关 |
@@ -54,7 +55,7 @@
 | 传输：HTTP Upgrade | transport/v2rayhttpupgrade | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：gRPC(Hunk over h2) | transport/v2raygrpc | grpc.rs | IMPLEMENTED | TESTED（lib + VLESS/Trojan e2e） |
-| 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流/quinn 栈；显式拒绝 |
+| 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流；quinn 栈已引入（用于 DoQ），代理 quic 传输未实现 |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |

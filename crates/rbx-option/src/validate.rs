@@ -663,7 +663,7 @@ impl Config {
                 "udp" | "tcp" => {
                     require_dns_host(server)?;
                 }
-                "tls" | "https" => {
+                "tls" | "https" | "quic" | "h3" => {
                     require_dns_host(server)?;
                 }
                 "hosts" => {

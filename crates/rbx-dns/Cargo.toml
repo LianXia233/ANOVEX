@@ -30,3 +30,4 @@ url.workspace = true
 ipnet.workspace = true
 lru = "0.16"
 rustls-pemfile.workspace = true
+quinn.workspace = true

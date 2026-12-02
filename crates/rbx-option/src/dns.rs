@@ -140,8 +140,9 @@ pub struct DnsServer {
     pub address: Option<String>,
 }
 
-pub const SUPPORTED_DNS_TYPES: &[&str] =
-    &["udp", "tcp", "tls", "https", "hosts", "local", "fakeip"];
+pub const SUPPORTED_DNS_TYPES: &[&str] = &[
+    "udp", "tcp", "tls", "https", "quic", "h3", "hosts", "local", "fakeip",
+];
 
 impl DnsServer {
     pub fn upstream(&self) -> Option<&str> {
@@ -153,10 +154,12 @@ impl DnsServer {
         if let Some(t) = &self.server_type {
             let t = t.trim().to_ascii_lowercase();
             return match t.as_str() {
-                "udp" | "tcp" | "tls" | "https" | "hosts" | "local" | "fakeip" => Ok(t),
-                "quic" | "h3" | "dhcp" | "mdns" => Err(ConfigError::unsupported(
+                "udp" | "tcp" | "tls" | "https" | "quic" | "h3" | "hosts" | "local" | "fakeip" => {
+                    Ok(t)
+                }
+                "dhcp" | "mdns" => Err(ConfigError::unsupported(
                     format!("dns.servers[{}]", self.tag),
-                    format!("DNS transport `{t}` requires QUIC/DHCP support which is not available in this build"),
+                    format!("DNS transport `{t}` is platform specific and not implemented yet"),
                 )),
                 other => Err(ConfigError::unsupported(
                     format!("dns.servers[{}]", self.tag),
@@ -174,14 +177,8 @@ impl DnsServer {
             "tcp" => Ok("tcp".into()),
             "tls" => Ok("tls".into()),
             "https" => Ok("https".into()),
-            "quic" => Err(ConfigError::unsupported(
-                format!("dns.servers[{}]", self.tag),
-                "DNS over QUIC (DoQ) is not available in this build",
-            )),
-            "h3" => Err(ConfigError::unsupported(
-                format!("dns.servers[{}]", self.tag),
-                "DNS over HTTP/3 is not available in this build",
-            )),
+            "quic" => Ok("quic".into()),
+            "h3" => Ok("h3".into()),
             "" => {
                 if rest == "local" || rest == "hosts" || rest == "fakeip" {
                     Ok(rest.to_string())

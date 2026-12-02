@@ -67,7 +67,7 @@
 - VLESS `xtls-rprx-vision` 明确 Unsupported。
 
 ### 4.2 DNS
-- DoQ / DoH3 未实现。
+- DoQ（DNS over QUIC，RFC 9250）已实现：ALPN `doq`、2 字节长度前缀、每查询一条双向 stream、连接复用与失效重建；`type = "quic"` 已接入配置/校验/构建/DNS 引擎，经真实 quinn server e2e 验证。DoH3 未实现。
 - DNS 组无组级 strategy/detour；组缓存不落盘、未与预热联动。
 - 审计仅内存环，无应答体快照，未接入 API 全量暴露。
 - fakeip 与缓存无持久化；`dns.reverse_mapping` 仅配置层。
@@ -106,11 +106,11 @@ cargo fmt --all --check
 ## 7. 后续优先级（按依赖）
 
 1. ~~UDP 抽象 + Shadowsocks/Trojan/VLESS/VMess UDP~~ **已完成**（`OutboundUdp` + SOCKS/SS UDP 改造，e2e 验证）。
-2. ~~传输层 WebSocket（RFC 6455）+ httpupgrade + HTTP/1.1 + gRPC~~ **已接入 VLESS/Trojan 并 e2e 验证**。VMess 按既有契约仍拒绝 WS。剩余 `http2`(h2 裸流)/`quic`。
+2. ~~传输层 WebSocket（RFC 6455）+ httpupgrade + HTTP/1.1 + gRPC~~ **已接入 VLESS/Trojan 并 e2e 验证**。VMess 按既有契约仍拒绝 WS。剩余 `http2`(h2 裸流)/`quic`（代理传输）。
 3. 进程/用户/接口匹配器数据源（Linux `/proc`）。
 4. 二进制规则集 SRS/MRS。
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
-6. QUIC 栈（quinn）→ DoQ / DoH3 → hysteria2 / tuic。
+6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → DoH3 → hysteria2 / tuic。
 7. shadowtls / ssh / tor / wireguard / REALITY（需协议规范与相应 crypto）。
 8. Clash API 兼容层与连接级观测。
 

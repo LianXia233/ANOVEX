@@ -10,6 +10,7 @@ use rbx_common::dial::DirectDialer;
 use rbx_common::stats::Counters;
 use rbx_dns::cache::DnsCache;
 use rbx_dns::client::https::HttpsTransport;
+use rbx_dns::client::quic::QuicTransport;
 use rbx_dns::client::stream::StreamTransport;
 use rbx_dns::client::udp::UdpTransport;
 use rbx_dns::client::Exchange;
@@ -649,11 +650,22 @@ fn build_exchange(
         "udp" => {
             let (host, port) = server_addr(server, 53)?;
             let addr = parse_host_addr(&host, port);
-            Ok(Arc::new(UdpTransport::new(server.tag.clone(), addr, dialer, timeout, None)))
+            Ok(Arc::new(UdpTransport::new(
+                server.tag.clone(),
+                addr,
+                dialer,
+                timeout,
+                None,
+            )))
         }
         "tcp" => {
             let (host, port) = server_addr(server, 53)?;
-            Ok(Arc::new(StreamTransport::tcp(server.tag.clone(), parse_host_addr(&host, port), dialer, timeout)))
+            Ok(Arc::new(StreamTransport::tcp(
+                server.tag.clone(),
+                parse_host_addr(&host, port),
+                dialer,
+                timeout,
+            )))
         }
         "tls" => {
             let (host, port) = server_addr(server, 853)?;
@@ -678,19 +690,52 @@ fn build_exchange(
                 }
             };
             Ok(Arc::new(
-                HttpsTransport::new(server.tag.clone(), url, timeout, false, server.method.as_deref(), server.headers.clone())
-                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                HttpsTransport::new(
+                    server.tag.clone(),
+                    url,
+                    timeout,
+                    false,
+                    server.method.as_deref(),
+                    server.headers.clone(),
+                )
+                .map_err(|e| BuildError::Dns(e.to_string()))?,
             ))
         }
-        "quic" | "h3" => Err(BuildError::Unsupported(format!(
-            "dns transport `{kind}` requires a QUIC stack that is not implemented yet (server `{}`)",
+        "quic" => {
+            let (host, port) = server_addr(server, 853)?;
+            let tls = server.tls.as_ref();
+            let insecure = tls
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let server_name = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&host)
+                .to_string();
+            Ok(Arc::new(
+                QuicTransport::new(
+                    server.tag.clone(),
+                    parse_host_addr(&host, port),
+                    server_name,
+                    timeout,
+                    insecure,
+                    None,
+                )
+                .map_err(|e| BuildError::Dns(e.to_string()))?,
+            ))
+        }
+        "h3" => Err(BuildError::Unsupported(format!(
+            "dns transport `h3` (DNS over HTTP/3) is not implemented yet (server `{}`)",
             server.tag
         ))),
         "local" | "dhcp" | "mdns" => Err(BuildError::Unsupported(format!(
             "dns transport `{kind}` is platform specific and not implemented yet (server `{})",
             server.tag
         ))),
-        other => Err(BuildError::Unsupported(format!("unknown dns transport `{other}`"))),
+        other => Err(BuildError::Unsupported(format!(
+            "unknown dns transport `{other}`"
+        ))),
     }
 }
 
