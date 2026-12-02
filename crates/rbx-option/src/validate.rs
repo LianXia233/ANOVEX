@@ -1162,8 +1162,8 @@ fn validate_tls(tls: Option<&OutboundTlsOptions>, tag: &str) -> Result<(), Confi
     Ok(())
 }
 
-/// VLESS and Trojan support the native WebSocket transport in addition to plain TCP. Other
-/// protocols (VMess, ...) still go through the strict `validate_transport` and reject WS.
+/// VLESS and Trojan support the native WebSocket and V2Ray HTTP Upgrade transports in addition
+/// to plain TCP. Other protocols (VMess, ...) still go through the strict `validate_transport`.
 fn validate_transport_ws(
     transport: Option<&TransportOptions>,
     tag: &str,
@@ -1174,11 +1174,11 @@ fn validate_transport_ws(
     let ty = transport.transport_type.as_str();
     match ty {
         TRANSPORT_TCP => Ok(()),
-        TRANSPORT_WS => {
+        TRANSPORT_WS | TRANSPORT_HTTPUPGRADE => {
             if transport.path.as_deref().unwrap_or("").is_empty() {
                 return Err(ConfigError::invalid(
                     format!("outbounds[{tag}].transport"),
-                    "ws transport requires `path`",
+                    format!("{ty} transport requires `path`"),
                 ));
             }
             Ok(())
@@ -1186,7 +1186,7 @@ fn validate_transport_ws(
         other => Err(ConfigError::unsupported(
             format!("outbounds[{tag}].transport"),
             format!(
-                "transport `{other}` is not implemented for this protocol in this build (tcp, ws)"
+                "transport `{other}` is not implemented for this protocol in this build (tcp, ws, httpupgrade)"
             ),
         )),
     }

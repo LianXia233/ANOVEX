@@ -213,6 +213,7 @@ pub struct VlessOutbound {
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
+    http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
 }
 
 impl VlessOutbound {
@@ -238,12 +239,20 @@ impl VlessOutbound {
             dialer: DirectDialer::new("vless-out", timeout),
             timeout,
             ws: None,
+            http_upgrade: None,
         })
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
     pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
         self.ws = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray HTTP Upgrade transport layered on top of TLS.
+    pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = Some(config);
         self
     }
 }
@@ -355,21 +364,39 @@ impl VlessOutbound {
             OutboundError::Io(io::Error::other(format!("vless TLS handshake: {e}")))
         })?;
 
-        match &self.ws {
-            Some(ws) => {
-                let host = ws
-                    .host
-                    .clone()
-                    .unwrap_or_else(|| host_from_server_addr(&self.server));
-                let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
-                    .await
-                    .map_err(|e| {
-                        OutboundError::Io(io::Error::other(format!("vless WS handshake: {e}")))
-                    })?;
-                Ok(Box::new(stream))
-            }
-            None => Ok(Box::new(tls)),
+        if let Some(ws) = &self.ws {
+            let host = ws
+                .host
+                .clone()
+                .unwrap_or_else(|| host_from_server_addr(&self.server));
+            let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
+                .await
+                .map_err(|e| {
+                    OutboundError::Io(io::Error::other(format!("vless WS handshake: {e}")))
+                })?;
+            return Ok(Box::new(stream));
         }
+        if let Some(hu) = &self.http_upgrade {
+            let host = hu
+                .host
+                .clone()
+                .unwrap_or_else(|| host_from_server_addr(&self.server));
+            let stream = crate::transport::httpupgrade_client_handshake(
+                tls,
+                &hu.path,
+                &host,
+                &hu.headers,
+                hu.host.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                OutboundError::Io(io::Error::other(format!(
+                    "vless httpupgrade handshake: {e}"
+                )))
+            })?;
+            return Ok(Box::new(stream));
+        }
+        Ok(Box::new(tls))
     }
 }
 

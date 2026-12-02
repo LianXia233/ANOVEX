@@ -25,6 +25,7 @@ pub struct VlessInbound {
     acceptor: Option<TlsAcceptor>,
     handshake_timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
+    http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
 }
 
 impl VlessInbound {
@@ -44,12 +45,21 @@ impl VlessInbound {
             acceptor,
             handshake_timeout,
             ws: None,
+            http_upgrade: None,
         }
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
     pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.http_upgrade = None;
         self.ws = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray HTTP Upgrade transport layered on top of TLS.
+    pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = Some(config);
         self
     }
 }
@@ -119,6 +129,15 @@ impl VlessInbound {
             let upgraded = crate::transport::server_handshake(stream, &ws.path)
                 .await
                 .map_err(|e| InboundError::Protocol(format!("vless WS handshake: {e}")))?;
+            stream = Box::new(upgraded);
+        } else if let Some(hu) = &self.http_upgrade {
+            let upgraded = crate::transport::httpupgrade_server_handshake(
+                stream,
+                &hu.path,
+                hu.host.as_deref(),
+            )
+            .await
+            .map_err(|e| InboundError::Protocol(format!("vless httpupgrade handshake: {e}")))?;
             stream = Box::new(upgraded);
         }
 

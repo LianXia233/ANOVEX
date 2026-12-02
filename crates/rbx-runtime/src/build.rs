@@ -37,18 +37,33 @@ use rbx_route::Router;
 
 /// Converts typed VLESS transport options into the protocol layer's WebSocket config.
 /// Callers must have validated that the transport type is `ws`.
-fn ws_config(
+/// Which HTTP-based upgrade transport a VLESS/Trojan endpoint requested.
+enum HttpTransport {
+    Ws(rbx_protocol::transport::WsConfig),
+    Upgrade(rbx_protocol::transport::HttpUpgradeConfig),
+}
+
+fn http_transport(
     transport: Option<&rbx_option::transport::TransportOptions>,
-) -> Option<rbx_protocol::transport::WsConfig> {
+) -> Option<HttpTransport> {
     let t = transport?;
-    if t.transport_type != rbx_option::transport::TRANSPORT_WS {
-        return None;
+    match t.transport_type.as_str() {
+        rbx_option::transport::TRANSPORT_WS => {
+            Some(HttpTransport::Ws(rbx_protocol::transport::WsConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+            }))
+        }
+        rbx_option::transport::TRANSPORT_HTTPUPGRADE => Some(HttpTransport::Upgrade(
+            rbx_protocol::transport::HttpUpgradeConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+            },
+        )),
+        _ => None,
     }
-    Some(rbx_protocol::transport::WsConfig {
-        path: t.path.clone().unwrap_or_else(|| "/".into()),
-        host: t.host.clone(),
-        headers: t.headers.clone().unwrap_or_default(),
-    })
 }
 
 /// Translates the TOML recovery section into a live engine bound to this runtime's components.
@@ -235,8 +250,9 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     Some(tokio_rustls::TlsAcceptor::from(config)),
                     Duration::from_secs(10),
                 );
-                Arc::new(match ws_config(opts.transport.as_ref()) {
-                    Some(ws) => inbound.with_ws(ws),
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
                     None => inbound,
                 })
             }
@@ -267,8 +283,9 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     acceptor,
                     Duration::from_secs(10),
                 );
-                Arc::new(match ws_config(opts.transport.as_ref()) {
-                    Some(ws) => inbound.with_ws(ws),
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
                     None => inbound,
                 })
             }
@@ -754,8 +771,9 @@ fn build_route(
                     alpn,
                     Duration::from_secs(10),
                 );
-                Arc::new(match ws_config(opts.transport.as_ref()) {
-                    Some(ws) => trojan.with_ws(ws),
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => trojan.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
                     None => trojan,
                 })
             }
@@ -779,8 +797,9 @@ fn build_route(
                     opts.flow.as_deref(),
                 )
                 .map_err(BuildError::Unsupported)?;
-                let vless = match ws_config(opts.transport.as_ref()) {
-                    Some(ws) => vless.with_ws(ws),
+                let vless = match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => vless.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
                     None => vless,
                 };
                 Arc::new(vless)

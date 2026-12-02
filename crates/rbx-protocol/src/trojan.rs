@@ -177,6 +177,7 @@ pub struct TrojanOutbound {
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
+    http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
 }
 
 impl TrojanOutbound {
@@ -199,12 +200,21 @@ impl TrojanOutbound {
             dialer: DirectDialer::new("trojan-out", timeout),
             timeout,
             ws: None,
+            http_upgrade: None,
         }
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
     pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.http_upgrade = None;
         self.ws = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray HTTP Upgrade transport layered on top of TLS.
+    pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = Some(config);
         self
     }
 }
@@ -277,18 +287,33 @@ impl TrojanOutbound {
         let tls = connector.connect(server_name, stream).await.map_err(|e| {
             OutboundError::Io(io::Error::other(format!("trojan TLS handshake: {e}")))
         })?;
-        match &self.ws {
-            Some(ws) => {
-                let host = ws.host.clone().unwrap_or_else(|| self.server.host_string());
-                let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
-                    .await
-                    .map_err(|e| {
-                        OutboundError::Io(io::Error::other(format!("trojan WS handshake: {e}")))
-                    })?;
-                Ok(Box::new(stream))
-            }
-            None => Ok(Box::new(tls)),
+        if let Some(ws) = &self.ws {
+            let host = ws.host.clone().unwrap_or_else(|| self.server.host_string());
+            let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
+                .await
+                .map_err(|e| {
+                    OutboundError::Io(io::Error::other(format!("trojan WS handshake: {e}")))
+                })?;
+            return Ok(Box::new(stream));
         }
+        if let Some(hu) = &self.http_upgrade {
+            let host = hu.host.clone().unwrap_or_else(|| self.server.host_string());
+            let stream = crate::transport::httpupgrade_client_handshake(
+                tls,
+                &hu.path,
+                &host,
+                &hu.headers,
+                hu.host.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                OutboundError::Io(io::Error::other(format!(
+                    "trojan httpupgrade handshake: {e}"
+                )))
+            })?;
+            return Ok(Box::new(stream));
+        }
+        Ok(Box::new(tls))
     }
 }
 

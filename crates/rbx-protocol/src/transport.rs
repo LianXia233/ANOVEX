@@ -22,6 +22,15 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 
+/// V2Ray HTTP Upgrade transport configuration. Unlike WebSocket, the upgraded connection is a
+/// raw byte stream with no framing after the 101 response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpUpgradeConfig {
+    pub path: String,
+    pub host: Option<String>,
+    pub headers: BTreeMap<String, String>,
+}
+
 /// WebSocket transport configuration shared by proxy protocols.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WsConfig {
@@ -202,6 +211,120 @@ where
     io.write_all(response.as_bytes()).await?;
     io.flush().await?;
     Ok(WsStream::new(io, false))
+}
+
+/// Client-side V2Ray HTTP Upgrade handshake. Sends `GET <path>` with
+/// `Connection: Upgrade` / `Upgrade: websocket`, validates the 101 response and returns the
+/// underlying stream unchanged — post-handshake bytes are raw, with no WebSocket framing.
+pub async fn httpupgrade_client_handshake<S>(
+    mut io: S,
+    path: &str,
+    server: &str,
+    headers: &BTreeMap<String, String>,
+    host: Option<&str>,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let path = if path.is_empty() { "/" } else { path };
+    let host_value = host
+        .map(str::to_string)
+        .unwrap_or_else(|| host_from_server(server));
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host_value}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    io.write_all(req.as_bytes()).await?;
+    io.flush().await?;
+
+    let head = read_http_head(&mut io).await?;
+    let text = String::from_utf8_lossy(&head);
+    let status = text.lines().next().unwrap_or("");
+    if !status.contains(" 101") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("httpupgrade rejected: {status}"),
+        ));
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("connection: upgrade") || !lower.contains("upgrade: websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "httpupgrade 101 missing Connection/Upgrade headers",
+        ));
+    }
+    // read_http_head reads one byte at a time, so it never over-reads past the header block.
+    Ok(io)
+}
+
+/// Server-side V2Ray HTTP Upgrade handshake. Validates the upgrade request and answers 101.
+/// `expected_host` of `None` accepts any Host header.
+pub async fn httpupgrade_server_handshake<S>(
+    mut io: S,
+    expected_path: &str,
+    expected_host: Option<&str>,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let head = read_http_head(&mut io).await?;
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.lines();
+    let request = lines.next().unwrap_or("");
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if method != "GET" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("httpupgrade expects GET, got {method}"),
+        ));
+    }
+    let expected = if expected_path.is_empty() {
+        "/"
+    } else {
+        expected_path
+    };
+    if path != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("httpupgrade path mismatch: {path} != {expected}"),
+        ));
+    }
+    let host = lines.clone().find_map(|line| header_value(line, "host"));
+    if let Some(want) = expected_host {
+        if host != Some(want) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "httpupgrade host mismatch",
+            ));
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("connection: upgrade") || !lower.contains("upgrade: websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "httpupgrade missing upgrade headers",
+        ));
+    }
+    if lower.contains("sec-websocket-key:") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "httpupgrade received a real WebSocket request",
+        ));
+    }
+    let response = "HTTP/1.1 101 Switching Protocols\r\n\
+         Connection: upgrade\r\n\
+         Upgrade: websocket\r\n\r\n";
+    io.write_all(response.as_bytes()).await?;
+    io.flush().await?;
+    Ok(io)
 }
 
 #[derive(Clone, Copy)]
@@ -664,5 +787,49 @@ mod tests {
         assert_eq!(frame[1] & 0x80, 0);
         assert_eq!(frame[1] & 0x7f, 126);
         assert_eq!(&frame[4..], payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_handshake_passes_raw_bytes() {
+        let (client, server) = tokio::io::duplex(1024);
+        let headers = BTreeMap::new();
+        let client = tokio::spawn(async move {
+            let mut stream =
+                httpupgrade_client_handshake(client, "/upgrade", "host.test:443", &headers, None)
+                    .await
+                    .unwrap();
+            stream.write_all(b"raw-payload").await.unwrap();
+            stream.flush().await.unwrap();
+        });
+        let mut stream = httpupgrade_server_handshake(server, "/upgrade", None)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 11];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"raw-payload");
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_rejects_real_websocket_request() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let req = b"GET /upgrade HTTP/1.1\r\nHost: host.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc\r\n\r\n";
+        client.write_all(req).await.unwrap();
+        client.flush().await.unwrap();
+        let result = httpupgrade_server_handshake(server, "/upgrade", None).await;
+        assert!(
+            result.is_err(),
+            "server must reject a real WebSocket request"
+        );
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_rejects_wrong_path() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let req = b"GET /wrong HTTP/1.1\r\nHost: host.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        client.write_all(req).await.unwrap();
+        client.flush().await.unwrap();
+        let result = httpupgrade_server_handshake(server, "/upgrade", None).await;
+        assert!(result.is_err(), "server must reject a path mismatch");
     }
 }
