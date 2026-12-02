@@ -13,6 +13,7 @@ rbx-match.workspace = true
 rbx-option.workspace = true
 rbx-route.workspace = true
 rbx-dns.workspace = true
+rbx-platform.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

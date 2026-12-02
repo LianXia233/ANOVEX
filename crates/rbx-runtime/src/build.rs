@@ -181,6 +181,11 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
     let _ = outbounds;
 
     let udp_timeout = Duration::from_secs(60);
+    let process_lookup = if config.route.find_process {
+        Some(Arc::new(rbx_platform::process::ProcessLookup::new()))
+    } else {
+        None
+    };
     let inbound_context = InboundContext {
         tag: String::new(),
         router: Arc::clone(&router),
@@ -188,6 +193,7 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
         counters: counters.clone(),
         udp_timeout,
         auth_users: Vec::new(),
+        process_lookup,
     };
 
     let mut inbounds: Vec<Arc<dyn Inbound>> = Vec::new();

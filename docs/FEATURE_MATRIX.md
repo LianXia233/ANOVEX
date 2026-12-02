@@ -65,7 +65,7 @@
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 |
 |---|---|---|---|---|
 | 域名/IP/端口匹配 | route/rule + common | rbx-match | IMPLEMENTED | TESTED |
-| 进程/用户/接口/网络类型匹配 | route/rule | — | PLANNED | — |
+| 进程/用户匹配（Linux /proc） | route/rule + platform/process | rbx-platform/src/process.rs | IMPLEMENTED | TESTED（真实 /proc 反查 + user_id 规则 e2e） | find_process 开关；socket inode→pid→comm/exe/uid；TCP/UDP 路由注入；接口/网络类型匹配仍 PLANNED |
 | GeoIP/GeoSite | route/geoip,geosite | — | PLANNED | — |
 | 路由引擎（rule→outbound + 默认出站） | route/router | rbx-route/router.rs | IMPLEMENTED | TESTED（e2e） |
 | selector（手动切换） | outbound/selector | rbx-route/group.rs | IMPLEMENTED | 单元级 |

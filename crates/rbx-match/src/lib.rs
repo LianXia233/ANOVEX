@@ -32,6 +32,8 @@ pub struct MatchContext<'a> {
     pub auth_user: Option<&'a str>,
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
+    /// Real UID of the process that owns the connection (from `/proc/<pid>/status`).
+    pub user_id: Option<u32>,
     pub query_type: Option<u16>,
     pub clash_mode: Option<&'a str>,
     pub rule_sets: Option<&'a dyn RuleSetStore>,
@@ -195,5 +197,46 @@ mod tests {
         assert_eq!(query_type_code("AAAA"), Some(28));
         assert_eq!(query_type_code("TYPE99"), Some(99));
         assert_eq!(query_type_code("bogus"), None);
+    }
+
+    #[test]
+    fn user_id_rule_matches() {
+        let store = RuleSetTable::new();
+        let rule = Rule {
+            user_id: Some(vec![1000]),
+            outbound: Some("block".into()),
+            action: Some("route".into()),
+            ..Rule::default()
+        };
+        let compiled = compile_rule(&rule, RuleKind::Route, 0, &store).unwrap();
+        let mut c = MatchContext {
+            user_id: Some(1000),
+            ..ctx("example.com", &store)
+        };
+        assert!(compiled.matches(&c));
+        c.user_id = Some(1001);
+        assert!(!compiled.matches(&c));
+        c.user_id = None;
+        assert!(!compiled.matches(&c));
+    }
+
+    #[test]
+    fn process_rule_matches_name_and_path() {
+        let store = RuleSetTable::new();
+        let rule = Rule {
+            process_name: Some(vec!["curl".into()]),
+            outbound: Some("block".into()),
+            action: Some("route".into()),
+            ..Rule::default()
+        };
+        let compiled = compile_rule(&rule, RuleKind::Route, 0, &store).unwrap();
+        let mut c = MatchContext {
+            process_name: Some("curl"),
+            process_path: Some("/usr/bin/curl"),
+            ..ctx("example.com", &store)
+        };
+        assert!(compiled.matches(&c));
+        c.process_name = Some("wget");
+        assert!(!compiled.matches(&c));
     }
 }

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use rbx_common::addr::SocksAddr;
 use rbx_common::stats::Counters;
 use rbx_dns::engine::DnsEngine;
+use rbx_platform::process::{ProcessInfo, ProcessLookup};
 use rbx_route::outbound::{OutboundTarget, OutboundUdp};
 use rbx_route::router::{decision_outbound, RouteContext};
 use rbx_route::Router;
@@ -34,11 +35,22 @@ pub struct InboundContext {
     pub udp_timeout: Duration,
     /// Username/password pairs accepted by this inbound (empty means no authentication).
     pub auth_users: Vec<(String, String)>,
+    /// Optional read-only `/proc` resolver enabled by `route.find_process`. When present, the
+    /// local process behind each connection is attached to the routing context so
+    /// `process_name` / `process_path` / `user_id` rules can match.
+    pub process_lookup: Option<Arc<ProcessLookup>>,
 }
 
 impl InboundContext {
     pub fn credentials(&self) -> &[(String, String)] {
         &self.auth_users
+    }
+
+    /// Resolves the local process behind a connection, if process matching is enabled.
+    pub fn process_for(&self, source: SocketAddr) -> Option<ProcessInfo> {
+        self.process_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.by_peer_addr_cached(source))
     }
 }
 
@@ -93,6 +105,7 @@ pub async fn open_tcp(
     source: SocketAddr,
     network: &str,
 ) -> Result<Box<dyn rbx_route::outbound::OutboundStream>, InboundError> {
+    let process = ctx.process_for(source);
     let route_ctx = RouteContext {
         domain: target.domain(),
         dest: target.as_socket_addr(),
@@ -102,7 +115,12 @@ pub async fn open_tcp(
         protocol: None,
         user: None,
         auth_user: None,
-        process_name: None,
+        process_name: process.as_ref().map(|p| p.name.as_str()),
+        process_path: process
+            .as_ref()
+            .map(|p| p.path.as_str())
+            .filter(|p| !p.is_empty()),
+        user_id: process.as_ref().map(|p| p.uid),
     };
     let outbound = decision_outbound(ctx.router.select(&route_ctx))?;
     let ob_target = OutboundTarget {
@@ -120,12 +138,19 @@ pub async fn open_udp(
     target: &SocksAddr,
     source: SocketAddr,
 ) -> Result<tokio::net::UdpSocket, InboundError> {
+    let process = ctx.process_for(source);
     let route_ctx = RouteContext {
         domain: target.domain(),
         dest: target.as_socket_addr(),
         source: Some(source),
         inbound: Some(&ctx.tag),
         network: "udp",
+        process_name: process.as_ref().map(|p| p.name.as_str()),
+        process_path: process
+            .as_ref()
+            .map(|p| p.path.as_str())
+            .filter(|p| !p.is_empty()),
+        user_id: process.as_ref().map(|p| p.uid),
         ..Default::default()
     };
     let outbound = decision_outbound(ctx.router.select(&route_ctx))?;
@@ -144,12 +169,19 @@ pub async fn open_udp_session(
     target: &SocksAddr,
     source: SocketAddr,
 ) -> Result<Box<dyn OutboundUdp>, InboundError> {
+    let process = ctx.process_for(source);
     let route_ctx = RouteContext {
         domain: target.domain(),
         dest: target.as_socket_addr(),
         source: Some(source),
         inbound: Some(&ctx.tag),
         network: "udp",
+        process_name: process.as_ref().map(|p| p.name.as_str()),
+        process_path: process
+            .as_ref()
+            .map(|p| p.path.as_str())
+            .filter(|p| !p.is_empty()),
+        user_id: process.as_ref().map(|p| p.uid),
         ..Default::default()
     };
     let outbound = decision_outbound(ctx.router.select(&route_ctx))?;

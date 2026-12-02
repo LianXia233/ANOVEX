@@ -2,7 +2,9 @@
 //! a single OS behaviour.
 
 pub mod dns_takeover;
+pub mod process;
 
 pub use dns_takeover::{
     DnsTakeover, FirewallBackend, PlatformError, TakeoverConfig, TakeoverReport, TakeoverStatus,
 };
+pub use process::{inode_for_stream_fd, socket_inode, ProcessInfo, ProcessLookup};

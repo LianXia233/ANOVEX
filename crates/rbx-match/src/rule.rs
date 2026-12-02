@@ -77,6 +77,7 @@ pub struct FieldMatcher {
     pub process_paths: Option<HashSet<String>>,
     pub process_path_regex: Vec<Regex>,
     pub users: Option<HashSet<String>>,
+    pub user_ids: Option<Vec<i32>>,
     pub query_types: Option<Vec<u16>>,
     pub ip_version: Option<u8>,
     pub ip_is_private: bool,
@@ -179,6 +180,12 @@ impl FieldMatcher {
         if let Some(users) = &self.users {
             match ctx.user {
                 Some(user) if users.contains(user) => {}
+                _ => return false,
+            }
+        }
+        if let Some(ids) = &self.user_ids {
+            match ctx.user_id {
+                Some(uid) if ids.contains(&(uid as i32)) => {}
                 _ => return false,
             }
         }
@@ -385,6 +392,7 @@ fn compile_matcher(
         || rule.process_path.is_some()
         || !process_path_regex.is_empty()
         || rule.user.is_some()
+        || rule.user_id.is_some()
         || rule.query_type.is_some()
         || rule.ip_version.is_some()
         || rule.ip_is_private
@@ -439,6 +447,7 @@ fn compile_matcher(
             .map(|v| v.iter().cloned().collect()),
         process_path_regex,
         users: rule.user.as_deref().map(|v| v.iter().cloned().collect()),
+        user_ids: rule.user_id.clone(),
         query_types,
         ip_version: rule.ip_version.map(|v| v as u8),
         ip_is_private: rule.ip_is_private,

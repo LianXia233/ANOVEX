@@ -24,6 +24,8 @@ pub struct RouteContext<'a> {
     pub user: Option<&'a str>,
     pub auth_user: Option<&'a str>,
     pub process_name: Option<&'a str>,
+    pub process_path: Option<&'a str>,
+    pub user_id: Option<u32>,
 }
 
 impl<'a> RouteContext<'a> {
@@ -40,7 +42,8 @@ impl<'a> RouteContext<'a> {
             user: self.user,
             auth_user: self.auth_user,
             process_name: self.process_name,
-            process_path: None,
+            process_path: self.process_path,
+            user_id: self.user_id,
             query_type: None,
             clash_mode: None,
             rule_sets: Some(store),
