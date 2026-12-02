@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use rbx_match::rule::{compile_rule, CompiledRule, RuleAction, RuleKind};
 use rbx_match::ruleset::RuleSetTable;
 use rbx_match::MatchContext;
@@ -59,7 +60,7 @@ pub enum RouteDecision {
 pub struct Router {
     rules: Vec<CompiledRule>,
     rule_sets: Arc<RuleSetTable>,
-    default_outbound: Option<String>,
+    default_outbound: RwLock<Option<String>>,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
 }
 
@@ -70,8 +71,25 @@ impl Router {
 
     pub fn default_outbound(&self) -> Option<Arc<dyn Outbound>> {
         self.default_outbound
+            .read()
             .as_ref()
             .and_then(|tag| self.outbounds.get(tag).cloned())
+    }
+
+    /// The tag currently used as the final/default outbound. Kept separate from
+    /// `default_outbound()` so recovery actions can verify a live switch.
+    pub fn default_outbound_tag(&self) -> Option<String> {
+        self.default_outbound.read().clone()
+    }
+
+    /// Atomically switches the final/default outbound to a known tag. Returns an error without
+    /// changing anything if the tag is unknown, so a failed recovery never reports success.
+    pub fn set_default_outbound(&self, tag: &str) -> Result<(), RouteError> {
+        if !self.outbounds.contains_key(tag) {
+            return Err(RouteError::UnknownOutbound(tag.to_string()));
+        }
+        *self.default_outbound.write() = Some(tag.to_string());
+        Ok(())
     }
 
     pub fn tags(&self) -> Vec<String> {
@@ -117,6 +135,7 @@ impl Router {
         }
         match self
             .default_outbound
+            .read()
             .as_ref()
             .and_then(|tag| self.outbounds.get(tag))
         {
@@ -192,7 +211,7 @@ impl RouterBuilder {
         Ok(Router {
             rules: compiled,
             rule_sets: self.rule_sets,
-            default_outbound: self.default_outbound,
+            default_outbound: RwLock::new(self.default_outbound),
             outbounds: self.outbounds,
         })
     }

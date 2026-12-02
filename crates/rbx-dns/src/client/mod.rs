@@ -43,6 +43,8 @@ pub trait Exchange: Send + Sync + Debug {
     fn default_timeout(&self) -> Duration {
         Duration::from_secs(5)
     }
+    /// Drops any cached idle connection. Transport-less upstreams (UDP, DoH) keep the default.
+    fn reset_pool(&self) {}
 }
 
 /// Validates that a response belongs to the query we sent.

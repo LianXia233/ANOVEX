@@ -71,7 +71,8 @@ pub fn recovery(
             )))
         }
     };
-    let handler = crate::recovery::RuntimeHandler::new(built.dns.clone(), built.router.clone());
+    let handler =
+        crate::recovery::RuntimeHandler::new(built.dns.clone(), built.router.clone(), config);
     let cfg = RecoveryConfig {
         enabled: true,
         max_retries: opts.max_retries,

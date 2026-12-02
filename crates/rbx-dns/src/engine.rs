@@ -53,6 +53,9 @@ pub struct DnsEngine {
     optimistic_window: Duration,
     inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
     health: Mutex<HashMap<String, Health>>,
+    /// Recovery-selected upstream. When set, it is tried first regardless of rule default and
+    /// its cooldown is ignored for one probe, so a switch can actually take effect.
+    preferred: Mutex<Option<String>>,
 }
 
 impl DnsEngine {
@@ -63,6 +66,7 @@ impl DnsEngine {
             config,
             inflight: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
+            preferred: Mutex::new(None),
         })
     }
 
@@ -123,9 +127,16 @@ impl DnsEngine {
         self.config.cache.as_ref().map(|c| c.stats())
     }
 
+    /// Empties the DNS cache entirely. Unlike `purge_expired`, this also drops unexpired
+    /// entries, so both the `/dns/purge` API and the `FlushDnsCache` recovery action have a
+    /// deterministic, verifiable effect (the cache is empty afterwards).
     pub fn purge_cache(&self) -> usize {
         match &self.config.cache {
-            Some(cache) => cache.purge_expired(),
+            Some(cache) => {
+                let purged = cache.len();
+                cache.clear();
+                purged
+            }
             None => 0,
         }
     }
@@ -257,6 +268,11 @@ impl DnsEngine {
     }
 
     fn fallback_server(&self) -> Option<String> {
+        if let Some(preferred) = self.preferred.lock().clone() {
+            if self.config.router.server(&preferred).is_some() {
+                return Some(preferred);
+            }
+        }
         let mut tags = self.config.router.server_tags();
         tags.sort();
         tags.first().cloned()
@@ -322,7 +338,13 @@ impl DnsEngine {
         preferred: &str,
         query: &Message,
     ) -> Result<Message, DnsError> {
-        let mut candidates = vec![preferred.to_string()];
+        // A recovery-selected upstream takes priority over the rule default.
+        let preferred = self
+            .preferred
+            .lock()
+            .clone()
+            .unwrap_or_else(|| preferred.to_string());
+        let mut candidates = vec![preferred.clone()];
         for tag in self.config.router.server_tags() {
             if tag != preferred {
                 candidates.push(tag);
@@ -332,7 +354,9 @@ impl DnsEngine {
         let attempts = self.config.retries.max(1) + 1;
         for attempt in 0..attempts {
             for tag in &candidates {
-                if !self.server_available(tag) {
+                // Give the explicitly selected upstream one uncoolded probe per attempt so a
+                // switch is not defeated by a cooldown recorded before the switch.
+                if !self.server_available(tag) && *tag != preferred {
                     continue;
                 }
                 let Some(server) = self.config.router.server(tag) else {
@@ -399,6 +423,59 @@ impl DnsEngine {
             .iter()
             .map(|(tag, h)| (tag.clone(), h.consecutive_failures, h.available()))
             .collect()
+    }
+
+    /// The recovery-selected upstream tag, or `None` when the rule default is in effect.
+    pub fn preferred_server(&self) -> Option<String> {
+        self.preferred.lock().clone()
+    }
+
+    /// Selects `tag` as the preferred upstream. Returns `false` (without changing anything) if
+    /// `tag` is not a configured server, so a failed switch never reports success.
+    pub fn switch_server(&self, tag: &str) -> bool {
+        if self.config.router.server(tag).is_none() {
+            return false;
+        }
+        *self.preferred.lock() = Some(tag.to_string());
+        tracing::info!(server = tag, "recovery: preferred dns server switched");
+        true
+    }
+
+    /// Clears the preferred upstream, returning to rule-based default selection.
+    pub fn clear_preferred_server(&self) {
+        *self.preferred.lock() = None;
+    }
+
+    /// Clears failure counters and cooldown for one or all servers. This is the concrete effect
+    /// of `RestartDnsServer`: a supervised upstream is given a fresh, healthy state.
+    pub fn reset_health(&self, tag: Option<&str>) -> bool {
+        let mut health = self.health.lock();
+        match tag {
+            Some(tag) => match health.get_mut(tag) {
+                Some(entry) => {
+                    *entry = Health::default();
+                    true
+                }
+                None => false,
+            },
+            None => {
+                health.clear();
+                true
+            }
+        }
+    }
+
+    /// Drops every pooled idle connection held by DNS upstreams. Returns the number of upstreams
+    /// that actually held a connection (informational; an empty pool still counts as success).
+    pub fn reset_pools(&self) -> usize {
+        let mut dropped = 0;
+        for tag in self.config.router.server_tags() {
+            if let Some(server) = self.config.router.server(&tag) {
+                server.reset_pool();
+                dropped += 1;
+            }
+        }
+        dropped
     }
 
     fn fakeip_response(&self, query: &Message, question: &Question) -> Message {

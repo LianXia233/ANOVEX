@@ -184,6 +184,12 @@ impl StreamTransport {
             idle_since: Instant::now(),
         });
     }
+
+    /// Discards the pooled idle connection so the next query re-dials. This is the concrete
+    /// effect of the `ResetConnectionPool` recovery action for TCP/DoT upstreams.
+    pub fn reset_pool(&self) -> bool {
+        self.pool.lock().take().is_some()
+    }
 }
 
 #[async_trait]
@@ -226,6 +232,10 @@ impl Exchange for StreamTransport {
 
     fn default_timeout(&self) -> Duration {
         self.timeout
+    }
+
+    fn reset_pool(&self) {
+        let _ = StreamTransport::reset_pool(self);
     }
 }
 
