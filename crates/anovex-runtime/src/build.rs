@@ -785,14 +785,13 @@ fn build_exchange(
     _counters: Arc<Counters>,
     outbound_registry: &OutboundRegistry,
 ) -> Result<Arc<dyn Exchange>, BuildError> {
-    // TCP/DoT upstreams tunnel through a proxy outbound via StreamConnector; UDP tunnels via
-    // the outbound's UDP session through DatagramConnector. quic/h3 need a QUIC datagram proxy
-    // and HTTPS needs a proxied HTTP client, neither of which exists yet, so reject those
-    // explicitly instead of silently ignoring `detour`.
+    // TCP/DoT/DoH upstreams tunnel through a proxy outbound via StreamConnector; UDP tunnels via
+    // the outbound's UDP session through DatagramConnector. quic/h3 need a QUIC datagram proxy,
+    // which does not exist yet, so reject those explicitly instead of silently ignoring `detour`.
     let detour = server.detour.as_deref();
-    if detour.is_some() && !matches!(kind, "tcp" | "tls" | "udp") {
+    if detour.is_some() && !matches!(kind, "tcp" | "tls" | "udp" | "https") {
         return Err(BuildError::Unsupported(format!(
-            "dns server `{}`: detour is only supported for tcp/tls/udp transports today (got `{kind}`)",
+            "dns server `{}`: detour is only supported for tcp/tls/udp/https transports today (got `{kind}`)",
             server.tag
         )));
     }
@@ -862,24 +861,53 @@ fn build_exchange(
         }
         "https" => {
             let (host, port) = server_addr(server, 443)?;
-            let url = match &server.server {
-                Some(s) if s.starts_with("https://") => s.clone(),
-                _ => {
-                    let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
-                    format!("https://{host}:{port}{path}")
-                }
-            };
-            Ok(Arc::new(
-                HttpsTransport::new(
-                    server.tag.clone(),
-                    url,
+            let insecure = server
+                .tls
+                .as_ref()
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if detour.is_some() {
+                // DoH via detour: h2 over TLS on a stream supplied by the outbound connector.
+                let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                let host_header = format!("{host}:{port}");
+                let options = anovex_dns::client::https_detour::HttpsDetourOptions {
+                    path,
+                    host_header,
+                    method: server.method.clone(),
+                    insecure,
                     timeout,
-                    false,
-                    server.method.as_deref(),
-                    server.headers.clone(),
-                )
-                .map_err(|e| BuildError::Dns(e.to_string()))?,
-            ))
+                    extra_headers: server.headers.clone().unwrap_or_default(),
+                };
+                Ok(Arc::new(
+                    anovex_dns::client::https_detour::HttpsDetourTransport::new(
+                        server.tag.clone(),
+                        parse_host_addr(&host, port),
+                        connector,
+                        options,
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            } else {
+                let url = match &server.server {
+                    Some(s) if s.starts_with("https://") => s.clone(),
+                    _ => {
+                        let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                        format!("https://{host}:{port}{path}")
+                    }
+                };
+                Ok(Arc::new(
+                    HttpsTransport::new(
+                        server.tag.clone(),
+                        url,
+                        timeout,
+                        insecure,
+                        server.method.as_deref(),
+                        server.headers.clone(),
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            }
         }
         "quic" => {
             let (host, port) = server_addr(server, 853)?;

@@ -2,6 +2,7 @@
 
 pub mod h3;
 pub mod https;
+pub mod https_detour;
 pub mod quic;
 pub mod stream;
 pub mod udp;

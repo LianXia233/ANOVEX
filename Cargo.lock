@@ -178,6 +178,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
+ "h2",
  "h3",
  "h3-quinn",
  "http",
