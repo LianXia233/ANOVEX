@@ -1,4 +1,6 @@
-//! REST control API: status, DNS resolution/purge, and query audit.
+//! REST control API: status, DNS resolution/purge, query audit, and Clash-compatible WebUI API.
+
+pub mod clash;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -174,6 +176,96 @@ pub async fn serve(
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "rest api listening");
     axum::serve(listener, router(state))
+        .with_graceful_shutdown(async move { shutdown.cancelled().await })
+        .await
+}
+
+/// Embedded FlClash WebUI assets, compiled into the binary for a self-contained core.
+static WEBUI: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/webui");
+
+/// Serves a single embedded WebUI asset by its relative path.
+fn webui_file(path: &str) -> Option<(&'static [u8], &'static str)> {
+    let file = WEBUI.get_file(path)?;
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    // Leak the mime string to obtain a 'static str; the set is tiny and fixed.
+    let mime: &'static str = Box::leak(mime.essence_str().to_string().into_boxed_str());
+    Some((file.contents(), mime))
+}
+
+/// Serves the WebUI index document.
+fn webui_index() -> &'static [u8] {
+    WEBUI
+        .get_file("index.html")
+        .map(|f| f.contents())
+        .unwrap_or(b"<!doctype html><title>ANOVEX</title>")
+}
+
+/// Builds the combined Clash API + embedded WebUI router mounted under `/flclash`.
+pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
+    use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+
+    let api = clash::router(state);
+
+    fn with_content_type(bytes: &'static [u8], ct: &str) -> Response {
+        let value =
+            HeaderValue::from_str(ct).unwrap_or_else(|_| HeaderValue::from_static("text/plain"));
+        (StatusCode::OK, [(CONTENT_TYPE, value)], bytes).into_response()
+    }
+
+    // Static asset handler: `/flclash/<path>` -> embedded file; directory -> index.
+    let static_handler = get(
+        |axum::extract::Path(path): axum::extract::Path<String>| async move {
+            let clean = path.trim_start_matches('/');
+            if clean.is_empty() || clean == "index.html" {
+                return with_content_type(webui_index(), "text/html; charset=utf-8");
+            }
+            // The wildcard can shadow `/flclash/api/*` for routes the inner API router lacks;
+            // report those as an explicit unsupported API response instead of a static 404.
+            if clean == "api" || clean.starts_with("api/") {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(serde_json::json!({
+                        "error": format!("API endpoint `/flclash/{clean}` is not implemented by ANOVEX core"),
+                        "supported": false,
+                    })),
+                )
+                    .into_response();
+            }
+            match webui_file(clean) {
+                Some((bytes, mime)) => with_content_type(bytes, &format!("{mime}; charset=utf-8")),
+                None => (StatusCode::NOT_FOUND, "not found").into_response(),
+            }
+        },
+    );
+
+    axum::Router::new()
+        .nest("/flclash/api", api)
+        .route(
+            "/flclash",
+            get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
+        )
+        .route(
+            "/flclash/",
+            get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
+        )
+        .route("/flclash/{*path}", static_handler)
+        .route(
+            "/",
+            get(|| async { axum::response::Redirect::temporary("/flclash/") }),
+        )
+}
+
+/// Runs the Clash-compatible WebUI API server until the shutdown token is cancelled.
+pub async fn serve_clash(
+    listener: tokio::net::TcpListener,
+    state: Arc<clash::ClashState>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    tracing::info!(%addr, "clash webui api listening");
+    axum::serve(listener, clash_router(state))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await
 }

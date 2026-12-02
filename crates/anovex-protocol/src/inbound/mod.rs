@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
+use anovex_common::connection::ConnectionTracker;
 use anovex_common::stats::Counters;
 use anovex_dns::engine::DnsEngine;
 use anovex_platform::process::{ProcessInfo, ProcessLookup};
@@ -39,6 +40,8 @@ pub struct InboundContext {
     /// local process behind each connection is attached to the routing context so
     /// `process_name` / `process_path` / `user_id` rules can match.
     pub process_lookup: Option<Arc<ProcessLookup>>,
+    /// Shared connection-level observability registry used by the Clash-compatible API.
+    pub connections: Arc<ConnectionTracker>,
 }
 
 impl InboundContext {
@@ -130,7 +133,30 @@ pub async fn open_tcp(
         port: target.port(),
     };
     tracing::debug!(inbound = %ctx.tag, target = %ob_target.display(), outbound = outbound.tag(), "routing tcp");
-    Ok(outbound.connect(&ob_target).await?)
+    let stream = outbound.connect(&ob_target).await?;
+    // Wrap the data plane so the control API can observe bytes/lifetime and force-close.
+    let meta = anovex_common::connection::ConnectionMeta {
+        inbound: ctx.tag.clone(),
+        inbound_type: String::new(),
+        network: network.to_string(),
+        source: Some(source),
+        destination: target.as_socket_addr(),
+        host: target.domain().map(|d| d.to_string()).unwrap_or_default(),
+        outbound: outbound.tag().to_string(),
+        chain: vec![outbound.tag().to_string()],
+        rule: String::new(),
+        process_path: process
+            .as_ref()
+            .map(|p| p.path.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_default(),
+    };
+    let conn = ctx.connections.register(meta);
+    Ok(Box::new(anovex_common::connection::TrackedStream::new(
+        stream,
+        conn,
+        ctx.connections.clone(),
+    )))
 }
 
 /// Opens a UDP association for `target` through the router.
@@ -186,7 +212,29 @@ pub async fn open_udp_session(
         ..Default::default()
     };
     let outbound = decision_outbound(ctx.router.select(&route_ctx))?;
-    Ok(outbound.connect_udp_session().await?)
+    let session = outbound.connect_udp_session().await?;
+    let meta = anovex_common::connection::ConnectionMeta {
+        inbound: ctx.tag.clone(),
+        inbound_type: String::new(),
+        network: "udp".to_string(),
+        source: Some(source),
+        destination: target.as_socket_addr(),
+        host: target.domain().map(|d| d.to_string()).unwrap_or_default(),
+        outbound: outbound.tag().to_string(),
+        chain: vec![outbound.tag().to_string()],
+        rule: String::new(),
+        process_path: process
+            .as_ref()
+            .map(|p| p.path.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_default(),
+    };
+    let conn = ctx.connections.register(meta);
+    Ok(Box::new(anovex_route::outbound::TrackedUdpSession::new(
+        session,
+        conn,
+        ctx.connections.clone(),
+    )))
 }
 
 /// Reads an HTTP header block, returning the raw bytes including the terminating CRLFCRLF.

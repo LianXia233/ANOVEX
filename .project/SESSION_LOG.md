@@ -133,3 +133,14 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 核实证据：恢复 sing-box 只读副本（`21ce047e`，2026-12-01），`git ls-tree -r HEAD | grep -i mrs` 无结果、无 zstd 依赖；权威常量 `constant/rule.go` 仅 `RuleSetFormatSource="source"` / `RuleSetFormatBinary="binary"`；`option/rule_set.go` 的 format enum 亦为 `source,binary`。即 sing-box 当前版本根本不存在 MRS 规则集格式。
 - 结论：MRS 属早期基于错误信息的文档误记。ANOVEX 已完整实现 source(JSON)+binary(SRS) 两种格式，已对齐参考项目全部规则集格式。不应凭空实现一个参考项目不存在的格式（违反「只参考 sing-box」「不支持显式报错」「不伪装功能」硬约束）。
 - 行动：系统性修正 NEXT_TASKS/CURRENT_PHASE/PROJECT_STATE/SESSION_LOG/README/HANDOFF/FEATURE_MATRIX/ATOMDNS_ANALYSIS 中所有 MRS 描述，标记为已撤销（非缺陷）。MATCH-002b 由 pending 改为 completed(撤销)。下一优先级调整为 Clash API 兼容层。
+
+## 2026-12-02 Clash 兼容 API + 内置 FlClash WebUI + 连接级观测
+- 参考：sing-box `experimental/clashapi/{server,proxies,connections,common}.go`；WebUI 搬运自 `LianXia233/luci-app-flclash` 的 `luci-app-flclash/root/www/flclash/`（纯前端，include_dir 编译进二进制；不搬运 LuCI Lua/ubus 与 flclash-api 后端）。后台子代理完整梳理 WebUI 契约（REST 字段 + 单一 `/ws` 带内认证/订阅协议 + X-FlClash-Secret）。
+- `anovex-common/connection`：ConnectionTracker（活跃连接表 + 全局上下行原子计数 + close/close_all）、TrackedStream<S>（包装 OutboundStream，AsyncRead/Write 计数字节、强关 abort、Drop 自动注销 ConnectionGuard）、ConnectionId（UUID 形）、ConnectionView（Clash /connections 字段）；`anovex-route/outbound`：TrackedUdpSession 包装 OutboundUdp 计数字节。
+- 数据面接线：`InboundContext` 加 `connections: Arc<ConnectionTracker>`；`open_tcp`/`open_udp_session` 共享 helper 统一注册 + 包装，所有入站协议自动获得观测；build.rs 建 tracker 放入 Built 与 InboundContext。
+- 代理组控制：`Outbound` trait 加 `group_info()`/`select_member()` 默认方法；Selector/Fallback 可手动选择，UrlTest/LoadBalance 只暴露信息。
+- `anovex-api/clash`：ClashState（tracker/router/dns/mode/ports/secret/shutdown）；REST 端点 status/version/memory/proxies/connections(GET+DELETE)/rules/config/proxy/providers/logs/tasks/dns(config/resolve/flush/queries)/proxies(select/delay)；`/ws` 实现 hello/auth.required/auth/subscribe/unsubscribe/ping/pong/sync + status/traffic/proxies/connections/logs.append 推送（4400/4401 关闭码）；未实现端点（core 切换/订阅 profiles/backup/ACL/mixin/v2ray API）显式 501 不伪装。DNS resolve/flush/queries 复用真实 DnsEngine。WebUI 静态资源 `/flclash/`、`/flclash/{*path}`，未知 `/flclash/api/*` 兜底 501。
+- Runtime：`experimental.clash_api.external_controller` 启用独立 Clash server，构造 ClashState（注入 built.connections/router/dns、从 config.inbounds 提取端口）。
+- 测试：`anovex-runtime/tests/clash_api_e2e.rs` 3 项 e2e —— REST 鉴权/状态/版本/代理组/静态 WebUI/selector 切换、WS hello+subscribe+三路快照、真实 SOCKS 流量→/connections 记录字节→API DELETE 强关。全 workspace 187 项通过、clippy/fmt 全绿。
+- 浏览器实测：Chromium 打开 `/flclash/`，仪表盘/上传下载/出站模式/系统代理/虚拟网卡/内网IP/配置/服务状态/内存/RSS/实时连接/策略组全部正常渲染真实数据（中文界面、Material Symbols 图标正常）；修复 `/api/tasks` 404（补 tasks 端点）。
+- 下一步：TUN 数据面（tun2socks/redirect/tproxy）→ tuic UoT → v2ray API。

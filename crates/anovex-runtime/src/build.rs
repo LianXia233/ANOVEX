@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
+use anovex_common::connection::ConnectionTracker;
 use anovex_common::dial::DirectDialer;
 use anovex_common::stats::Counters;
 use anovex_dns::cache::DnsCache;
@@ -127,6 +128,7 @@ pub struct Built {
     pub inbound_tags: Vec<String>,
     pub outbound_tags: Vec<String>,
     pub counters: Arc<Counters>,
+    pub connections: Arc<ConnectionTracker>,
     pub urltest_refresh: Option<Arc<RefreshHandle>>,
 }
 
@@ -210,6 +212,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     } else {
         None
     };
+    let connections = Arc::new(ConnectionTracker::default());
     let inbound_context = InboundContext {
         tag: String::new(),
         router: Arc::clone(&router),
@@ -218,6 +221,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         udp_timeout,
         auth_users: Vec::new(),
         process_lookup,
+        connections: connections.clone(),
     };
 
     let mut inbounds: Vec<Arc<dyn Inbound>> = Vec::new();
@@ -435,6 +439,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         inbound_tags,
         outbound_tags,
         counters,
+        connections,
         urltest_refresh,
     })
 }

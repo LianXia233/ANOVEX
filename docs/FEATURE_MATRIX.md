@@ -86,4 +86,6 @@
 | DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
+| Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（3 项 e2e：REST/鉴权/selector/连接追踪强关/WS 快照 + 浏览器实测渲染） | 核心监控/控制真实数据；系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501；WS 协议 hello/auth/subscribe/traffic/status/proxies/connections |
+| 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

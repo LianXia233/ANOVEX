@@ -146,6 +146,58 @@ impl Runtime {
             }));
         }
 
+        // Clash-compatible API + embedded FlClash WebUI (experimental.clash_api).
+        if let Some(clash_opts) = &config.experimental.clash_api {
+            if let Some(controller) = &clash_opts.external_controller {
+                let addr: std::net::SocketAddr = controller.parse().map_err(|e| {
+                    BuildError::Config(format!(
+                        "experimental.clash_api.external_controller `{controller}`: {e}"
+                    ))
+                })?;
+                let started = std::time::Instant::now();
+                let mut mixed_port = None;
+                let mut socks_port = None;
+                let mut http_port = None;
+                for inbound in &config.inbounds {
+                    let port = match &inbound.kind {
+                        anovex_option::InboundKind::Mixed(o) => o.listen_port,
+                        anovex_option::InboundKind::Socks(o) => o.listen_port,
+                        anovex_option::InboundKind::Http(o) => o.listen_port,
+                        _ => None,
+                    };
+                    match &inbound.kind {
+                        anovex_option::InboundKind::Mixed(_) => mixed_port = port,
+                        anovex_option::InboundKind::Socks(_) => socks_port = port,
+                        anovex_option::InboundKind::Http(_) => http_port = port,
+                        _ => {}
+                    }
+                }
+                let clash_state = Arc::new(anovex_api::clash::ClashState {
+                    connections: built.connections.clone(),
+                    router: built.router.clone(),
+                    dns: built.dns.clone(),
+                    secret: clash_opts.secret.clone().unwrap_or_default(),
+                    started,
+                    started_at: std::time::SystemTime::now(),
+                    mode: "rule".to_string(),
+                    mixed_port,
+                    socks_port,
+                    http_port,
+                    startup_warnings: Vec::new(),
+                    shutdown: shutdown.clone(),
+                });
+                let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                    BuildError::Config(format!("experimental.clash_api.listen: {e}"))
+                })?;
+                let token = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = anovex_api::serve_clash(listener, clash_state, token).await {
+                        tracing::error!(error = %e, "clash api stopped");
+                    }
+                }));
+            }
+        }
+
         if let Some(group) = &built.urltest_refresh {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }

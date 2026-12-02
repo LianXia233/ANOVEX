@@ -33,7 +33,8 @@
 - [x] QUIC 系：tuic v5 —— 已实现（quinn，TLS exporter 认证 label=UUID/context=password/32B，TCP `[05 01 ADDR]` bi stream，UDP native datagram + Dissociate，心跳，cubic/new_reno/bbr），真实 QUIC server TCP+UDP e2e 验证
 - [ ] 代理传输：`http2`（h2 裸流）/ `quic`
 - [ ] 协议：shadowtls / ssh / tor / wireguard / REALITY / uTLS
-- [ ] API：Clash API 兼容层、v2ray API、连接列表、流式事件、鉴权刷新
+- [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）；v2ray API 未实现
+- [ ] API：v2ray API、鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）
 - [ ] PLAT：TUN / redirect / tproxy 数据面
 - [ ] 文档补全：docs/* 架构图与协议兼容性说明
 - [ ] benches：DNS 缓存、规则匹配、探针并发调度

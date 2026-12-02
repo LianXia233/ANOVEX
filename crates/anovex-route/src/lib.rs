@@ -8,5 +8,5 @@ pub mod outbound;
 pub mod router;
 
 pub use group::{LoadBalanceGroup, SelectorGroup, UrlTestGroup};
-pub use outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
+pub use outbound::{GroupInfo, Outbound, OutboundError, OutboundKind, OutboundTarget};
 pub use router::{RouteContext, RouteDecision, RouteError, Router, RouterBuilder};

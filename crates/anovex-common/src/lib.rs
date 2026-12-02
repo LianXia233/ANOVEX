@@ -2,6 +2,7 @@
 
 pub mod addr;
 pub mod bufpool;
+pub mod connection;
 pub mod consts;
 pub mod dial;
 pub mod net;

@@ -13,7 +13,9 @@ use parking_lot::RwLock;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
-use crate::outbound::{Outbound, OutboundError, OutboundKind, OutboundRegistry, OutboundTarget};
+use crate::outbound::{
+    GroupInfo, Outbound, OutboundError, OutboundKind, OutboundRegistry, OutboundTarget,
+};
 
 const MAX_CHAIN_DEPTH: usize = 8;
 
@@ -95,6 +97,19 @@ impl Outbound for SelectorGroup {
     async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
         let selected = self.selected.read().clone();
         lookup(&self.registry, &selected)?.connect_udp(target).await
+    }
+
+    fn group_info(&self) -> Option<GroupInfo> {
+        Some(GroupInfo {
+            kind: "select",
+            members: self.candidates.clone(),
+            current: self.selected(),
+            selectable: true,
+        })
+    }
+
+    fn select_member(&self, member: &str) -> Result<(), OutboundError> {
+        self.select(member)
     }
 }
 
@@ -240,6 +255,15 @@ impl Outbound for UrlTestGroup {
             .connect_udp(target)
             .await
     }
+
+    fn group_info(&self) -> Option<GroupInfo> {
+        Some(GroupInfo {
+            kind: "url-test",
+            members: self.candidates.clone(),
+            current: self.current().unwrap_or_default(),
+            selectable: false,
+        })
+    }
 }
 
 pub struct LoadBalanceGroup {
@@ -296,6 +320,15 @@ impl Outbound for LoadBalanceGroup {
     async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
         let tag = self.pick()?;
         lookup(&self.registry, &tag)?.connect_udp(target).await
+    }
+
+    fn group_info(&self) -> Option<GroupInfo> {
+        Some(GroupInfo {
+            kind: "load-balance",
+            members: self.candidates.clone(),
+            current: String::new(),
+            selectable: false,
+        })
     }
 }
 

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#eef0f3">
+  <!-- Light is the product default. Resolve the stored preference (light /
+       dark / auto) before the stylesheets load so the first paint is right. -->
+  <script>
+    (function () {
+      var pref = 'light';
+      try {
+        var saved = window.localStorage.getItem('flclash.theme');
+        if (saved === 'light' || saved === 'dark' || saved === 'auto') pref = saved;
+      } catch (error) { /* private mode */ }
+      var dark = pref === 'dark' || (pref === 'auto' &&
+        window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme-pref', pref);
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute('content', dark ? '#0b0b0d' : '#eef0f3');
+    })();
+  </script>
+  <meta name="flclash-api-base" content="/flclash/api">
+  <title>FlClash</title>
+  <link rel="preload" href="fonts/material-symbols.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="icon" href="img/icon.png" type="image/png">
+  <link rel="stylesheet" href="css/app.css?v=__FLCLASH_VER__">
+  <link rel="stylesheet" href="css/views.css?v=__FLCLASH_VER__">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="rail" id="rail">
+      <div class="rail-head">
+        <div class="brand" aria-hidden="true">
+          <svg class="brand-svg neko-svg" viewBox="0 0 64 64" width="34" height="34" fill="none">
+            <defs>
+              <linearGradient id="nanally-hair" x1="12" y1="6" x2="52" y2="58" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#ff4d79"/>
+                <stop offset="0.55" stop-color="#e6275a"/>
+                <stop offset="1" stop-color="#b81442"/>
+              </linearGradient>
+              <linearGradient id="nanally-eye" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#7f1d1d"/>
+                <stop offset="0.5" stop-color="#e11d48"/>
+                <stop offset="1" stop-color="#fda4af"/>
+              </linearGradient>
+            </defs>
+            <!-- Back hair -->
+            <path d="M12 31c0-13 9-21 20-21s20 8 20 21v17c0 3.2-2.6 5.5-5.6 4.6-2-.6-3.4-2.4-3.4-5.2V34H21v13.4c0 2.8-1.4 4.6-3.4 5.2-3 .9-5.6-1.4-5.6-4.6V31Z" fill="url(#nanally-hair)"/>
+            <!-- Ahoge (呆毛) -->
+            <path class="neko-ahoge" d="M31.5 11.5c-.5-5 3.5-8.5 8-9.5-2.8 3.2-3.5 6.4-3.2 9.5Z" fill="#ff4d79"/>
+            <!-- Dark cat ears with crimson rim & fluffy white fur -->
+            <g class="neko-ear left">
+              <path d="M14.5 23.5L12.5 8.5c-.3-1.8 1.6-2.9 3.1-1.9l11.2 7.2Z" fill="#3a2c32" stroke="#e11d48" stroke-width="1.2" stroke-linejoin="round"/>
+              <path d="M16.2 21.5l-1.1-7.8c2 1.2 4.6 3 6.8 4.8l-1.8 1.6 1 1.6-2.8-.2Z" fill="#fff5f7"/>
+            </g>
+            <g class="neko-ear right">
+              <path d="M49.5 23.5l2-15c.3-1.8-1.6-2.9-3.1-1.9l-11.2 7.2Z" fill="#3a2c32" stroke="#e11d48" stroke-width="1.2" stroke-linejoin="round"/>
+              <path d="M47.8 21.5l1.1-7.8c-2 1.2-4.6 3-6.8 4.8l1.8 1.6-1 1.6 2.8-.2Z" fill="#fff5f7"/>
+            </g>
+            <!-- Jacket, white collar, black tie & choker -->
+            <path d="M17 60c2-7.5 7.5-11 15-11s13 3.5 15 11H17Z" fill="#27272f"/>
+            <path d="M23 50l9 10 9-10" fill="#ffffff"/>
+            <path d="M23 50l3.5 9.5M41 50l-3.5 9.5" stroke="#e11d48" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M30.5 52h3l1 8h-5l1-8Z" fill="#27272f"/>
+            <rect x="28" y="45" width="8" height="6" rx="2" fill="#ffe9df"/>
+            <rect x="26.5" y="47.2" width="11" height="2.4" rx="1.2" fill="#27272f"/>
+            <rect x="30.8" y="47" width="2.4" height="2.8" rx="0.6" stroke="#d4d4d8" stroke-width="0.9"/>
+            <!-- Anime face -->
+            <path d="M17.5 28.5c0-7.8 6.2-12.5 14.5-12.5s14.5 4.7 14.5 12.5c0 9-5.8 17.2-14.5 18.2-8.7-1-14.5-9.2-14.5-18.2Z" fill="#fff0e8"/>
+            <!-- Bangs & side locks -->
+            <path d="M16 29.5c.8-9.5 6.8-15.5 16-15.5s15.2 6 16 15.5c-2.5-3.2-4.8-5.6-7.2-6.8l-1.5 5.8-3.6-6.5-3.7 6.2-3.7-6.2-3.6 6.5-1.5-5.8c-2.4 1.2-4.7 3.6-7.2 6.8Z" fill="url(#nanally-hair)"/>
+            <path d="M16 27c-1 7.2-.2 14.5 2.4 19.5.8-4.4 1-9 .6-14.5Z" fill="url(#nanally-hair)"/>
+            <path d="M48 27c1 7.2.2 14.5-2.4 19.5-.8-4.4-1-9-.6-14.5Z" fill="url(#nanally-hair)"/>
+            <!-- Signature black cat hairclip + X clip -->
+            <g class="neko-clip" transform="rotate(-12 22 19)">
+              <path d="M17.5 20.5l-.5-4 2.8 1.8c1.4-.4 3-.4 4.4 0l2.8-1.8-.5 4c.8 1.5.4 3.5-1.2 4.3-2 1-4.6 1-6.6 0-1.6-.8-2-2.8-1.2-4.3Z" fill="#27272f"/>
+              <circle cx="20.2" cy="21.5" r="1.4" stroke="#ff4d79" stroke-width="0.9"/>
+              <circle cx="23.8" cy="21.5" r="1.4" stroke="#ff4d79" stroke-width="0.9"/>
+              <path d="M21.4 21.5h1.2" stroke="#ff4d79" stroke-width="0.8"/>
+            </g>
+            <path d="M19.5 26.2l3 2.6M22.5 26.2l-3 2.6" stroke="#27272f" stroke-width="1.4" stroke-linecap="round"/>
+            <!-- Ruby anime eyes -->
+            <g class="neko-eyes">
+              <g class="neko-eye left">
+                <path d="M20.8 31c1.6-1.7 4.6-1.7 6.2 0" stroke="#2b2d42" stroke-width="1.9" stroke-linecap="round"/>
+                <ellipse cx="23.9" cy="33.8" rx="2.7" ry="3.3" fill="url(#nanally-eye)"/>
+                <circle cx="23.9" cy="34" r="1.35" fill="#450a0a"/>
+                <circle cx="25" cy="32.2" r="1.1" fill="#ffffff"/>
+                <circle cx="22.8" cy="35.6" r="0.6" fill="#ffffff" fill-opacity="0.9"/>
+              </g>
+              <g class="neko-eye right">
+                <path d="M37 31c1.6-1.7 4.6-1.7 6.2 0" stroke="#2b2d42" stroke-width="1.9" stroke-linecap="round"/>
+                <ellipse cx="40.1" cy="33.8" rx="2.7" ry="3.3" fill="url(#nanally-eye)"/>
+                <circle cx="40.1" cy="34" r="1.35" fill="#450a0a"/>
+                <circle cx="41.2" cy="32.2" r="1.1" fill="#ffffff"/>
+                <circle cx="39" cy="35.6" r="0.6" fill="#ffffff" fill-opacity="0.9"/>
+              </g>
+            </g>
+            <!-- Round thin-rimmed glasses -->
+            <g stroke="#3f3f46" stroke-width="1.35">
+              <circle cx="23.9" cy="34" r="5.3"/>
+              <circle cx="40.1" cy="34" r="5.3"/>
+              <path d="M29.2 33.8c1.5-.8 4.1-.8 5.6 0"/>
+              <path d="M18.6 33.2l-2-.8M45.4 33.2l2-.8" stroke-linecap="round"/>
+            </g>
+            <!-- Blush & playful :3 smirk -->
+            <ellipse cx="21" cy="38.2" rx="2.5" ry="1.2" fill="#fb7185" fill-opacity="0.55"/>
+            <ellipse cx="43" cy="38.2" rx="2.5" ry="1.2" fill="#fb7185" fill-opacity="0.55"/>
+            <path d="M29.5 40.5c1 .9 2 .9 2.5 0 .5.9 1.5.9 2.5 0" stroke="#be123c" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span class="brand-name">FlClash</span>
+        </div>
+        <button class="rail-btn rail-top" id="rail-collapse" type="button" aria-label="收起导航"></button>
+      </div>
+      <nav class="rail-nav" id="rail-nav" aria-label="主导航"></nav>
+      <div class="rail-foot">
+        <button class="rail-btn" id="rail-theme" type="button" aria-label="切换主题" data-icon="theme" data-icon-size="20"></button>
+        <button class="rail-btn" id="rail-status" type="button" aria-label="核心状态" data-icon="status" data-icon-size="20"></button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="app-header">
+        <div class="header-copy">
+          <h1 id="page-title">仪表盘</h1>
+          <div class="header-mini" id="header-mini" aria-hidden="true">
+            <span class="mini-row"><i data-icon="arrowUp" data-icon-size="12"></i><b id="mini-up">0 B/s</b></span>
+            <span class="mini-row"><i data-icon="arrowDown" data-icon-size="12"></i><b id="mini-down">0 B/s</b></span>
+          </div>
+          <p class="header-sub" id="page-sub"></p>
+        </div>
+        <div class="header-actions">
+          <span class="live-dot" id="live-dot" title="实时通道"></span>
+          <div class="header-traffic" id="header-traffic" aria-hidden="true"></div>
+          <button class="icon-button theme-cycle" id="theme-cycle" type="button" aria-label="主题：亮色" title="主题：亮色 · 点击切换" data-icon="sun"></button>
+          <button class="round-action is-ok" id="core-status" type="button" aria-label="核心状态" title="核心状态"></button>
+        </div>
+      </header>
+      <section class="view-root" id="view-root" aria-live="polite"></section>
+    </main>
+  </div>
+
+  <nav class="bottom-nav" id="bottom-nav" aria-label="移动导航"></nav>
+
+  <div class="sheet-backdrop" id="sheet-backdrop" hidden></div>
+  <section class="sheet" id="sheet" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="sheet-title">
+    <header class="sheet-head">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <h2 class="sheet-title" id="sheet-title"></h2>
+      <button class="icon-button" id="sheet-close" type="button" aria-label="关闭" data-icon="close"></button>
+    </header>
+    <div class="sheet-body" id="sheet-body"></div>
+  </section>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+  <div class="boot-splash" id="boot-splash"><span class="spinner"></span></div>
+
+  <script src="js/config.js?v=__FLCLASH_VER__"></script>
+  <script src="js/icons.js?v=__FLCLASH_VER__"></script>
+  <script src="js/ui.js?v=__FLCLASH_VER__"></script>
+  <script>
+    /* The demo backend is opt-in only. document.write() keeps it ahead of
+     * api.js, which captures window.FlClashMock when it is evaluated. */
+    if (new URLSearchParams(window.location.search).has('mock') || window.FLCLASH_MOCK === true)
+      document.write('<script src="js/mock.js?v=__FLCLASH_VER__"><\/script>');
+  </script>
+  <script src="js/api.js?v=__FLCLASH_VER__"></script>
+  <script src="js/comm.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/backup.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/mixin.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/acl.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/dns-advanced.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/proxies.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/profiles.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/requests.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/logs.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/rules.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/dns.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/tools.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views/settings.js?v=__FLCLASH_VER__"></script>
+  <script src="js/views.js?v=__FLCLASH_VER__"></script>
+  <script src="js/app.js?v=__FLCLASH_VER__"></script>
+</body>
+</html>

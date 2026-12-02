@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
+use serde::Serialize;
 use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +124,28 @@ pub trait Outbound: Send + Sync {
             self.tag()
         )))
     }
+
+    /// Group introspection for the control API. Non-group outbounds return `None`; concrete
+    /// groups override this to expose their members and current selection.
+    fn group_info(&self) -> Option<GroupInfo> {
+        None
+    }
+
+    /// Changes the selected member of a manual selector group. Default reports unsupported.
+    fn select_member(&self, _member: &str) -> Result<(), OutboundError> {
+        Err(OutboundError::NotSupported(
+            "outbound is not a selectable group".into(),
+        ))
+    }
+}
+
+/// Control-plane view of a proxy group (Clash `select` / `url-test` / `fallback` / `loadbalance`).
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupInfo {
+    pub kind: &'static str,
+    pub members: Vec<String>,
+    pub current: String,
+    pub selectable: bool,
 }
 
 /// A UDP association able to exchange datagrams with arbitrary absolute targets. One session
@@ -141,6 +164,72 @@ pub trait OutboundUdp: Send + Sync {
         &self,
         buf: &mut [u8],
     ) -> Result<(usize, anovex_common::addr::SocksAddr), OutboundError>;
+}
+
+/// Wraps a UDP session to account datagram bytes and honour forced close from the control API.
+/// This mirrors [`TrackedStream`](anovex_common::connection::TrackedStream) for the datagram plane.
+pub struct TrackedUdpSession {
+    inner: Box<dyn OutboundUdp>,
+    conn: anovex_common::connection::TrackedConnection,
+    tracker: Arc<anovex_common::connection::ConnectionTracker>,
+    _guard: anovex_common::connection::ConnectionGuard,
+}
+
+impl TrackedUdpSession {
+    pub fn new(
+        inner: Box<dyn OutboundUdp>,
+        conn: anovex_common::connection::TrackedConnection,
+        tracker: Arc<anovex_common::connection::ConnectionTracker>,
+    ) -> Self {
+        let guard =
+            anovex_common::connection::ConnectionTracker::guard_with(&tracker, conn.id().clone());
+        Self {
+            inner,
+            conn,
+            tracker,
+            _guard: guard,
+        }
+    }
+
+    pub fn connection(&self) -> &anovex_common::connection::TrackedConnection {
+        &self.conn
+    }
+}
+
+#[async_trait]
+impl OutboundUdp for TrackedUdpSession {
+    async fn send_to(
+        &self,
+        data: &[u8],
+        target: &anovex_common::addr::SocksAddr,
+    ) -> Result<(), OutboundError> {
+        if self.conn.is_closed() {
+            return Err(OutboundError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by API",
+            )));
+        }
+        self.inner.send_to(data, target).await?;
+        self.conn.add_up(data.len() as u64);
+        self.tracker.add_up(data.len() as u64);
+        Ok(())
+    }
+
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, anovex_common::addr::SocksAddr), OutboundError> {
+        if self.conn.is_closed() {
+            return Err(OutboundError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by API",
+            )));
+        }
+        let (n, source) = self.inner.recv_from(buf).await?;
+        self.conn.add_down(n as u64);
+        self.tracker.add_down(n as u64);
+        Ok((n, source))
+    }
 }
 
 pub type OutboundRegistry = Arc<RwLock<HashMap<String, Arc<dyn Outbound>>>>;

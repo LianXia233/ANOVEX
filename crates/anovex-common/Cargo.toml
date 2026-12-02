@@ -10,6 +10,7 @@ bytes.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 parking_lot.workspace = true
 async-trait.workspace = true
 socket2.workspace = true

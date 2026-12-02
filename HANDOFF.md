@@ -47,6 +47,7 @@
 - 平台 DNS 接管：preflight、resolv.conf 字节级备份、nft/iptables 规则生成、应用、回读验证、失败回滚、simulate；CLI `anovex takeover --simulate/--rollback`。
 - 探测引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段计时、并发限流、优先级队列、单飞合并、历史/统计、周期任务。
 - REST API：`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer secret，随 runtime 启停。
+- Clash 兼容 API + 内置 WebUI：`/flclash/`（FlClash WebUI，搬运自 LianXia233/luci-app-flclash）、`/flclash/api/*`（REST + `/ws`），连接级观测与强制关闭，`experimental.clash_api.external_controller` 启用。
 
 ### 3.4 安全与 CI
 - Dependabot 打开告警为 **0**（lru 已升级到 0.16.4）。
@@ -81,7 +82,7 @@
 - ~~二进制规则集 SRS~~ **已实现并 e2e 验证**（`anovex-match/srs.rs`，接入 `format = "binary"` 与 RuleSetLoader）。
 - ~~legacy GeoIP/GeoSite 数据库~~ **已实现并 e2e 验证**（`anovex-match/geo.rs` protobuf 解析 → IpMatcher/DomainMatcher，`[route.geoip]`/`[route.geosite]` 本地 path，规则 `geoip`/`geosite`/`source_geoip` 字段真实命中）。（MRS 经核实为伪需求，已撤销。）
 - ~~进程名、用户匹配器缺少数据源~~ **已实现**：`route.find_process` 开启后，Linux `/proc` socket inode → pid → comm/exe/uid 只读反查，注入 TCP/UDP 路由上下文，`process_name`/`process_path`/`user_id` 规则真实命中（真实 /proc 反查 + user_id 路由 e2e 验证）。接口/网络类型匹配器仍缺数据源。
-- Clash API / v2ray API 未实现；REST API 仅上述 4 个端点，无连接列表、无流式事件、无鉴权刷新。
+- Clash 兼容 API + 内置 FlClash WebUI 已实现：`experimental.clash_api.external_controller` 启用，`/flclash/` 提供搬运自 LianXia233/luci-app-flclash 的 WebUI（include_dir 编译进二进制），`/flclash/api/*` 提供 status/version/memory/proxies/connections(DELETE 强关)/rules/config/proxy/providers/logs/tasks/dns(resolve/flush/queries/config)/proxies select 与 `/ws`（带内认证 + hello/subscribe/snapshot），`X-FlClash-Secret` 鉴权；连接级观测经 TrackedStream/TrackedUdpSession 接入全部入站数据面。系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501（ANOVEX 核心无对应语义）。v2ray API、鉴权刷新仍未实现；审计仅内存环，未接入 API 全量暴露。
 - 恢复引擎的 SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 已真实执行并验证；仅 ReapplyRoutes/ReapplyFirewall/RecreateInterface 因 TUN/平台数据面缺失诚实失败。
 - 配置热加载/文件监听未实现（仅一次性加载与 `check`）。
 - TUN/redirect/tproxy 尚无数据面实现。
@@ -117,7 +118,7 @@ cargo fmt --all --check
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → ~~DoH3~~ **已实现并 e2e 验证** → ~~hysteria2~~ **已实现并 e2e 验证** → ~~tuic v5~~ **已实现并 e2e 验证（TCP+UDP）**。
 7. shadowtls / ssh / tor / wireguard / REALITY（需协议规范与相应 crypto）。
-8. Clash API 兼容层与连接级观测。
+8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**。
 
 ## 8. 提交历史（里程碑）
 
