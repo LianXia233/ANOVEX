@@ -1,34 +1,147 @@
-# anovex
+<div align="center">
 
-以 [sing-box](https://github.com/SagerNet/sing-box) 为功能基准，用 Rust + Tokio + TOML 原生重构的网络代理与网络管理核心。
+# ANOVEX
 
-## 特性（当前真实状态见 `docs/FEATURE_MATRIX.md`）
+**以 [sing-box](https://github.com/SagerNet/sing-box) 为功能基准，使用 Rust + Tokio + TOML 原生重构的高性能网络代理与网络管理核心**
 
-- 原生 DNS 引擎：报文编解码、LRU + 负缓存、单飞合并、UDP/TCP/DoT/DoH/DoQ/DoH3、hosts、fakeip、规则路由、故障切换、内置 DNS 服务端、`experimental.cache_file` 缓存持久化（DNS + FakeIP + cache_id 校验）
-- 配置系统：TOML、类型化解析、语义校验、环境变量覆盖、热加载 diff、sing-box JSON→TOML 转换
-- 匹配引擎：域名（exact/suffix/keyword/regex）、IP CIDR、端口、规则编译、规则集（inline/local/remote）
-- 数据面：SOCKS5（CONNECT + UDP ASSOCIATE）、HTTP（CONNECT/absolute-form）、mixed、direct、TUN（tun2socks，IPv4/IPv6 TCP + UDP）入站；direct/block/SOCKS5/HTTP 出站；路由规则与 selector/urltest/loadbalance 代理组
-- 原生异步探针引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段耗时、并发限流、优先级队列、单飞合并、P50/P95/丢包/抖动
-- CLI：`anovex run|check|convert|probe|takeover`；`examples/config.toml` 可直接启动
+[![CI](https://github.com/LianXia233/ANOVEX/actions/workflows/ci.yml/badge.svg)](https://github.com/LianXia233/ANOVEX/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20stable-orange?logo=rust)](https://www.rust-lang.org/)
+[![Tokio](https://img.shields.io/badge/Async-Tokio%201.x-25a162?logo=rust)](https://tokio.rs/)
+[![Workspace](https://img.shields.io/badge/Workspace-12%20Crates-blue)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](docs/ARCHITECTURE.md)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](docs/LICENSE_NOTES.md)
 
-> 已实现并端到端验证：Shadowsocks/VMess/VLESS/Trojan/Naive/AnyTLS/Hysteria2/TUIC v5 入出站，ShadowTLS v3/SSH/WireGuard（标准 BLAKE2s + MAC1/cookie，含独立实现字节级握手向量）/tor 出站，tcp/ws/httpupgrade/http/grpc/http2/quic（v2rayquic）传输，TUN userspace 数据面（IPv4/IPv6 TCP + UDP），DoQ/DoH3 DNS 传输，DNS 接管、Recovery Engine、REST API、Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，连接级观测与强关）、v2ray StatsService gRPC API、`experimental.cache_file` 缓存持久化、DNS 组级 strategy、DNS detour（udp/tcp/tls/https/quic/h3）、reverse_mapping、disable_expire、client_subnet、SRS/GeoIP/GeoSite 规则数据，以及 DNS 缓存/规则匹配/探针调度性能基准。Linux 专属能力（真内核 TUN、redirect/tproxy netfilter、resolv.conf 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 目标返回明确 `Unsupported`，工作区可在 Windows 上完整编译（CI 有 `windows-portability` 任务）。REALITY/uTLS 的认证 tag 仍为自定义 HMAC 扩展（与 Xray 原生 AES-GCM 封口不完全互通）；REALITY 之外的上游协议均已落地。hysteria v1 已被上游移除。详见 `docs/ARCHITECTURE.md` 第 5 节。规则集已对齐 sing-box 全部格式（source/binary SRS）。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
+[架构设计](docs/ARCHITECTURE.md) · [协议矩阵](docs/PROTOCOL_MATRIX.md) · [功能矩阵](docs/FEATURE_MATRIX.md) · [路线图](ROADMAP.md) · [变更日志](CHANGELOG.md)
 
-## 构建
+</div>
+
+---
+
+## 核心能力
+
+- **原生 DNS 引擎（`anovex-dns`）**
+  - 自研报文编解码（压缩指针、EDNS0、EDNS Client Subnet / RFC 7871、扩展 RCODE）。
+  - 支持 **UDP / TCP / DoT / DoH / DoQ / DoH3** 全部 6 种上游传输，且 **全部支持 `dns.servers[].detour` 经任意出站隧道转发**（`quic` / `h3` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`）。
+  - 内置 **UDP / TCP / DoT / DoH（RFC 8484 GET/POST）** DNS 服务端。
+  - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + FakeIP（v4/v6）+ `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
+- **完整代理协议与传输栈（`anovex-protocol`）**
+  - 入站与出站全覆盖主流 TCP/UDP 与 QUIC 协议（详见下方[协议矩阵](#协议支持矩阵)）。
+  - 支持 `tcp` / `tls` / `ws`（RFC 6455）/ `httpupgrade` / `http`（HTTP/1.1 streaming）/ `http2`（CONNECT）/ `grpc`（Hunk over h2）/ `quic`（v2rayquic）/ `reality` + `utls`。
+  - 内置 **TUN userspace 协议栈**（基于 `smoltcp`，支持 IPv4/IPv6 TCP 终止与 IPv4/IPv6 UDP 会话转发）。
+- **路由与匹配引擎（`anovex-match`、`anovex-route`）**
+  - 域名（exact / suffix / keyword / regex）、IP CIDR、端口、网络、入站、Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
+  - 规则集支持 `inline` / `local` / `remote`（JSON source 与 sing-box 二进制 **SRS**）及 legacy `geoip.dat` / `geosite.dat`。
+  - 代理组支持 `selector` / `urltest` / `loadbalance` / `fallback`。
+- **异步探针与自愈引擎（`anovex-probe`、`anovex-recovery`）**
+  - 原生异步网络测试引擎：DNS / TCP / TLS / HTTP / ICMP 分阶段耗时、HTTP 下载/上传吞吐测量、并发限流、优先级队列、单飞合并与 P50/P95/丢包/抖动统计。
+  - Recovery Engine：失败分类、指数/线性/固定退避、熔断与冷却、`SwitchOutbound` / `SwitchDnsServer` / `RestartDnsServer` / `ResetConnectionPool` / `FlushDnsCache` / `ReloadConfig` 真实执行与验证。
+- **控制面 API 与内置 WebUI（`anovex-api`）**
+  - REST API（`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer 鉴权）。
+  - **Clash 兼容 API + 内置 FlClash WebUI**（`/flclash/` 编译进二进制，支持 `/flclash/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等）。
+  - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
+- **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
+  - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。
+  - Linux DNS 接管（`anovex takeover`：preflight、字节级备份、nftables/iptables 规则应用、回读验证、失败回滚与 `--simulate`）。
+
+---
+
+## 协议支持矩阵
+
+> 详细说明与限制请见 [docs/PROTOCOL_MATRIX.md](docs/PROTOCOL_MATRIX.md)。
+
+| 协议 / 传输 | 入站（Inbound） | 出站（Outbound） | 备注 |
+|---|:---:|:---:|---|
+| **SOCKS5** | ✅ | ✅ | TCP + UDP Associate |
+| **HTTP / Mixed** | ✅ | ✅ | HTTP CONNECT / absolute-form；Mixed 首字节分流 |
+| **Direct / Block** | ✅（direct） | ✅ | 固定目标转发 / 规则拒绝 |
+| **Shadowsocks** | ✅ | ✅ | AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`），TCP + UDP |
+| **Trojan** | ✅ | ✅ | TLS + SHA-224，TCP + UoT + 多传输层 |
+| **VLESS** | ✅ | ✅ | TLS + UUID，TCP + UoT + 多传输层（`xtls-rprx-vision` 显式不支持） |
+| **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm`，`alter_id=0`），TCP + UDP |
+| **Naive** | ✅ | ✅ | HTTP/2 CONNECT over TLS + Basic 鉴权 |
+| **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证 + 多流会话 |
+| **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram |
+| **TUIC v5** | ✅ | ✅ | QUIC + TLS exporter 认证 + TCP + native/UoT 双模式 UDP |
+| **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层；入站为 `PLANNED` |
+| **SSH** | ⏳ | ✅ | 出站支持 `direct-tcpip`（密码/私钥/host key 固定）；入站为 `PLANNED` |
+| **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 线格式 + ChaCha20-Poly1305 |
+| **Tor** | — | ✅ | SOCKS5 → Tor SocksPort + `.onion` 域名透传 |
+| **TUN** | ✅ | — | `tun2socks` userspace 栈（IPv4/IPv6 TCP + UDP）；非 Linux 返回 `Unsupported` |
+| **REALITY / uTLS** | — | ✅ | 3 套指纹 + TLS1.3；认证 tag 为自定义 HMAC（非 Xray 原生封口） |
+
+---
+
+## 工作区结构
+
+| Crate / 目录 | 职责 |
+|---|---|
+| `crates/anovex-common` | 基础地址类型（`SocksAddr`）、网络工具、缓冲池、连接追踪、统计注册表、`Dialer` / `StreamConnector` |
+| `crates/anovex-option` | TOML 配置解析、环境变量覆盖、语义校验、热加载 diff、JSON→TOML 转换 |
+| `crates/anovex-match` | 域名 / IP / 端口 / 规则集匹配器、SRS 二进制解析、GeoIP/GeoSite protobuf 解析 |
+| `crates/anovex-dns` | DNS 报文、缓存（LRU / 乐观 / 持久化）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端与服务端、detour 适配器 |
+| `crates/anovex-probe` | 原生异步网络探针（分阶段计时、HTTP 吞吐、ICMP/TCP ping、并发调度与统计） |
+| `crates/anovex-route` | 路由表、Outbound trait、代理组（`selector` / `urltest` / `loadbalance` / `fallback`）、DNS detour 连接器 |
+| `crates/anovex-protocol` | 全部入站 / 出站协议、传输层（WS / HTTPUpgrade / HTTP / HTTP2 / gRPC / QUIC）与 TUN userspace 栈 |
+| `crates/anovex-recovery` | 自愈引擎（失败分类、退避策略、熔断器、动作执行与验证） |
+| `crates/anovex-platform` | Linux `/proc` 进程反查、nftables/iptables DNS 接管、TUN 设备抽象（非 Linux 显式 `Unsupported`） |
+| `crates/anovex-api` | REST API、Clash 兼容 API + FlClash WebUI、v2ray StatsService gRPC API |
+| `crates/anovex-runtime` | 配置构建装配、运行时生命周期管理、Recovery 接线 |
+| `crates/anovex-cli` | `anovex` 二进制入口（`run` / `check` / `convert` / `probe` / `takeover`） |
+| `docs/` | [架构文档](docs/ARCHITECTURE.md)、[功能矩阵](docs/FEATURE_MATRIX.md)、[协议矩阵](docs/PROTOCOL_MATRIX.md)、[许可证说明](docs/LICENSE_NOTES.md) |
+| `examples/` | 示例配置 [config.toml](examples/config.toml) |
+
+---
+
+## 快速开始
+
+### 构建与验证
 
 ```bash
+# 编译整个 workspace
 cargo build --workspace
+
+# 运行全量单元测试与端到端集成测试
 cargo test --workspace
+
+# 代码格式与严格静态检查
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 运行 Criterion 性能基准
+cargo bench -p anovex-dns
+cargo bench -p anovex-match
+cargo bench -p anovex-probe
 ```
 
-## 目录
+### CLI 子命令
 
-- `crates/anovex-common` 基础类型、网络工具、缓冲池、拨号抽象
-- `crates/anovex-option` TOML 配置与校验
-- `crates/anovex-match` 域名/IP/端口匹配与规则集
-- `crates/anovex-dns` DNS 引擎
-- `.project/` 跨会话研发状态（每次会话必须读写）
-- `docs/` 架构说明（`ARCHITECTURE.md`）、参考分析、功能矩阵、协议矩阵
+```bash
+# 校验配置文件
+anovex check --config examples/config.toml
+
+# 启动运行时
+anovex run --config examples/config.toml
+
+# 将 sing-box JSON 配置转换为 TOML
+anovex convert --input singbox.json --output config.toml
+
+# 主动网络探测
+anovex probe --target https://example.com
+
+# DNS 接管（支持模拟模式与回滚）
+anovex takeover --simulate
+```
+
+---
+
+## 已知边界
+
+- **跨平台范围**：工作区支持在 **Linux 与 Windows** 上完整编译与测试（CI 包含 `windows-portability` 任务）；Linux 专属能力（真内核 TUN、`redirect` / `tproxy` netfilter、`/etc/resolv.conf` 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 平台会显式返回 `Unsupported`，不静默降级。
+- **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
+- **REALITY 兼容性**：`REALITY` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通。
+
+---
 
 ## 许可证
 
-本项目为独立重写实现，参考 sing-box 的架构与行为但未复制其代码。sing-box 为 GPL-3.0；本项目在引入任何直接移植代码前必须评估许可证义务（见 `docs/LICENSE_NOTES.md`）。
+本项目为独立重写实现，参考 `sing-box` 的架构与配置行为但未复制其源码。`sing-box` 采用 **GPL-3.0** 许可证，本工作区统一以 **GPL-3.0-or-later** 分发，详见 [docs/LICENSE_NOTES.md](docs/LICENSE_NOTES.md)。
