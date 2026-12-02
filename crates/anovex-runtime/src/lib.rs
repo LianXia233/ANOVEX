@@ -198,6 +198,43 @@ impl Runtime {
             }
         }
 
+        // v2ray-compatible StatsService gRPC API (experimental.v2ray_api).
+        if let Some(v2ray_opts) = &config.experimental.v2ray_api {
+            if !v2ray_opts.listen.is_empty() {
+                let addr: std::net::SocketAddr = v2ray_opts.listen.parse().map_err(|e| {
+                    BuildError::Config(format!(
+                        "experimental.v2ray_api.listen `{}`: {e}",
+                        v2ray_opts.listen
+                    ))
+                })?;
+                let stats = Arc::clone(built.connections.stats());
+                // Pre-create configured tag counters so they appear in ListStats with zero
+                // values even before any traffic flows (v2ray dashboards rely on this).
+                if let Some(stats_opts) = &v2ray_opts.stats {
+                    if stats_opts.enabled {
+                        use anovex_common::stats_registry::traffic_name;
+                        for tag in &stats_opts.inbounds {
+                            stats.set(&traffic_name("inbound", tag, "uplink"), 0);
+                            stats.set(&traffic_name("inbound", tag, "downlink"), 0);
+                        }
+                        for tag in &stats_opts.outbounds {
+                            stats.set(&traffic_name("outbound", tag, "uplink"), 0);
+                            stats.set(&traffic_name("outbound", tag, "downlink"), 0);
+                        }
+                    }
+                }
+                let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                    BuildError::Config(format!("experimental.v2ray_api.listen: {e}"))
+                })?;
+                let token = shutdown.clone();
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) = anovex_api::v2ray::serve_v2ray(listener, stats, token).await {
+                        tracing::error!(error = %e, "v2ray stats api stopped");
+                    }
+                }));
+            }
+        }
+
         if let Some(group) = &built.urltest_refresh {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }

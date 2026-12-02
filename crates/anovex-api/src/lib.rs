@@ -1,6 +1,7 @@
 //! REST control API: status, DNS resolution/purge, query audit, and Clash-compatible WebUI API.
 
 pub mod clash;
+pub mod v2ray;
 
 use std::sync::Arc;
 use std::time::Instant;

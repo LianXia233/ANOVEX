@@ -35,8 +35,9 @@
 - [ ] 代理传输：`http2`（h2 裸流）/ `quic`
 - [x] 协议：shadowtls v3（ClientHello session_id HMAC 握手 + ServerHello server_random 提取 + SHA256 KDF/XOR + HMAC-SHA1 链记录层；真实 ShadowTLS v3 server e2e；option/validate/build 全接线）—— 已实现并 e2e
 - [ ] 协议：ssh / tor / wireguard / REALITY / uTLS
-- [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）；v2ray API 未实现
-- [ ] API：v2ray API、鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）
+- [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）
+- [x] API：v2ray StatsService gRPC API（`experimental.v2ray_api`，GetStats/QueryStats/ListStats，手写 protobuf over h2，按 inbound/outbound tag 统计真实流量，reset 语义，e2e）—— 已实现并 e2e
+- [ ] API：鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）
 - [ ] PLAT：TUN / redirect / tproxy 数据面
 - [ ] 文档补全：docs/* 架构图与协议兼容性说明
 - [ ] benches：DNS 缓存、规则匹配、探针并发调度

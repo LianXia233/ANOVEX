@@ -163,3 +163,13 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：`anovex-runtime/tests/tuic_e2e.rs` 新增 `start_uot_udp_server`（认证 uni stream + 客户端包 uni stream 收 + server uni stream 回复，转发到上游 UDP echo）+ `tuic_uot_udp_relay_through_real_server`（SOCKS UDP ASSOCIATE→tuic UoT→echo 全链路），并把 validate 测试改为断言 quic 模式可接受；tuic_e2e 4 项全通过。
 - 全量闭环：`cargo test --workspace`（195 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → v2ray API → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。
+
+## 2026-12-02 v2ray StatsService gRPC API（experimental.v2ray_api）
+- 参考：sing-box `option/experimental.go`（V2RayAPIOptions{listen, stats{enabled,inbounds,outbounds,users}}）；sing-box 自身经外部构造函数注册 v2ray-core stats，ANOVEX 用现有 h2 栈自实现标准 `v2ray.core.app.stats.command.StatsService`，不引入 tonic/prost/protoc。
+- `anovex-common::stats_registry`：StatsRegistry（name→AtomicU64，add/set/get(reset)/list(reset)/query(regex,reset)），traffic_name(scope,tag,dir) 生成 `inbound>>>tag>>>traffic>>>uplink/downlink`。ConnectionTracker 持有 Arc<StatsRegistry>，TrackedConnection 按 inbound/outbound tag 预计算名并在 add_up/add_down 双向计数（存活连接之外的累计值不丢失）。
+- `anovex-api::v2ray`：手写 protobuf varint/length-delimited 编解码 + gRPC 5B 帧（[compressed][len BE][proto]）；h2 server 接 POST `/{SERVICE}/{GetStats,QueryStats,ListStats}`，回 content-type=application/grpc + grpc-status trailer；GetStats(name,reset)/QueryStats(regex,reset)/ListStats。配置期按 stats.inbounds/outbounds 预置零值计数器（ListStats 可见）。
+- 接入：ExperimentalOptions 加 `v2ray_api: Option<V2rayApiOptions>`（listen + stats 选项），runtime 解析 listen、绑定、spawn serve_v2ray 注入 connections.stats()。
+- 测试：`v2ray.rs` 4 项单测（varint/stats 编码/name+reset 解码/grpc 帧）+ `anovex-runtime/tests/v2ray_api_e2e.rs`：手写 h2/gRPC client，真实 SOCKS→direct→origin 流量后调用 GetStats（inbound uplink>0）/QueryStats（^inbound>>>socks-in>>> 两条）/ListStats（4 个预置计数器）/reset 语义，全部通过。
+- 全量闭环：`cargo test --workspace`（203 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 修复：单测 decode_name_and_reset 中字符串长度写成 5 但值为 "^inbound"(8)，导致解出 field14/wire5，改正为 b"^inbound".len()。
+- 下一步：TUN 数据面 → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。

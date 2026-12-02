@@ -20,6 +20,8 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
+use crate::stats_registry::{traffic_name, StatsRegistry};
+
 /// A unique per-connection id, rendered as a UUID-like hex string for Clash compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
@@ -117,10 +119,28 @@ struct ConnInner {
     download: AtomicU64,
     cancel: CancellationToken,
     closed: AtomicBool,
+    /// Optional named-counter registry shared with the v2ray StatsService API.
+    stats: Option<Arc<StatsRegistry>>,
+    /// Precomputed v2ray stat names for this connection's inbound/outbound tags.
+    names: Option<StatNames>,
+}
+
+#[derive(Debug)]
+struct StatNames {
+    in_up: String,
+    in_down: String,
+    out_up: String,
+    out_down: String,
 }
 
 impl TrackedConnection {
-    fn new(meta: ConnectionMeta) -> Self {
+    fn new_with_stats(meta: ConnectionMeta, stats: Option<Arc<StatsRegistry>>) -> Self {
+        let names = stats.as_ref().map(|_| StatNames {
+            in_up: traffic_name("inbound", &meta.inbound, "uplink"),
+            in_down: traffic_name("inbound", &meta.inbound, "downlink"),
+            out_up: traffic_name("outbound", &meta.outbound, "uplink"),
+            out_down: traffic_name("outbound", &meta.outbound, "downlink"),
+        });
         Self {
             inner: Arc::new(ConnInner {
                 id: ConnectionId::new(),
@@ -130,6 +150,8 @@ impl TrackedConnection {
                 download: AtomicU64::new(0),
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
+                stats,
+                names,
             }),
         }
     }
@@ -140,10 +162,18 @@ impl TrackedConnection {
 
     pub fn add_up(&self, n: u64) {
         self.inner.upload.fetch_add(n, Ordering::Relaxed);
+        if let (Some(stats), Some(names)) = (&self.inner.stats, &self.inner.names) {
+            stats.add(&names.in_up, n);
+            stats.add(&names.out_up, n);
+        }
     }
 
     pub fn add_down(&self, n: u64) {
         self.inner.download.fetch_add(n, Ordering::Relaxed);
+        if let (Some(stats), Some(names)) = (&self.inner.stats, &self.inner.names) {
+            stats.add(&names.in_down, n);
+            stats.add(&names.out_down, n);
+        }
     }
 
     /// Requests cooperative close. Wrappers observe this token and abort their I/O.
@@ -219,15 +249,21 @@ pub struct ConnectionTracker {
     total_up: AtomicU64,
     total_down: AtomicU64,
     closed_total: AtomicU64,
+    stats: Arc<StatsRegistry>,
 }
 
 impl ConnectionTracker {
     pub fn register(&self, meta: ConnectionMeta) -> TrackedConnection {
-        let conn = TrackedConnection::new(meta);
+        let conn = TrackedConnection::new_with_stats(meta, Some(Arc::clone(&self.stats)));
         self.connections
             .write()
             .insert(conn.id().clone(), conn.clone());
         conn
+    }
+
+    /// The named-counter registry fed by every tracked connection (v2ray StatsService).
+    pub fn stats(&self) -> &Arc<StatsRegistry> {
+        &self.stats
     }
 
     pub fn remove(&self, id: &ConnectionId) {

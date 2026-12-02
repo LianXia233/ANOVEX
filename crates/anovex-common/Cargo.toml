@@ -15,3 +15,4 @@ parking_lot.workspace = true
 async-trait.workspace = true
 socket2.workspace = true
 libc.workspace = true
+regex.workspace = true

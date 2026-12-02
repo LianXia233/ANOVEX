@@ -63,6 +63,8 @@ pub struct ExperimentalOptions {
     pub cache_file: CacheFileOptions,
     #[serde(default)]
     pub clash_api: Option<ClashApiOptions>,
+    #[serde(default)]
+    pub v2ray_api: Option<V2rayApiOptions>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -108,6 +110,32 @@ pub struct ClashApiOptions {
     pub external_ui: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
+}
+
+/// v2ray StatsService gRPC API options (`experimental.v2ray_api`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2rayApiOptions {
+    /// gRPC listen address, e.g. `127.0.0.1:9091`.
+    #[serde(default)]
+    pub listen: String,
+    /// StatsService configuration. When absent or disabled, no stats are collected.
+    #[serde(default)]
+    pub stats: Option<V2rayStatsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct V2rayStatsOptions {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional tag filters; when non-empty, only these inbound/outbound tags are registered.
+    #[serde(default)]
+    pub inbounds: Vec<String>,
+    #[serde(default)]
+    pub outbounds: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

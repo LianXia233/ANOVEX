@@ -89,4 +89,5 @@
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
 | Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（3 项 e2e：REST/鉴权/selector/连接追踪强关/WS 快照 + 浏览器实测渲染） | 核心监控/控制真实数据；系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501；WS 协议 hello/auth/subscribe/traffic/status/proxies/connections |
 | 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
+| v2ray StatsService gRPC API | experimental/v2ray_api | anovex-api/v2ray + anovex-common/stats_registry | IMPLEMENTED | TESTED（gRPC client e2e：GetStats/QueryStats/ListStats/reset + 真实流量喂数） | 标准 StatsService（GetStats/QueryStats/ListStats），手写 protobuf over h2（无 tonic/prost/protoc）；按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`；reset/regex 语义 |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

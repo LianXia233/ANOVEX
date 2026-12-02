@@ -7,5 +7,6 @@ pub mod consts;
 pub mod dial;
 pub mod net;
 pub mod stats;
+pub mod stats_registry;
 
 pub use addr::SocksAddr;

@@ -48,6 +48,7 @@
 - 探测引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段计时、并发限流、优先级队列、单飞合并、历史/统计、周期任务。
 - REST API：`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer secret，随 runtime 启停。
 - Clash 兼容 API + 内置 WebUI：`/flclash/`（FlClash WebUI，搬运自 LianXia233/luci-app-flclash）、`/flclash/api/*`（REST + `/ws`），连接级观测与强制关闭，`experimental.clash_api.external_controller` 启用。
+- v2ray StatsService gRPC API：`experimental.v2ray_api`，GetStats/QueryStats/ListStats，按 inbound/outbound tag 统计真实流量。
 
 ### 3.4 安全与 CI
 - Dependabot 打开告警为 **0**（lru 已升级到 0.16.4）。
@@ -55,7 +56,7 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（195 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3 e2e）。
+- `cargo test --workspace`：**全部通过**（203 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC e2e）。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram + UoT 单向流，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
 
@@ -83,7 +84,7 @@
 - ~~二进制规则集 SRS~~ **已实现并 e2e 验证**（`anovex-match/srs.rs`，接入 `format = "binary"` 与 RuleSetLoader）。
 - ~~legacy GeoIP/GeoSite 数据库~~ **已实现并 e2e 验证**（`anovex-match/geo.rs` protobuf 解析 → IpMatcher/DomainMatcher，`[route.geoip]`/`[route.geosite]` 本地 path，规则 `geoip`/`geosite`/`source_geoip` 字段真实命中）。（MRS 经核实为伪需求，已撤销。）
 - ~~进程名、用户匹配器缺少数据源~~ **已实现**：`route.find_process` 开启后，Linux `/proc` socket inode → pid → comm/exe/uid 只读反查，注入 TCP/UDP 路由上下文，`process_name`/`process_path`/`user_id` 规则真实命中（真实 /proc 反查 + user_id 路由 e2e 验证）。接口/网络类型匹配器仍缺数据源。
-- Clash 兼容 API + 内置 FlClash WebUI 已实现：`experimental.clash_api.external_controller` 启用，`/flclash/` 提供搬运自 LianXia233/luci-app-flclash 的 WebUI（include_dir 编译进二进制），`/flclash/api/*` 提供 status/version/memory/proxies/connections(DELETE 强关)/rules/config/proxy/providers/logs/tasks/dns(resolve/flush/queries/config)/proxies select 与 `/ws`（带内认证 + hello/subscribe/snapshot），`X-FlClash-Secret` 鉴权；连接级观测经 TrackedStream/TrackedUdpSession 接入全部入站数据面。系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501（ANOVEX 核心无对应语义）。v2ray API、鉴权刷新仍未实现；审计仅内存环，未接入 API 全量暴露。
+- Clash 兼容 API + 内置 FlClash WebUI 已实现：`experimental.clash_api.external_controller` 启用，`/flclash/` 提供搬运自 LianXia233/luci-app-flclash 的 WebUI（include_dir 编译进二进制），`/flclash/api/*` 提供 status/version/memory/proxies/connections(DELETE 强关)/rules/config/proxy/providers/logs/tasks/dns(resolve/flush/queries/config)/proxies select 与 `/ws`（带内认证 + hello/subscribe/snapshot），`X-FlClash-Secret` 鉴权；连接级观测经 TrackedStream/TrackedUdpSession 接入全部入站数据面。系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501（ANOVEX 核心无对应语义）。v2ray StatsService gRPC API 已实现并 e2e：`experimental.v2ray_api`（listen + stats{enabled,inbounds,outbounds,users}），标准 `v2ray.core.app.stats.command.StatsService` 的 GetStats/QueryStats/ListStats，手写 protobuf over h2（无 tonic/prost/protoc），按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`，reset/regex 语义，配置期预置 tag 计数器；鉴权刷新仍未实现；审计仅内存环，未接入 API 全量暴露。
 - 恢复引擎的 SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 已真实执行并验证；仅 ReapplyRoutes/ReapplyFirewall/RecreateInterface 因 TUN/平台数据面缺失诚实失败。
 - 配置热加载/文件监听未实现（仅一次性加载与 `check`）。
 - TUN/redirect/tproxy 尚无数据面实现。
@@ -119,7 +120,7 @@ cargo fmt --all --check
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → ~~DoH3~~ **已实现并 e2e 验证** → ~~hysteria2~~ **已实现并 e2e 验证** → ~~tuic v5~~ **已实现并 e2e 验证（TCP+UDP）**。
 7. ~~shadowtls v3~~ **已实现并 e2e 验证**；ssh / tor / wireguard / REALITY / uTLS（需协议规范与相应 crypto）。
-8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**。
+8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**；~~v2ray StatsService gRPC API~~ **已实现并 e2e 验证**。
 
 ## 8. 提交历史（里程碑）
 
