@@ -8,7 +8,7 @@
 - 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour）；入站 shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master
-- 最新提交：本轮 feat：Windows 可移植性 + TUN IPv4/IPv6 TCP/UDP + WireGuard 标准线格式互操作 + direct/HTTP 出站/代理组补测（详见 CHANGELOG 与 SESSION_LOG）
+- 最新提交：本轮 docs：全仓库文档与状态文件对齐代码事实（HANDOFF/FEATURE_MATRIX/PROJECT_STATE/CURRENT_PHASE/DEBT/QUALITY_STATUS/SESSION_LOG）
 - 当前编译状态：`cargo build --workspace` 通过（Linux 与 Windows 均可编译）
 - 当前测试状态：`cargo test --workspace` 全绿（Linux CI 为准；Windows 本地 `cargo test --workspace -j 2` 全绿（286 项））；含 WireGuard 字节级参考握手向量、TUN IPv4/IPv6 TCP+UDP e2e、direct 入站/HTTP 出站/代理组/多协议/多传输/DNS detour/Clash/v2ray API/cache_file 等 e2e
 - 已完成的核心功能：
@@ -22,4 +22,4 @@
 - 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；urltest 仅测端点 TCP 延迟（未 through-tunnel）；接口/网络类型匹配器缺数据源；REALITY 认证 tag 为自定义 HMAC；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面
 - 最近更新日期：2026-12-03
-- 下一步开发方向：入站 hysteria2（QUIC+h3 认证+TCP/UDP）→ 入站 tuic → DNS detour quic/h3 评估 → urltest through-tunnel 延迟 → 接口匹配数据源
+- 下一步开发方向：入站 shadowtls v3 → 入站 ssh → urltest through-tunnel 延迟 → 接口/网络类型匹配数据源

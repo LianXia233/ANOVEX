@@ -117,16 +117,16 @@ cargo bench -p anovex-probe
 
 ```bash
 # 校验配置文件
-anovex check --config examples/config.toml
+anovex check examples/config.toml
 
 # 启动运行时
 anovex run --config examples/config.toml
 
 # 将 sing-box JSON 配置转换为 TOML
-anovex convert --input singbox.json --output config.toml
+anovex convert singbox.json -o config.toml
 
 # 主动网络探测
-anovex probe --target https://example.com
+anovex probe https://example.com
 
 # DNS 接管（支持模拟模式与回滚）
 anovex takeover --simulate

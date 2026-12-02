@@ -25,9 +25,9 @@
 | DNS reverse_mapping | dns.reverse_mapping | anovex-dns/reverse.rs + engine.rs | IMPLEMENTED | TESTED（真 UDP 上游 E2E） | TTL 有界 IP→domain 表；DnsEngine 记录；Clash 连接 host 补全 |
 | 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs + fakeip.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
-| UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |
-| DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED(单元) | |
-| DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED(单元) | RFC8484 POST/GET |
+| UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED（单元 + 真 UDP/TCP 上游 e2e：client_subnet/reverse_mapping/组 strategy/detour 等 e2e 均走真实上游） | |
+| DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED（单元 + mock TLS 上游/服务端 e2e：dot_e2e） | |
+| DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED（单元 RFC8484 POST/GET + 服务端 e2e：doh_e2e + detour e2e） | |
 | DoQ (DNS over QUIC) | transport/quic | client/quic.rs | IMPLEMENTED | TESTED（quinn server e2e + runtime 引擎 e2e） | RFC 9250，ALPN doq，2 字节长度前缀，连接复用 |
 | DoH3 | transport/h3 | client/h3.rs | IMPLEMENTED | TESTED（h3 server e2e + runtime 引擎 e2e，含连接复用） | RFC 9250，ALPN h3，HTTP/3 POST application/dns-message，连接复用+失效重建 |
 | hosts | transport/hosts | hosts.rs | IMPLEMENTED | TESTED | |

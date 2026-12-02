@@ -56,3 +56,8 @@
 - anovex-option：TOML 配置全量类型化解析 + 语义校验 + 热加载 diff + JSON→TOML 转换
 - anovex-match：域名/IP/端口匹配、规则编译、规则集加载与缓存
 - anovex-dns：DNS 报文编解码、LRU/负缓存、单飞合并、UDP/TCP/DoT/DoH 客户端、hosts、fakeip、路由、引擎、UDP/TCP 服务端
+- 仓库根目录补入标准 GPL-3.0 许可证文本（各 crate 此前已声明 `license = "GPL-3.0-or-later"` 但缺少 LICENSE 文件）。
+
+### Fixed
+- `anovex-probe` 修复 clippy 1.92 新 lint `nonminimal_bool`（`!Option::is_some()` → `is_none()`）。
+- 文档与代码事实全面对齐：HANDOFF/FEATURE_MATRIX/PROJECT_STATE/CURRENT_PHASE/DEBT/QUALITY_STATUS 修正过期描述（入站 hysteria2/tuic 已实现、DNS detour 全 6 种传输、http2/quic 传输、Clash 系统端点真实语义等）；README/HANDOFF 修正 CLI 示例参数与 clap 实际定义一致（`check`/`probe` 位置参数、`convert <INPUT> -o`）。

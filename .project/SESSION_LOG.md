@@ -270,3 +270,16 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - CI：新增 `windows-portability` job（windows-latest，`cargo clippy --workspace --all-targets -- -D warnings`）。
 - 文档：README/ARCHITECTURE/FEATURE_MATRIX/PROTOCOL_MATRIX/ROADMAP/HANDOFF 同步；PROJECT_STATE/CURRENT_PHASE/NEXT_TASKS/QUALITY_STATUS/BLOCKERS/DEBT 更新。
 - 验收：`cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 在 Windows 本地通过；`cargo test --workspace -j 2` 全绿（77 个测试目标、286 项通过，Linux 专属测试在 Windows 跳过）（Linux CI 保持原流程）。
+
+## 2026-12-03 文档审计：全仓库文档与代码事实对齐
+- 背景：接手后按启动流程恢复状态，发现 `.project/*` 与 HANDOFF.md 仍停留在"入站 hysteria2/tuic 未实现、DNS detour 仅 4 种传输、http2/quic 传输显式 Unsupported、Clash 系统端点 501、鉴权刷新未实现"等过期描述，而代码事实为：入站 hysteria2（TCP/UDP/鉴权拒绝 e2e）与入站 tuic v5（TCP/native UDP/UoT e2e）已在 `anovex-protocol/inbound/{hysteria2,tuic}.rs` 实现并接入 runtime build.rs；DNS detour 已覆盖全部 6 种传输（quic/h3 经 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`）；http2/quic 代理传输已实现并有真实 TLS h2 / QUIC e2e；Clash 系统端点（/auth/refresh、/configs/backup、/mixin、/acl、/core、/profiles、PATCH /config）均已赋予真实语义。
+- HANDOFF.md 修正：§3.2 上游传输补 DoQ/DoH3 + 全 6 种 detour；§3.3 出站列表补 hysteria2/tuic/shadowtls/ssh/tor/wireguard + 传输补 http2/quic；§4.1 删除"http2/quic 显式 Unsupported"过期表述（改为已实现并 e2e）；§4.2 删除"udp+detour 构建期 Unsupported"（已实现）；§4.3 系统端点 501 → 真实语义、鉴权刷新 → 已实现、配置热加载 → diff+ReloadConfig 已实现（文件监听未实现）；§7 第 2/7 条补全已完成标记（剩余入站仅 shadowtls/ssh）；§10 追加本轮增量。
+- docs/FEATURE_MATRIX.md 修正：UDP/TCP/DoT/DoH 客户端测试状态从"TESTED(单元)/未做真实上游集成"更新为真实上游/服务端 e2e（dot_e2e/doh_e2e/client_subnet/reverse_mapping/组 strategy/detour 等均走真实上游）。
+- .project 修正：PROJECT_STATE（最新提交描述 + 下一步方向改为入站 shadowtls/ssh）、CURRENT_PHASE（当前任务/已完成/未完成/下一步操作对齐）、DEBT TD-014（剩余入站仅 shadowtls/ssh）、QUALITY_STATUS（测试清单补 detour 全 6 种与入站 hysteria2/tuic；已知边界同步）。
+- 代码核对结论：README/ARCHITECTURE/PROTOCOL_MATRIX/CHANGELOG/ROADMAP 与代码一致；发现并处理三处实际问题：
+  1. README/HANDOFF 的 CLI 示例与 clap 实际参数不符（`check`/`probe` 为位置参数、`convert` 输入为位置参数 + `-o`），已按 `anovex --help` 实测修正。
+  2. 仓库各 crate 均声明 `license = "GPL-3.0-or-later"` 但根目录缺少 LICENSE 文件，已补入标准 GPL-3.0 全文（gnu.org 官方文本）。
+  3. rustc/clippy 升级到 1.92 后新 lint `nonminimal_bool` 报 `anovex-probe/src/task.rs` `!self.port.is_some()`，改为 `is_none()`；沙箱缺 iptables/nft 导致 takeover 测试 NoBackend，`apt-get install iptables` 后 5 项全过（CI ubuntu-latest 自带，无需改测试）。
+- 验证：`cargo build --workspace` 通过、`cargo fmt --all --check` 通过、`cargo test --workspace` 全绿、`cargo clippy --workspace --all-targets -- -D warnings` 通过、`anovex check examples/config.toml` 输出 configuration OK。
+- 推送前脱敏：沙箱无 gitleaks，采用等效人工文本模式扫描（API key/token/私钥/Authorization/ghp_/AKIA 等模式）覆盖全部待推送差异与新文件，无真实凭据；LICENSE 为 gnu.org 官方公开 GPL-3.0 文本。
+- 下一步：入站 shadowtls v3（镜像出站 v3 状态机）→ 入站 ssh（russh server）→ urltest through-tunnel → 接口/网络类型匹配数据源。

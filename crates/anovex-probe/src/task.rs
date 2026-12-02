@@ -174,7 +174,7 @@ impl ProbeRequest {
     /// of body bytes to read; `upload` is the number of bytes to POST.
     pub fn throughput(mut self, download: usize, upload: usize) -> Self {
         self.checks = vec![Check::Dns, Check::Tcp, Check::Http, Check::Throughput];
-        if !self.port.is_some() {
+        if self.port.is_none() {
             self.port = Some(80);
         }
         self.payload_bytes = Some(download);
