@@ -57,6 +57,6 @@
 - [x] TUN-002 TUN userspace 栈 IPv4/IPv6 UDP：每本地 socket 一条 `OutboundUdp` session，逐包绝对目标；新增 IPv6 TCP/UDP e2e、UDP 校验和单测；smoltcp 开 `proto-ipv6`
 - [x] PROTO-004 WireGuard 标准线格式：BLAKE2s/HMAC-BLAKE2s KDF、148B/92B 报文、MAC1（keyed BLAKE2s-128）、MAC2/cookie reply 消费、零 psk2；独立实现字节级握手向量全匹配
 - [x] TEST-001 direct 入站 + HTTP CONNECT 出站 runtime e2e；selector/loadbalance 单测
-- [ ] PROTO-005 入站 hysteria2（QUIC + h3 认证 status 233 + TCP 0x401 + UDP datagram）
-- [ ] PROTO-006 入站 tuic v5（TLS exporter 认证 + TCP/UDP）
-- [ ] DNS-030 DNS detour quic/h3 评估（需 QUIC 出站数据报抽象）
+- [x] PROTO-005 入站 hysteria2（QUIC + h3 认证 status 233 + TCP 0x401 + UDP datagram）
+- [x] PROTO-006 入站 tuic v5（TLS exporter 认证 + TCP bi stream + UDP native/UoT）
+- [x] DNS-030 DNS detour quic/h3（`quinn::AsyncUdpSocket` 适配 `DatagramConnector`，DoQ/DoH3 经出站隧道 e2e）

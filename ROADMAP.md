@@ -10,7 +10,7 @@
 | 3 | 原生异步网络测试引擎 | 完成（DNS/TCP/TLS/HTTP/ICMP 分阶段计时、并发限流、单飞、历史统计） |
 | 4 | DNS 引擎（客户端/服务端/缓存/路由/传输） | 完成（UDP/TCP/DoT/DoH/DoQ/DoH3，LRU/负缓存/乐观缓存/单飞、DNS 路由、DoT/DoH 服务端、审计/预热） |
 | 5 | DNS 接管（Linux nftables / 备份 / 回滚） | 完成（事务式 + 备份 + 回读验证 + 失败回滚 + simulate + CLI） |
-| 6 | 协议系统（入站/出站/传输） | 完成（socks/http/mixed/direct/TUN/shadowsocks/trojan/vless/vmess/naive/anytls 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard 出站；tcp/ws/httpupgrade/http/grpc/http2/quic 传输）。入站 hysteria2/tuic/shadowtls/ssh 未实现（矩阵 PLANNED） |
+| 6 | 协议系统（入站/出站/传输） | 完成（socks/http/mixed/direct/TUN/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard 出站；tcp/ws/httpupgrade/http/grpc/http2/quic 传输）。入站 shadowtls/ssh 未实现（矩阵 PLANNED） |
 | 7 | 路由与规则引擎接线 | 完成（rule→出站、final、DNS/网络规则解耦、GeoIP/GeoSite/SRS、进程/用户匹配） |
 | 8 | 代理组（selector/urltest/fallback/loadbalance） | 完成（selector/loadbalance 有切换/轮询单测；fallback 仅手动；urltest 仅测端点延迟，through-tunnel 延迟仍为 DEBT） |
 | 9 | 平台适配（TUN/路由/防火墙/睡眠唤醒） | 大部分完成（Linux /proc 进程数据源、DNS 接管、TUN userspace IPv4/IPv6 TCP+UDP；redirect/tproxy 内核规则与睡眠唤醒需特权/平台条件） |

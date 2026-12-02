@@ -1,5 +1,16 @@
 # Development Session Log
 
+## 2026-12-03（接手收尾）
+
+### 本次目标
+接手 `LianXia233/ANOVEX`，补齐遗留项 `PROTO-005`（Hysteria2 入站）、`PROTO-006`（TUIC v5 入站）与 `DNS-030`（DNS detour quic/h3），并按步原子提交推送。
+
+### 实际完成
+- **PROTO-005（`c4777af`）**：新增 `Hysteria2Inbound`（`anovex-option` schema/validate + `anovex-protocol/inbound/hysteria2.rs` QUIC/HTTP3 `/auth` 233 + TCP `0x401` + UDP datagram 中继 + `anovex-runtime` 装配），新增 TCP/UDP/鉴权拒绝 E2E 测试（4 项全绿）。
+- **PROTO-006（`6b666f6`）**：新增 `TuicInbound`（`anovex-option` schema/validate + `anovex-protocol/inbound/tuic.rs` TLS exporter 认证 + TCP 双向流 + native datagram & UoT 单向流双模式 UDP 中继 + `anovex-runtime` 装配），新增 TCP/native UDP/UoT UDP/鉴权拒绝 E2E 测试（7 项全绿）。
+- **DNS-030（`f2a2254`）**：新增 `crates/anovex-dns/src/client/quic_detour.rs`，通过 `quinn::AsyncUdpSocket` 将 `DatagramConnector` 适配为 QUIC 传输套接字，打通 `quic`（DoQ）与 `h3`（DoH3）的 `dns.servers[].detour`，至此全部 6 种 DNS 传输（`udp`/`tcp`/`tls`/`https`/`quic`/`h3`）均支持 detour 并通过 E2E。
+- 更新 `.project/*`、`docs/{PROTOCOL_MATRIX,FEATURE_MATRIX}.md`、`ROADMAP.md`、`HANDOFF.md`。
+
 ## 2026-12-02
 
 ### 本次目标

@@ -1,7 +1,10 @@
 # Changelog
 
-## [0.1.0] - 2026-12-02（开发中，未发布）
+## [0.1.0] - 2026-12-03（开发中，未发布）
 ### Added
+- Hysteria2 入站（`type = "hysteria2"`）：`Hysteria2InboundOptions` / `Hysteria2User`、QUIC + HTTP/3 `POST /auth`（status 233，`hysteria-udp: true`）、TCP `0x401` 隧道与 UDP datagram 中继；runtime 装配及 TCP/UDP/鉴权拒绝 E2E。
+- TUIC v5 入站（`type = "tuic"`）：`TuicInboundOptions` / `TuicUser`、QUIC + TLS keying-material exporter 认证、TCP 双向流 `[05 01 ADDR]`、native QUIC datagram 与 UoT 单向流双模式 UDP 中继（含 Dissociate/Heartbeat）；runtime 装配及 TCP/native UDP/UoT UDP/鉴权拒绝 E2E。
+- DNS detour `quic`/`h3`（`dns.servers[].detour` + `type = "quic" | "h3"`）：`anovex-dns/client/quic_detour.rs` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`，打通 DoQ 与 DoH3 经出站 UDP 会话隧道；至此全部 6 种 DNS 传输（`udp`/`tcp`/`tls`/`https`/`quic`/`h3`）均支持 detour 并通过 E2E。
 - 跨平台构建：`anovex-platform` TUN/`geteuid` 与 `anovex-probe` ICMP 按 `cfg(target_os="linux")` 隔离，非 Linux 返回显式 `Unsupported`；CI 新增 `windows-portability`（windows-latest clippy `-D warnings`）。
 - TUN userspace 栈补齐 UDP 与 IPv6：IPv4/IPv6 TCP 终止 + 每本地 socket 一条 `OutboundUdp` session（逐包绝对目标、UdpRepr 校验和封装）；smoltcp 开 `proto-ipv6`；新增 IPv6 TCP/UDP e2e 与 UDP 打包单测。
 - WireGuard 改为标准 WireGuard 线格式：BLAKE2s-256 / HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）、MAC2/cookie reply 消费、零 psk2 语义；新增独立 Python 实现生成的字节级握手向量（initiation/response/chain key/transport keys 全匹配），消除“与原生 WireGuard 不互通”限制。

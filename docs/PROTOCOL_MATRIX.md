@@ -9,7 +9,9 @@
 | 入站 | trojan | 是 | TLS + SHA-224 口令，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vless | 是 | TLS + UUID，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vmess | 是 | AEAD 认证 + aes-128-gcm 标准分块，TCP | IMPLEMENTED / TESTED |
-| 入站 | hysteria / hysteria2 / tuic | 否 | 无 | PLANNED（仅出站已实现；入站需 QUIC server + 认证/流/数据报语义） |
+| 入站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram | IMPLEMENTED / TESTED（TCP/UDP/鉴权拒绝 e2e） |
+| 入站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native/UoT | IMPLEMENTED / TESTED（TCP/native UDP/UoT UDP/鉴权拒绝 e2e） |
+| 入站 | hysteria | — | — | NOT_SUPPORTED（hysteria v1 已被上游移除） |
 | 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
 | 入站 | shadowtls / ssh | 否 | 无 | PLANNED（shadowtls v3 / ssh 仅出站已实现） |

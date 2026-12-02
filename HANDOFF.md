@@ -40,7 +40,7 @@
 - 查询审计（环形记录、上游统计、命中率、预热任务）。
 
 ### 3.3 出站/入站协议
-- 入站：socks（TCP + UDP associate）、http、mixed、direct、shadowsocks（AEAD 三方法）、trojan（TLS）、vless（TLS + UUID）、vmess（AEAD，alter_id=0）、naive（HTTP/2 CONNECT over TLS + Basic）、anytls（TLS + SHA-256 认证 + 多流会话）。
+- 入站：socks（TCP + UDP associate）、http、mixed、direct、shadowsocks（AEAD 三方法）、trojan（TLS）、vless（TLS + UUID）、vmess（AEAD，alter_id=0）、naive（HTTP/2 CONNECT over TLS + Basic）、anytls（TLS + SHA-256 认证 + 多流会话）、hysteria2（QUIC + HTTP/3 认证 233 + TCP 0x401 + UDP datagram）、tuic（v5 TLS exporter 认证 + TCP bi stream + UDP native/UoT）、TUN。
 - 出站：direct、block、socks5、http connect、shadowsocks、trojan、vless、vmess、naive、anytls。
 - 代理组：selector、urltest（周期刷新）、fallback（手动）、loadbalance（轮询）。
 - 路由：规则匹配、final、按网络/入站/域名/IP/端口分流。
@@ -69,7 +69,7 @@
 - Hysteria2 出站已实现并 e2e 验证：`anovex-protocol/hysteria2.rs`（quinn + h3，ALPN `hysteria`，HTTP/3 `POST /auth` 认证状态码 233，TCP 走裸 bi stream 的 0x401 TCPRequest，UDP 走 QUIC unreliable datagram 的 UDPMessage），接入 `type = "hysteria2"` 配置/校验/构建。真实测试 server（h3 认证 + 裸 TCPRequest 隧道）验证 SOCKS→hysteria2→origin 全链路。
 - 已实现 QUIC 代理出站：hysteria2（QUIC+h3 认证+TCP/UDP）、tuic v5（QUIC+TLS exporter 认证+TCP bi stream+UDP native datagram + UoT 单向流，cubic/new_reno/bbr 拥塞控制，真实 server TCP+UDP e2e）。tuic `udp_relay_mode="quic"`（UoT）已实现并 e2e：每包一条 client-initiated 单向流、server 回复走 server-initiated 单向流、packet 线格式与 native 一致（复用 build/parse_packet_bytes）、按 ASSOC_ID 分流、Dissociate 走单向流。`udp_over_stream`、`zero_rtt_handshake` 仍在校验层显式报 unsupported（不静默忽略）。
 - ShadowTLS v3 出站已实现并 e2e 验证：`anovex-protocol/shadowtls.rs`。手写 TLS1.3 ClientHello（session_id 尾 4B 为 HMAC-SHA1 认证标签）、ServerHello server_random 提取与 TLS1.3 检测（strict_mode）、SHA256 KDF + XOR 混淆、双向 HMAC-SHA1 链记录层（replay-resistant）、分帧/限长、同步 poll 状态机；`ShadowTlsOutbound`（Dialer→decoy→boxed OutboundStream）接入 `type = "shadowtls"` parse/validate/build。仅 v3 出站，v1/v2 显式拒绝；内层协议经 detour 链（当前 detour 仅配置层校验，数据面 detour 链为全局待办）。真实 v3 server e2e（SOCKS→shadowtls→server 明文回环）+ 5 项单测。
-- 未实现/受限方向：入站 hysteria2 / tuic / shadowtls / ssh（矩阵 PLANNED）；hysteria v1 已被上游移除；REALITY/uTLS 认证 tag 为自定义 HMAC（与 Xray 原生 AES-GCM 封口不完全互通）；redirect/tproxy 的内核 netfilter 规则需特权环境。
+- 未实现/受限方向：入站 shadowtls / ssh（矩阵 PLANNED）；hysteria v1 已被上游移除；REALITY/uTLS 认证 tag 为自定义 HMAC（与 Xray 原生 AES-GCM 封口不完全互通）；redirect/tproxy 的内核 netfilter 规则需特权环境。
 - UDP 数据面已实现：`OutboundUdp` 抽象 + SOCKS/Shadowsocks UDP 关联；Shadowsocks AEAD UDP、VLESS UoT、Trojan UoT、VMess UDP AEAD chunk stream 均已 e2e 验证。
 - Trojan/VLESS/VMess 支持 CONNECT + UDP；Trojan 非 CONNECT/UDP 命令返回 Unsupported，VLESS `xtls-rprx-vision` 返回 Unsupported。
 - VLESS `xtls-rprx-vision` 明确 Unsupported。
@@ -77,7 +77,7 @@
 ### 4.2 DNS
 - DoQ（DNS over QUIC，RFC 9250）已实现：ALPN `doq`、2 字节长度前缀、每查询一条双向 stream、连接复用与失效重建；`type = "quic"` 已接入配置/校验/构建/DNS 引擎，经真实 quinn server e2e 验证。
 - DoH3（DNS over HTTP/3，RFC 9250）已实现：ALPN `h3`、quinn + h3/h3-quinn、HTTP/3 POST（`application/dns-message`，路径默认 `/dns-query`）、连接复用（SendRequest clone + 后台 driver 持续 poll）与失效重建；`type = "h3"`（或 `h3://host:port/path`）已接入配置/校验/构建/DNS 引擎，经真实 h3 server e2e 验证（含连接复用第二次查询）。
-- DNS 组级 strategy 已实现（`[[dns.groups]].strategy`，prefer_* 排序答案 / *_only 过滤地址族并回退其它成员，e2e）；DNS detour 已实现（`dns.servers[].detour`，tcp/tls 经 anovex-common `StreamConnector` + anovex-route `OutboundConnector` 走出站，调整 build 顺序先建出站，e2e；udp/quic/h3/https detour 仍显式拒绝）；组缓存未与预热联动。
+- DNS 组级 strategy 已实现（`[[dns.groups]].strategy`，prefer_* 排序答案 / *_only 过滤地址族并回退其它成员，e2e）；DNS detour 已覆盖全部 6 种传输（`udp`/`tcp`/`tls`/`https`/`quic`/`h3`：`tcp`/`tls`/`https` 经 `StreamConnector`，`udp`/`quic`/`h3` 经 `DatagramConnector` + `quinn::AsyncUdpSocket`，均已 e2e）；组缓存未与预热联动。
 - 审计仅内存环，无应答体快照，未接入 API 全量暴露。
 - `dns.reverse_mapping` 已实现数据面：DNS 解析时记录 IP→domain（TTL），`engine.reverse_lookup()` 查询，Clash `/connections` 与 WS 快照在 host 为空时用它补全域名。
 - `udp + detour` 构建期返回 Unsupported（折衷，记录在 DEBT/BLOCKERS）。

@@ -20,7 +20,7 @@
 |---|---|---|---|---|---|
 | 报文编解码 | dns/message | anovex-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、EDNS Client Subnet、扩展 rcode |
 | DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp + stale-while-revalidate + disable_expire 永不过期 |
-| DNS detour | dns.servers[].detour | anovex-common/dial.rs + anovex-route/dns_detour.rs + build.rs | IMPLEMENTED | TESTED（真 TCP DNS 上游经出站 e2e + 真 UDP DNS 上游经出站 UDP session e2e + 真 TLS h2 DoH 上游经出站 e2e） | tcp/tls 经 StreamConnector+OutboundConnector；udp 经 DatagramConnector+OutboundDatagramConnector(OutboundUdp)；https 经 HttpsDetourTransport(StreamConnector+rustls ALPN h2+h2 client)；quic/h3 显式拒绝 |
+| DNS detour | dns.servers[].detour | anovex-common/dial.rs + anovex-route/dns_detour.rs + anovex-dns/client/quic_detour.rs + build.rs | IMPLEMENTED | TESTED（udp/tcp/tls/https/quic/h3 全部 6 种传输经出站 e2e） | tcp/tls 经 StreamConnector；udp 经 DatagramConnector；https 经 HttpsDetourTransport；quic/h3 经 quinn::AsyncUdpSocket 适配 DatagramConnector |
 | DNS 组级 strategy | dns.groups.strategy | anovex-dns/group.rs | IMPLEMENTED | TESTED（真 UDP 双栈上游 e2e） | prefer_* 排序答案，*_only 过滤地址族并回退其它成员；未指定回退全局 strategy |
 | DNS reverse_mapping | dns.reverse_mapping | anovex-dns/reverse.rs + engine.rs | IMPLEMENTED | TESTED（真 UDP 上游 E2E） | TTL 有界 IP→domain 表；DnsEngine 记录；Clash 连接 host 补全 |
 | 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs + fakeip.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
