@@ -1,6 +1,7 @@
 //! Matching engine shared by routing and DNS: compiled rules, rule sets and context.
 
 pub mod domain;
+pub mod geo;
 pub mod ip;
 pub mod port;
 pub mod rule;
@@ -11,6 +12,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 pub use domain::DomainMatcher;
+pub use geo::{GeoDatabase, GeoError};
 pub use ip::IpMatcher;
 pub use port::PortSet;
 pub use rule::{
@@ -38,6 +40,8 @@ pub struct MatchContext<'a> {
     pub query_type: Option<u16>,
     pub clash_mode: Option<&'a str>,
     pub rule_sets: Option<&'a dyn RuleSetStore>,
+    /// Legacy geoip.dat / geosite.dat databases, injected by the router at match time.
+    pub geo: Option<&'a GeoDatabase>,
 }
 
 impl std::fmt::Debug for MatchContext<'_> {

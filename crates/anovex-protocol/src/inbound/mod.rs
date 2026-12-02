@@ -121,6 +121,7 @@ pub async fn open_tcp(
             .map(|p| p.path.as_str())
             .filter(|p| !p.is_empty()),
         user_id: process.as_ref().map(|p| p.uid),
+        geo: None,
     };
     let outbound = decision_outbound(ctx.router.select(&route_ctx))?;
     let ob_target = OutboundTarget {

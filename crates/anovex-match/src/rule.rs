@@ -9,6 +9,22 @@ use crate::ip::IpMatcher;
 use crate::port::PortSet;
 use crate::{MatchContext, RuleSetStore};
 
+/// Strips the `geoip:` / `geosite:` prefixes and lowercases geo tags so rule references
+/// line up with database keys regardless of how they were written in the config.
+fn normalize_geo_tags(values: Option<&[String]>) -> Option<Vec<String>> {
+    values.map(|values| {
+        values
+            .iter()
+            .map(|v| {
+                v.strip_prefix("geoip:")
+                    .or_else(|| v.strip_prefix("geosite:"))
+                    .unwrap_or(v)
+                    .to_ascii_lowercase()
+            })
+            .collect()
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
     #[error("invalid rule: {0}")]
@@ -84,6 +100,9 @@ pub struct FieldMatcher {
     pub source_ip_is_private: bool,
     pub rule_sets: Vec<String>,
     pub rule_set_ip_cidr_match_source: bool,
+    pub geoips: Option<Vec<String>>,
+    pub geosites: Option<Vec<String>>,
+    pub source_geoips: Option<Vec<String>>,
     pub clash_mode: Option<String>,
     pub auth_users: Option<Vec<String>>,
     pub has_condition: bool,
@@ -126,6 +145,24 @@ impl FieldMatcher {
         if !self.source_ip_cidr.is_empty() {
             match ctx.source_ip {
                 Some(ip) if self.source_ip_cidr.matches(ip) => {}
+                _ => return false,
+            }
+        }
+        if let Some(tags) = &self.geoips {
+            match (ctx.geo, ctx.dest_ip) {
+                (Some(db), Some(ip)) if db.geoip_matches(tags, ip) => {}
+                _ => return false,
+            }
+        }
+        if let Some(tags) = &self.source_geoips {
+            match (ctx.geo, ctx.source_ip) {
+                (Some(db), Some(ip)) if db.geoip_matches(tags, ip) => {}
+                _ => return false,
+            }
+        }
+        if let Some(tags) = &self.geosites {
+            match (ctx.geo, ctx.domain) {
+                (Some(db), Some(domain)) if db.geosite_matches(tags, domain) => {}
                 _ => return false,
             }
         }
@@ -315,12 +352,6 @@ fn compile_matcher(
             rule.rule_type
         )));
     }
-    if rule.geoip.is_some() || rule.geosite.is_some() || rule.source_geoip.is_some() {
-        return Err(RuleError::Unsupported(
-            "GeoIP/GeoSite databases are not implemented; use rule_set".into(),
-        ));
-    }
-
     let domains = DomainMatcher::build(
         rule.domain.as_deref().unwrap_or_default(),
         rule.domain_suffix.as_deref().unwrap_or_default(),
@@ -398,6 +429,9 @@ fn compile_matcher(
         || rule.ip_is_private
         || rule.source_ip_is_private
         || rule.rule_set.is_some()
+        || rule.geoip.is_some()
+        || rule.geosite.is_some()
+        || rule.source_geoip.is_some()
         || rule.clash_mode.is_some()
         || rule.auth_user.is_some();
 
@@ -454,6 +488,9 @@ fn compile_matcher(
         source_ip_is_private: rule.source_ip_is_private,
         rule_sets: rule.rule_set.clone().unwrap_or_default(),
         rule_set_ip_cidr_match_source: rule.rule_set_ip_cidr_match_source,
+        geoips: normalize_geo_tags(rule.geoip.as_deref()),
+        geosites: normalize_geo_tags(rule.geosite.as_deref()),
+        source_geoips: normalize_geo_tags(rule.source_geoip.as_deref()),
         clash_mode: rule.clash_mode.clone(),
         auth_users: rule.auth_user.clone(),
         has_condition,

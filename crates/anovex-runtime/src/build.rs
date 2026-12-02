@@ -1082,7 +1082,22 @@ fn build_route(
         .clone()
         .or_else(|| tags.first().cloned());
 
-    let mut builder = RouterBuilder::new(rule_sets).rules(config.route.rules.clone());
+    // Load legacy geoip.dat / geosite.dat databases when configured. Absent or empty
+    // databases simply leave geo rules unmatched (they are never a start-up failure).
+    let geoip_path = config.route.geoip.as_ref().and_then(|g| g.path.as_deref());
+    let geosite_path = config
+        .route
+        .geosite
+        .as_ref()
+        .and_then(|g| g.path.as_deref());
+    let geo = match anovex_match::GeoDatabase::from_paths(geoip_path, geosite_path) {
+        Ok(db) => Arc::new(db),
+        Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
+    };
+
+    let mut builder = RouterBuilder::new(rule_sets)
+        .rules(config.route.rules.clone())
+        .geo(geo);
     if let Some(tag) = default_outbound {
         builder = builder.default_outbound(tag);
     }

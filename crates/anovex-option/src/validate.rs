@@ -856,11 +856,18 @@ impl Config {
                 ));
             }
         }
-        if self.route.geoip.is_some() || self.route.geosite.is_some() {
-            return Err(ConfigError::unsupported(
-                "route.geoip/geosite",
-                "legacy GeoIP/GeoSite databases are not implemented; use `rule_set` with a geo rule set instead",
-            ));
+        for (name, geo) in [
+            ("geoip", self.route.geoip.as_ref()),
+            ("geosite", self.route.geosite.as_ref()),
+        ] {
+            if let Some(geo) = geo {
+                if geo.path.is_none() {
+                    return Err(ConfigError::unsupported(
+                        format!("route.{name}"),
+                        "legacy GeoIP/GeoSite database requires a local `path`; remote download is not implemented",
+                    ));
+                }
+            }
         }
         let mut rule_set_tags = HashSet::new();
         for set in &self.route.rule_set {
@@ -1508,11 +1515,25 @@ fn validate_common_rule(rule: &Rule, context: &str, dns: bool) -> Result<(), Con
             "network cost/constraint matching requires platform APIs not available in this build",
         ));
     }
-    if rule.geoip.is_some() || rule.geosite.is_some() || rule.source_geoip.is_some() {
-        return Err(ConfigError::unsupported(
-            format!("{context}.geoip"),
-            "GeoIP/GeoSite databases are not implemented; use `rule_set` instead",
-        ));
+    for (field, values) in [
+        ("geoip", rule.geoip.as_deref()),
+        ("geosite", rule.geosite.as_deref()),
+        ("source_geoip", rule.source_geoip.as_deref()),
+    ] {
+        if let Some(values) = values {
+            for value in values {
+                let tag = value
+                    .strip_prefix("geoip:")
+                    .or_else(|| value.strip_prefix("geosite:"))
+                    .unwrap_or(value);
+                if tag.is_empty() {
+                    return Err(ConfigError::invalid(
+                        format!("{context}.{field}"),
+                        "geo database tag must not be empty",
+                    ));
+                }
+            }
+        }
     }
     if rule.client.is_some() {
         return Err(ConfigError::unsupported(

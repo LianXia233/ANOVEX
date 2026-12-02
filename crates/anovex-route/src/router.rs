@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anovex_match::rule::{compile_rule, CompiledRule, RuleAction, RuleKind};
 use anovex_match::ruleset::RuleSetTable;
+use anovex_match::GeoDatabase;
 use anovex_match::MatchContext;
 use anovex_match::RuleSetStore;
 use anovex_option::rule::Rule;
@@ -26,6 +27,8 @@ pub struct RouteContext<'a> {
     pub process_name: Option<&'a str>,
     pub process_path: Option<&'a str>,
     pub user_id: Option<u32>,
+    /// Optional reference to the shared geo database; when absent geo rules do not match.
+    pub geo: Option<&'a GeoDatabase>,
 }
 
 impl<'a> RouteContext<'a> {
@@ -47,6 +50,7 @@ impl<'a> RouteContext<'a> {
             query_type: None,
             clash_mode: None,
             rule_sets: Some(store),
+            geo: self.geo,
         }
     }
 }
@@ -63,6 +67,7 @@ pub enum RouteDecision {
 pub struct Router {
     rules: Vec<CompiledRule>,
     rule_sets: Arc<RuleSetTable>,
+    geo: Arc<GeoDatabase>,
     default_outbound: RwLock<Option<String>>,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
 }
@@ -106,7 +111,10 @@ impl Router {
     /// Evaluates rules in order; the first matching action wins.
     pub fn select(&self, ctx: &RouteContext<'_>) -> RouteDecision {
         let store: &dyn RuleSetStore = &*self.rule_sets;
-        let mctx = ctx.match_context(store);
+        let mut mctx = ctx.match_context(store);
+        if !self.geo.is_empty() {
+            mctx.geo = Some(&self.geo);
+        }
         for rule in &self.rules {
             if !rule.matches(&mctx) {
                 continue;
@@ -151,6 +159,7 @@ impl Router {
 pub struct RouterBuilder {
     rules: Vec<Rule>,
     rule_sets: Arc<RuleSetTable>,
+    geo: Arc<GeoDatabase>,
     default_outbound: Option<String>,
     outbounds: HashMap<String, Arc<dyn Outbound>>,
 }
@@ -160,9 +169,16 @@ impl RouterBuilder {
         Self {
             rules: Vec::new(),
             rule_sets,
+            geo: Arc::new(GeoDatabase::new()),
             default_outbound: None,
             outbounds: HashMap::new(),
         }
+    }
+
+    /// Supplies the legacy geoip.dat / geosite.dat database for geo rules.
+    pub fn geo(mut self, geo: Arc<GeoDatabase>) -> Self {
+        self.geo = geo;
+        self
     }
 
     pub fn rules(mut self, rules: Vec<Rule>) -> Self {
@@ -214,6 +230,7 @@ impl RouterBuilder {
         Ok(Router {
             rules: compiled,
             rule_sets: self.rule_sets,
+            geo: self.geo,
             default_outbound: RwLock::new(self.default_outbound),
             outbounds: self.outbounds,
         })

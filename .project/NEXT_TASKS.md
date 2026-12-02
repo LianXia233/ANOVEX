@@ -23,7 +23,8 @@
 - [ ] PROBE-004 历史记录与聚合统计（成功率、P50/P95、抖动）
 - [ ] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 缓存策略
 - [x] MATCH-001 规则集 SRS(binary) 格式解析 —— 已实现（magic/zlib/varbin/succinct trie/IPSet），启动装配进 RuleSetTable，e2e 验证路由生效
-- [ ] MATCH-002 MRS / geosite.dat / geoip.dat 规则集
+- [x] MATCH-002a legacy geosite.dat / geoip.dat（v2ray protobuf → IpMatcher/DomainMatcher，规则 geoip/geosite/source_geoip 字段，e2e）
+- [ ] MATCH-002b MRS（sing-box 容器格式，zstd + succinct domain trie / address set）
 - [x] MATCH-003 进程/用户匹配器数据源（Linux `/proc` socket inode → pid → comm/exe/uid）—— 已实现并 e2e
 - [x] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
 

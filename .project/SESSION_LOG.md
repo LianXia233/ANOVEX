@@ -100,5 +100,11 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 测试：`anovex-runtime/tests/doh3_runtime_e2e.rs` 搭真实 h3 server（quinn + h3::server），验证 `type="h3"` 经 Runtime::start + engine.resolve 完整链路，含连接复用第二次查询，全部通过。
 - 全量闭环：`cargo test --workspace`（54 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 
+## 2026-12-02 Legacy GeoIP/GeoSite 数据库
+- `anovex-match::geo`：无依赖 protobuf wire reader（varint + length-delimited + skip unknown），解析 `geoip.dat`（GeoIPList{CIDR{ip bytes,prefix}}）与 `geosite.dat`（GeoSiteList{DomainObject{type,value}}）；domain type 映射到现有 matcher：Full→exact / Domain→suffix / Plain→keyword / Regex→regex；IP bytes(4/16)+prefix → CIDR。产出 `GeoDatabase`，提供 geoip_matches/geosite_matches/source。
+- 接入：`MatchContext.geo: Option<&GeoDatabase>`；`FieldMatcher` 增加 geoips/geosites/source_geoips，matches() 注入查询；`compile_matcher` 移除 geo 拒绝、normalize `geoip:`/`geosite:` 前缀；`RouterBuilder::geo(Arc<GeoDatabase>)`，Router::select 注入；runtime build.rs 按 `[route.geoip]`/`[route.geosite]` 本地 path 构建；validate 解除两处拒绝、要求本地 path。
+- 测试：`geo.rs` 4 项单测（v4/v6 CIDR、4 种 domain type、畸形 protobuf、查询）+ `anovex-runtime/tests/geo_e2e.rs`（真 protobuf .dat，geosite 域名/geoip IP 命中 block、非命中放行）全部通过。
+- 全量闭环：`cargo test --workspace`（55 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+
 ### 下一步
-hysteria2/tuic → MRS/geosite/geoip → Clash API → TUN 数据面。
+hysteria2/tuic → MRS → Clash API → TUN 数据面。
