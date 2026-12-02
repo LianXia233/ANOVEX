@@ -28,6 +28,7 @@ impl Outbound {
             OutboundKind::AnyTls(_) => "anytls",
             OutboundKind::Hysteria2(_) => "hysteria2",
             OutboundKind::Tuic(_) => "tuic",
+            OutboundKind::ShadowTls(_) => "shadowtls",
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Selector(_) => "selector",
@@ -60,6 +61,7 @@ pub enum OutboundKind {
     AnyTls(AnyTlsOutboundOptions),
     Hysteria2(Hysteria2OutboundOptions),
     Tuic(TuicOutboundOptions),
+    ShadowTls(ShadowTlsOutboundOptions),
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
     Selector(GroupOutboundOptions),
@@ -275,6 +277,34 @@ pub struct TuicOutboundOptions {
     pub detour: Option<String>,
 }
 
+/// ShadowTLS outbound options. ShadowTLS v3 hides a proxy flow inside a TLS handshake to a
+/// decoy server; the flow must be authenticated with the shared password.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTlsOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    /// Protocol version. Only v3 is implemented; v1/v2 are explicitly rejected.
+    #[serde(default = "default_shadowtls_version")]
+    pub version: u8,
+    pub password: String,
+    /// SNI used in the forged ClientHello; defaults to the TLS server_name when unset.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Require TLS 1.3 from the decoy server (ShadowTLS strict mode).
+    #[serde(default)]
+    pub strict_mode: bool,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+fn default_shadowtls_version() -> u8 {
+    3
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VlessOutboundOptions {
@@ -393,6 +423,7 @@ impl Outbound {
             "anytls" => OutboundKind::AnyTls(typed(&context, opts)?),
             "hysteria2" => OutboundKind::Hysteria2(typed(&context, opts)?),
             "tuic" => OutboundKind::Tuic(typed(&context, opts)?),
+            "shadowtls" => OutboundKind::ShadowTls(typed(&context, opts)?),
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
@@ -405,7 +436,8 @@ impl Outbound {
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
                          direct, block, socks, http, shadowsocks, vmess, vless, trojan, anytls, \
-                         naive, hysteria2, tuic, selector, urltest, fallback, loadbalance)"
+                         naive, hysteria2, tuic, shadowtls, selector, urltest, fallback, \
+                         loadbalance)"
                     ),
                 ))
             }

@@ -41,5 +41,8 @@ h3-quinn.workspace = true
 http.workspace = true
 bytes.workspace = true
 uuid.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json"] }
 tokio-tungstenite = "0.29"

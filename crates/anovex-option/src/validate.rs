@@ -585,6 +585,28 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::ShadowTls(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "shadowtls requires a non-empty password",
+                        ));
+                    }
+                    if o.version != 3 {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].version", outbound.tag),
+                            format!(
+                                "shadowtls version {} is not implemented (only v3)",
+                                o.version
+                            ),
+                        ));
+                    }
+                    // The SNI must be derivable: either explicitly set, from tls.server_name,
+                    // or from the server address itself (handled at build time).
+                    validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
@@ -1043,6 +1065,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::AnyTls(o) => o.detour.as_deref(),
         OutboundKind::Hysteria2(o) => o.detour.as_deref(),
         OutboundKind::Tuic(o) => o.detour.as_deref(),
+        OutboundKind::ShadowTls(o) => o.detour.as_deref(),
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),

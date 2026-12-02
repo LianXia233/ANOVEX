@@ -144,3 +144,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：`anovex-runtime/tests/clash_api_e2e.rs` 3 项 e2e —— REST 鉴权/状态/版本/代理组/静态 WebUI/selector 切换、WS hello+subscribe+三路快照、真实 SOCKS 流量→/connections 记录字节→API DELETE 强关。全 workspace 187 项通过、clippy/fmt 全绿。
 - 浏览器实测：Chromium 打开 `/flclash/`，仪表盘/上传下载/出站模式/系统代理/虚拟网卡/内网IP/配置/服务状态/内存/RSS/实时连接/策略组全部正常渲染真实数据（中文界面、Material Symbols 图标正常）；修复 `/api/tasks` 404（补 tasks 端点）。
 - 下一步：TUN 数据面（tun2socks/redirect/tproxy）→ tuic UoT → v2ray API。
+
+## 2026-12-02 ShadowTLS v3 出站
+- 参考：sing-box `protocol/shadowtls`（依赖外部 `sing-shadowtls`）+ ihciah/shadow-tls v3 SPEC。确认 v3 依赖 uTLS `SessionIDGenerator`；Rust rustls 0.23 不暴露该能力，故采用手写 TLS 1.3 ClientHello 字节构造（含 SNI/supported_versions/groups/sigalgs/key_share/ALPN），绕开大型依赖。
+- `anovex-protocol::shadowtls`：v3 客户端隧道。ClientHello 32B session_id 尾部 4B = HMAC-SHA1(password, 整段 ClientHello 且该 4B 置零)[..4]；读到 ServerHello 提取 32B server_random + 检测 TLS1.3（strict_mode）；派生 kdf=SHA256(password||server_random)、写链 `"C"`/读链 `"S"` HMAC-SHA1（4B tag + 全 tag 反馈链，replay-resistant）；应用数据 TLS record `[17 03 03 len][4B HMAC][XOR(payload,kdf)]`，支持分帧(16KB)/限长/EOF。同步 poll 状态机实现 AsyncRead/AsyncWrite。
+- `ShadowTlsOutbound`（Dialer→decoy TCP→`ShadowTlsStream::connect`→boxed OutboundStream）；配置忽略 target（真实目的由内层 detour 协议决定，当前 detour 仅为配置层校验，数据面 detour 链为全局待办）。
+- 接入：`OutboundKind::ShadowTls` + `ShadowTlsOutboundOptions`（server/port/version=3/password/server_name/strict_mode/tls/detour），parse/validate（非空 password、仅 v3、TLS 校验、detour 引用）/build.rs 装配（server_name 回退 tls.server_name→server）。runtime dev-deps 加 hmac/sha1/sha2。
+- 测试：`shadowtls.rs` 5 项单测（ClientHello 形状、session_id HMAC 校验、KDF/XOR 往返、HMAC 链有序性、完整 v3 duplex roundtrip）+ `anovex-runtime/tests/shadowtls_e2e.rs`（真实 ShadowTLS v3 server：验 ClientHello HMAC→回 ServerHello→记录层验签/XOR/echo；SOCKS→st-out→server 全链路明文回环 + v2/空密码校验），共 7 项全通过。
+- 全量闭环：`cargo test --workspace`（194 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → tuic UoT → v2ray API → ssh/tor/wireguard/REALITY/uTLS。

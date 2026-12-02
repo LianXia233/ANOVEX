@@ -1071,6 +1071,23 @@ fn build_route(
                     .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?,
                 )
             }
+            OutboundKind::ShadowTls(opts) => {
+                let tls = opts.tls.as_ref();
+                let server_name = opts
+                    .server_name
+                    .clone()
+                    .or_else(|| tls.and_then(|t| t.server_name.clone()))
+                    .unwrap_or_else(|| opts.server.clone());
+                let timeout = Duration::from_secs(10);
+                Arc::new(anovex_protocol::shadowtls::ShadowTlsOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                    opts.password.clone(),
+                    server_name,
+                    opts.strict_mode,
+                    timeout,
+                ))
+            }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)
             | OutboundKind::Fallback(_)

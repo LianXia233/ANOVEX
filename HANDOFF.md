@@ -55,8 +55,8 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（约 178 项 / 57 组，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC e2e）。
-- 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram，真实 QUIC server)、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
+- `cargo test --workspace`：**全部通过**（194 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3 e2e）。
+- 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
 
 ## 4. 未完成项（明确缺口，不得当作已完成）
@@ -65,7 +65,8 @@
 - 传输层已实现并接入 VLESS/Trojan 入站出站：`tcp`、`ws`（RFC 6455）、`httpupgrade`（V2Ray 101 upgrade）、`http`（V2Ray HTTP/1.1 streaming）、`grpc`（Hunk framing over h2）。VMess 按既有测试契约仍显式拒绝 WS。`http2`(h2 裸流) 与 `quic` 在配置校验阶段显式返回 Unsupported。
 - Hysteria2 出站已实现并 e2e 验证：`anovex-protocol/hysteria2.rs`（quinn + h3，ALPN `hysteria`，HTTP/3 `POST /auth` 认证状态码 233，TCP 走裸 bi stream 的 0x401 TCPRequest，UDP 走 QUIC unreliable datagram 的 UDPMessage），接入 `type = "hysteria2"` 配置/校验/构建。真实测试 server（h3 认证 + 裸 TCPRequest 隧道）验证 SOCKS→hysteria2→origin 全链路。
 - 已实现 QUIC 代理出站：hysteria2（QUIC+h3 认证+TCP/UDP）、tuic v5（QUIC+TLS exporter 认证+TCP bi stream+UDP native datagram，cubic/new_reno/bbr 拥塞控制，真实 server TCP+UDP e2e）。tuic 的 `udp_relay_mode="quic"`（UoT stream）、`udp_over_stream`、`zero_rtt_handshake` 在校验层显式报 unsupported（不静默忽略）。
-- 未实现协议：hysteria、shadowtls、ssh、tor、wireguard endpoint、TUN/redirect/tproxy 入站、REALITY/uTLS。
+- ShadowTLS v3 出站已实现并 e2e 验证：`anovex-protocol/shadowtls.rs`。手写 TLS1.3 ClientHello（session_id 尾 4B 为 HMAC-SHA1 认证标签）、ServerHello server_random 提取与 TLS1.3 检测（strict_mode）、SHA256 KDF + XOR 混淆、双向 HMAC-SHA1 链记录层（replay-resistant）、分帧/限长、同步 poll 状态机；`ShadowTlsOutbound`（Dialer→decoy→boxed OutboundStream）接入 `type = "shadowtls"` parse/validate/build。仅 v3 出站，v1/v2 显式拒绝；内层协议经 detour 链（当前 detour 仅配置层校验，数据面 detour 链为全局待办）。真实 v3 server e2e（SOCKS→shadowtls→server 明文回环）+ 5 项单测。
+- 未实现协议：hysteria、ssh、tor、wireguard endpoint、TUN/redirect/tproxy 入站、REALITY/uTLS。
 - UDP 数据面已实现：`OutboundUdp` 抽象 + SOCKS/Shadowsocks UDP 关联；Shadowsocks AEAD UDP、VLESS UoT、Trojan UoT、VMess UDP AEAD chunk stream 均已 e2e 验证。
 - Trojan/VLESS/VMess 支持 CONNECT + UDP；Trojan 非 CONNECT/UDP 命令返回 Unsupported，VLESS `xtls-rprx-vision` 返回 Unsupported。
 - VLESS `xtls-rprx-vision` 明确 Unsupported。
@@ -117,7 +118,7 @@ cargo fmt --all --check
 4. ~~二进制规则集 SRS~~ **已实现并 e2e 验证**；~~legacy GeoIP/GeoSite 数据库~~ **已实现并 e2e 验证**（规则集已对齐 sing-box 全部格式 source/binary；MRS 经核实不存在于参考项目，撤销）。
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → ~~DoH3~~ **已实现并 e2e 验证** → ~~hysteria2~~ **已实现并 e2e 验证** → ~~tuic v5~~ **已实现并 e2e 验证（TCP+UDP）**。
-7. shadowtls / ssh / tor / wireguard / REALITY（需协议规范与相应 crypto）。
+7. ~~shadowtls v3~~ **已实现并 e2e 验证**；ssh / tor / wireguard / REALITY / uTLS（需协议规范与相应 crypto）。
 8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**。
 
 ## 8. 提交历史（里程碑）

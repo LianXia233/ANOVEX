@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- ShadowTLS v3 出站：`type = "shadowtls"`。手写 TLS 1.3 ClientHello（session_id 尾部 4B 为 HMAC-SHA1 认证标签）、ServerHello server_random 提取与 TLS1.3 检测（strict_mode）、SHA256 KDF + XOR 混淆、双向 HMAC-SHA1 链记录层（replay-resistant）；`ShadowTlsStream` 同步 poll 状态机 + `ShadowTlsOutbound`（Dialer→decoy→boxed OutboundStream）；parse/validate（仅 v3、非空密码、TLS/detour 校验）/build 装配；5 项单测 + 真实 ShadowTLS v3 server e2e（SOCKS→shadowtls→server 明文回环）。
 - Clash 兼容 API + 内置 FlClash WebUI：`experimental.clash_api.external_controller` 启用；`/flclash/api/*` 提供 status/version/memory/proxies/connections(DELETE 强关)/rules/config/proxy/providers/logs/tasks/dns(resolve/flush/queries/config)/proxies(select/delay) 与 `/ws` 订阅协议（带内认证 + hello/subscribe/snapshot）；`X-FlClash-Secret` 鉴权；未实现端点显式 501。连接级观测：`anovex-common::connection` 追踪器经 `TrackedStream`/`TrackedUdpSession` 接入所有入站数据面，记录上下行字节/生命周期/强制关闭。WebUI 静态资源（搬运自 LianXia233/luci-app-flclash）通过 `include_dir` 编译进二进制，`/flclash/` 提供。`Outbound` trait 新增 `group_info`/`select_member` 供代理组控制。浏览器实测 WebUI 首页正常渲染真实状态/内存/连接数据。
 - TUIC v5 出站：原生 QUIC（quinn + ALPN tuic-v5）、TLS exporter 认证（label=UUID/context=password/32B）、TCP bi stream `[05 01 ADDR]`、UDP native datagram（assoc/pkt/frag/size/ADDR）+ Dissociate + 心跳；cubic/new_reno/bbr 拥塞控制；真实 QUIC server TCP+UDP 端到端验证
 - Legacy GeoIP/GeoSite 数据库（protobuf wire 解析 → IpMatcher/DomainMatcher，geoip/geosite/source_geoip 规则字段，e2e）
