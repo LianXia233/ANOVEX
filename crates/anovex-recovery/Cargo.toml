@@ -6,13 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anovex-common.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-rand.workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
-serde_json.workspace = true

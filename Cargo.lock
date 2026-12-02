@@ -236,11 +236,9 @@ dependencies = [
 name = "anovex-platform"
 version = "0.1.0"
 dependencies = [
- "anovex-common",
  "libc",
  "parking_lot",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -322,13 +320,9 @@ dependencies = [
 name = "anovex-recovery"
 version = "0.1.0"
 dependencies = [
- "anovex-common",
  "async-trait",
  "parking_lot",
- "rand 0.8.8",
  "serde",
- "serde_json",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",

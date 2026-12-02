@@ -831,10 +831,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        loop {
-            let Some(frame_len) = this.write_queue.front().map(|f| f.len()) else {
-                break;
-            };
+        while let Some(frame_len) = this.write_queue.front().map(|f| f.len()) {
             if this.write_pos >= frame_len {
                 this.write_queue.pop_front();
                 this.write_pos = 0;

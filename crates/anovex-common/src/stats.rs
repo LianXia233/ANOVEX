@@ -65,12 +65,23 @@ impl Counters {
     }
 
     pub fn connection_closed(&self) {
-        let prev =
-            self.connections_active
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                });
-        debug_assert!(prev.is_ok());
+        // Saturating decrement without `fetch_update` (renamed to `try_update` on newer Rust):
+        // a plain CAS loop is portable across toolchains and never underflows below zero.
+        let mut current = self.connections_active.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                return;
+            }
+            match self.connections_active.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub fn cache_hit_ratio(&self) -> f64 {
