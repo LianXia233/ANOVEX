@@ -1,5 +1,5 @@
-# rustbox 示例配置（TOML 为唯一主配置格式）
-# 启动：cargo run -p rbx-cli -- run -c examples/config.toml
+# anovex 示例配置（TOML 为唯一主配置格式）
+# 启动：cargo run -p anovex-cli -- run -c examples/config.toml
 
 [log]
 level = "info"
@@ -45,7 +45,7 @@ type = "direct"
 tag = "block"
 type = "block"
 
-# 通过上游 SOCKS5 出站转发（可与另一个 rustbox / 任意标准 SOCKS5 服务链式组合）
+# 通过上游 SOCKS5 出站转发（可与另一个 anovex / 任意标准 SOCKS5 服务链式组合）
 [[outbounds]]
 tag = "upstream"
 type = "socks"

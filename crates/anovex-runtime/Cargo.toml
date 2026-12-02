@@ -1,0 +1,37 @@
+[package]
+name = "anovex-runtime"
+description = "Tokio runtime, lifecycle, task manager, event bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anovex-dns.workspace = true
+anovex-match.workspace = true
+anovex-route.workspace = true
+anovex-protocol.workspace = true
+anovex-probe.workspace = true
+anovex-recovery.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+anovex-common.workspace = true
+anovex-platform.workspace = true
+anovex-api.workspace = true
+anovex-option.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-rustls.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+anovex-option.workspace = true
+base64.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true

@@ -2,7 +2,7 @@
 
 ## P0 - Critical
 - [x] PROBE-001 探针引擎骨架（分阶段计时、Semaphore、取消、优先级队列、单飞合并、历史统计）
-- [x] RT-001 rbx-runtime：装配 DNS/探针/路由/入站，启动即绑定，Ctrl-C 优雅退出
+- [x] RT-001 anovex-runtime：装配 DNS/探针/路由/入站，启动即绑定，Ctrl-C 优雅退出
 - [x] CFG-001 配置热加载实际生效（ReloadConfig 恢复动作：读取/校验/diff/软应用；需重启变更诚实报错）
 
 ## P1 - High

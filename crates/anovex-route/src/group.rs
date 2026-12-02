@@ -1,0 +1,305 @@
+//! Proxy groups: manual selector, latency-based urltest and round-robin load balancing.
+//!
+//! Groups are outbounds themselves and delegate to members through the shared registry, with a
+//! recursion limit so a misconfigured chain cannot loop forever.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use anovex_probe::{ProbeEngine, ProbeRequest};
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
+
+use crate::outbound::{Outbound, OutboundError, OutboundKind, OutboundRegistry, OutboundTarget};
+
+const MAX_CHAIN_DEPTH: usize = 8;
+
+fn lookup(registry: &OutboundRegistry, tag: &str) -> Result<Arc<dyn Outbound>, OutboundError> {
+    registry
+        .read()
+        .get(tag)
+        .cloned()
+        .ok_or_else(|| OutboundError::Invalid(format!("unknown outbound `{tag}`")))
+}
+
+pub struct SelectorGroup {
+    tag: String,
+    registry: OutboundRegistry,
+    selected: RwLock<String>,
+    candidates: Vec<String>,
+}
+
+impl SelectorGroup {
+    pub fn new(
+        tag: impl Into<String>,
+        registry: OutboundRegistry,
+        candidates: Vec<String>,
+        default: impl Into<String>,
+    ) -> Self {
+        let tag = tag.into();
+        let default = default.into();
+        debug_assert!(
+            candidates.contains(&default),
+            "selector default must be a candidate"
+        );
+        Self {
+            tag,
+            registry,
+            selected: RwLock::new(default),
+            candidates,
+        }
+    }
+
+    pub fn selected(&self) -> String {
+        self.selected.read().clone()
+    }
+
+    pub fn candidates(&self) -> &[String] {
+        &self.candidates
+    }
+
+    pub fn select(&self, tag: &str) -> Result<(), OutboundError> {
+        if !self.candidates.iter().any(|c| c == tag) {
+            return Err(OutboundError::Invalid(format!(
+                "`{tag}` is not a member of selector `{}`",
+                self.tag
+            )));
+        }
+        *self.selected.write() = tag.to_string();
+        tracing::info!(selector = %self.tag, selected = tag, "selector switched");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Outbound for SelectorGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> OutboundKind {
+        OutboundKind::Group
+    }
+
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
+        let selected = self.selected.read().clone();
+        lookup(&self.registry, &selected)?.connect(target).await
+    }
+
+    async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
+        let selected = self.selected.read().clone();
+        lookup(&self.registry, &selected)?.connect_udp(target).await
+    }
+}
+
+/// Picks the member with the lowest latency, measured by the shared probe engine against the
+/// member's own endpoint. It does not tunnel the probe through the proxy yet (see DEBT).
+pub struct UrlTestGroup {
+    tag: String,
+    registry: OutboundRegistry,
+    candidates: Vec<String>,
+    probe: Arc<ProbeEngine>,
+    targets: RwLock<HashMap<String, ProbeRequest>>,
+    current: RwLock<Option<String>>,
+    tolerance_ms: f64,
+}
+
+impl UrlTestGroup {
+    pub fn new(
+        tag: impl Into<String>,
+        registry: OutboundRegistry,
+        candidates: Vec<String>,
+        probe: Arc<ProbeEngine>,
+        tolerance_ms: f64,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            registry,
+            candidates,
+            probe,
+            targets: RwLock::new(HashMap::new()),
+            current: RwLock::new(None),
+            tolerance_ms,
+        }
+    }
+
+    pub fn set_target(&self, tag: impl Into<String>, request: ProbeRequest) {
+        self.targets.write().insert(tag.into(), request);
+    }
+
+    pub fn current(&self) -> Option<String> {
+        self.current.read().clone()
+    }
+
+    /// Probes every candidate concurrently and switches to the fastest one, unless the current
+    /// member is within `tolerance_ms` of the best (avoids flapping).
+    pub async fn refresh(&self) -> Option<String> {
+        let requests: Vec<(String, ProbeRequest)> = {
+            let targets = self.targets.read();
+            self.candidates
+                .iter()
+                .filter_map(|tag| targets.get(tag).map(|req| (tag.clone(), req.clone())))
+                .collect()
+        };
+        if requests.is_empty() {
+            return self.current();
+        }
+        let reports = self
+            .probe
+            .run_many(requests.iter().map(|(_, r)| r.clone()).collect())
+            .await;
+        let mut latencies: Vec<(String, f64)> = Vec::new();
+        for ((tag, _), result) in requests.iter().zip(reports.iter()) {
+            if let Ok(report) = result {
+                if report.success {
+                    if let Some(p50) = report.p50_ms {
+                        latencies.push((tag.clone(), p50));
+                    }
+                }
+            }
+        }
+        if latencies.is_empty() {
+            tracing::warn!(group = %self.tag, "urltest found no healthy member");
+            return self.current();
+        }
+        latencies.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let best = latencies[0].clone();
+        let current_latency = {
+            let current = self.current.read();
+            current
+                .as_ref()
+                .and_then(|tag| latencies.iter().find(|(t, _)| t == tag).map(|(_, l)| *l))
+        };
+        let should_switch = match current_latency {
+            None => true,
+            Some(lat) => best.1 + self.tolerance_ms < lat,
+        };
+        if should_switch {
+            tracing::info!(group = %self.tag, selected = %best.0, latency = best.1, "urltest selected new member");
+            *self.current.write() = Some(best.0.clone());
+            Some(best.0)
+        } else {
+            self.current()
+        }
+    }
+
+    pub fn spawn_refresh(
+        self: &Arc<Self>,
+        period: std::time::Duration,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let group = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => { group.refresh().await; }
+                }
+            }
+        })
+    }
+
+    fn pick(&self) -> Result<String, OutboundError> {
+        if let Some(current) = self.current.read().clone() {
+            return Ok(current);
+        }
+        self.candidates
+            .first()
+            .cloned()
+            .ok_or_else(|| OutboundError::Invalid(format!("urltest `{}` has no members", self.tag)))
+    }
+}
+
+#[async_trait]
+impl Outbound for UrlTestGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> OutboundKind {
+        OutboundKind::Group
+    }
+
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
+        lookup(&self.registry, &self.pick()?)?.connect(target).await
+    }
+
+    async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
+        lookup(&self.registry, &self.pick()?)?
+            .connect_udp(target)
+            .await
+    }
+}
+
+pub struct LoadBalanceGroup {
+    tag: String,
+    registry: OutboundRegistry,
+    candidates: Vec<String>,
+    next: AtomicUsize,
+}
+
+impl LoadBalanceGroup {
+    pub fn new(
+        tag: impl Into<String>,
+        registry: OutboundRegistry,
+        candidates: Vec<String>,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            registry,
+            candidates,
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    fn pick(&self) -> Result<String, OutboundError> {
+        if self.candidates.is_empty() {
+            return Err(OutboundError::Invalid(format!(
+                "loadbalance `{}` has no members",
+                self.tag
+            )));
+        }
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.candidates.len();
+        Ok(self.candidates[index].clone())
+    }
+}
+
+#[async_trait]
+impl Outbound for LoadBalanceGroup {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> OutboundKind {
+        OutboundKind::Group
+    }
+
+    async fn connect(
+        &self,
+        target: &OutboundTarget,
+    ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
+        let tag = self.pick()?;
+        lookup(&self.registry, &tag)?.connect(target).await
+    }
+
+    async fn connect_udp(&self, target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
+        let tag = self.pick()?;
+        lookup(&self.registry, &tag)?.connect_udp(target).await
+    }
+}
+
+/// Allows a group implementation to verify that a delegate chain is not cyclic.
+pub fn chain_depth_ok(depth: usize) -> bool {
+    depth < MAX_CHAIN_DEPTH
+}

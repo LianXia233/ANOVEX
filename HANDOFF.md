@@ -1,6 +1,6 @@
-# RustBox 交接说明（Handoff）
+# ANOVEX 交接说明（Handoff）
 
-仓库：https://github.com/LianXia233/rustbox （private，分支 `master`）
+仓库：https://github.com/LianXia233/anovex （private，分支 `master`）
 许可证：GPL-3.0-or-later。独立重写，未复制 sing-box 源码；参考其行为与配置语义。
 
 ## 1. 任务要求（原始目标）
@@ -16,10 +16,10 @@
 
 ## 2. 技术形态
 
-- Cargo workspace，12 个 crate：`rbx-common`、`rbx-option`、`rbx-match`、`rbx-dns`、`rbx-probe`、`rbx-route`、`rbx-protocol`、`rbx-runtime`、`rbx-recovery`、`rbx-platform`、`rbx-api`、`rbx-cli`。
-- 二进制 `rustbox`（`rbx-cli`），子命令：`run` / `check` / `convert` / `probe` / `takeover`。
-- 配置为 TOML，`rbx-option` 做严格类型化解析 + 语义校验 + 环境覆盖 + JSON→TOML 转换。
-- 运行时装配在 `rbx-runtime`，`Runtime::start(&Config)` 返回 `Arc<Runtime>`，任一端口绑定失败即启动失败。
+- Cargo workspace，12 个 crate：`anovex-common`、`anovex-option`、`anovex-match`、`anovex-dns`、`anovex-probe`、`anovex-route`、`anovex-protocol`、`anovex-runtime`、`anovex-recovery`、`anovex-platform`、`anovex-api`、`anovex-cli`。
+- 二进制 `anovex`（`anovex-cli`），子命令：`run` / `check` / `convert` / `probe` / `takeover`。
+- 配置为 TOML，`anovex-option` 做严格类型化解析 + 语义校验 + 环境覆盖 + JSON→TOML 转换。
+- 运行时装配在 `anovex-runtime`，`Runtime::start(&Config)` 返回 `Arc<Runtime>`，任一端口绑定失败即启动失败。
 
 ## 3. 已完成并验证的能力
 
@@ -43,7 +43,7 @@
 - 代理组：selector、urltest（周期刷新）、fallback（手动）、loadbalance（轮询）。
 - 路由：规则匹配、final、按网络/入站/域名/IP/端口分流。
 - 恢复引擎：失败分类、指数/线性/固定退避、熔断 + 冷却、执行与验证、事件历史；SwitchOutbound / SwitchDnsServer / RestartDnsServer / ResetConnectionPool / FlushDnsCache / ReloadConfig 已真实接线并验证；平台动作（ReapplyRoutes/ReapplyFirewall/RecreateInterface）因 TUN 数据面缺失诚实失败。
-- 平台 DNS 接管：preflight、resolv.conf 字节级备份、nft/iptables 规则生成、应用、回读验证、失败回滚、simulate；CLI `rustbox takeover --simulate/--rollback`。
+- 平台 DNS 接管：preflight、resolv.conf 字节级备份、nft/iptables 规则生成、应用、回读验证、失败回滚、simulate；CLI `anovex takeover --simulate/--rollback`。
 - 探测引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段计时、并发限流、优先级队列、单飞合并、历史/统计、周期任务。
 - REST API：`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer secret，随 runtime 启停。
 
@@ -55,7 +55,7 @@
 ### 3.5 测试
 - `cargo test --workspace`：**全部通过**（约 150 项，含新增 UDP/WS/httpupgrade/grpc/http/recovery e2e）。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、DNS 分流组、DoT、DoH、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
-- 测试证书位于 `crates/rbx-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
+- 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
 
 ## 4. 未完成项（明确缺口，不得当作已完成）
 
@@ -84,7 +84,7 @@
 ## 5. 关键实现约定（接手必读）
 
 - TOML 表顺序：`[[inbounds.users]]` 之后的键都属于该 user；`tls` 等父级字段必须前置。
-- 所有代理出站返回 `Box<dyn rbx_route::outbound::OutboundStream>`；不要把 `AsyncRead + AsyncWrite` 拼进同一个 trait object。
+- 所有代理出站返回 `Box<dyn anovex_route::outbound::OutboundStream>`；不要把 `AsyncRead + AsyncWrite` 拼进同一个 trait object。
 - `OutboundTarget::resolve` 的 DNS 参数是 `Option<Arc<DnsEngine>>`，用 `.as_ref()`，不要 `.as_deref()`。
 - DNS 配置没有 `cache_enabled`，只有 `cache_capacity`/`disable_cache` 等；`[recovery]` 的退避参数必须 > 0。
 - `Config::parse_str` 内部已执行语义校验，错误在 parse 阶段返回。
@@ -99,8 +99,8 @@ cargo build --workspace
 cargo test --workspace          # 期望全部通过（约 150 项）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-./target/debug/rustbox check --config examples/config.toml
-./target/debug/rustbox takeover --simulate
+./target/debug/anovex check --config examples/config.toml
+./target/debug/anovex takeover --simulate
 ```
 
 ## 7. 后续优先级（按依赖）

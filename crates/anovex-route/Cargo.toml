@@ -1,0 +1,24 @@
+[package]
+name = "anovex-route"
+description = "Rule engine, rule sets and proxy groups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+tokio-util.workspace = true
+anovex-probe.workspace = true
+anovex-dns.workspace = true
+parking_lot.workspace = true
+anovex-common.workspace = true
+anovex-match.workspace = true
+anovex-option.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+ipnet.workspace = true
+reqwest.workspace = true

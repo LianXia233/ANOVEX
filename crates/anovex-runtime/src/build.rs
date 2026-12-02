@@ -1,0 +1,1046 @@
+//! Component construction from the typed configuration.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anovex_common::addr::SocksAddr;
+use anovex_common::dial::DirectDialer;
+use anovex_common::stats::Counters;
+use anovex_dns::cache::DnsCache;
+use anovex_dns::client::https::HttpsTransport;
+use anovex_dns::client::quic::QuicTransport;
+use anovex_dns::client::stream::StreamTransport;
+use anovex_dns::client::udp::UdpTransport;
+use anovex_dns::client::Exchange;
+use anovex_dns::engine::{DnsEngine, DnsEngineConfig};
+use anovex_dns::fakeip::FakeIpPool;
+use anovex_dns::group::GroupExchange;
+use anovex_dns::hosts::Hosts;
+use anovex_dns::router::{compile_dns_rules, DnsRouter, Strategy};
+use anovex_dns::server::{DnsServer, DnsServerConfig};
+use anovex_match::ruleset::RuleSetTable;
+use anovex_option::dns::{DnsOptions, DnsServer as DnsServerOption};
+use anovex_option::outbound::OutboundKind;
+use anovex_option::{Config, InboundKind};
+use anovex_probe::engine::ProbeConfig;
+use anovex_probe::ProbeEngine;
+use anovex_protocol::inbound::{Inbound, InboundContext};
+use anovex_protocol::{
+    BlockOutbound, DirectInbound, DirectOutbound, HttpInbound, HttpOutbound, MixedInbound,
+    Socks5Outbound, SocksInbound,
+};
+use anovex_route::group::{LoadBalanceGroup, SelectorGroup, UrlTestGroup};
+use anovex_route::outbound::{Outbound, OutboundRegistry};
+use anovex_route::router::RouterBuilder;
+use anovex_route::Router;
+use parking_lot::RwLock;
+
+/// Converts typed VLESS transport options into the protocol layer's WebSocket config.
+/// Callers must have validated that the transport type is `ws`.
+/// Which HTTP-based upgrade transport a VLESS/Trojan endpoint requested.
+enum HttpTransport {
+    Ws(anovex_protocol::transport::WsConfig),
+    Upgrade(anovex_protocol::transport::HttpUpgradeConfig),
+    Http(anovex_protocol::transport::HttpConfig),
+    Grpc(anovex_protocol::grpc::GrpcConfig),
+}
+
+fn http_transport(
+    transport: Option<&anovex_option::transport::TransportOptions>,
+) -> Option<HttpTransport> {
+    let t = transport?;
+    match t.transport_type.as_str() {
+        anovex_option::transport::TRANSPORT_WS => {
+            Some(HttpTransport::Ws(anovex_protocol::transport::WsConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+            }))
+        }
+        anovex_option::transport::TRANSPORT_HTTPUPGRADE => Some(HttpTransport::Upgrade(
+            anovex_protocol::transport::HttpUpgradeConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+            },
+        )),
+        anovex_option::transport::TRANSPORT_HTTP => Some(HttpTransport::Http(
+            anovex_protocol::transport::HttpConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+                method: t.method.clone(),
+            },
+        )),
+        anovex_option::transport::TRANSPORT_GRPC => {
+            Some(HttpTransport::Grpc(anovex_protocol::grpc::GrpcConfig {
+                service_name: t.service_name.clone().unwrap_or_default(),
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Translates the TOML recovery section into a live engine bound to this runtime's components.
+pub fn recovery(
+    config: &anovex_option::Config,
+    built: &Built,
+) -> Result<Option<Arc<anovex_recovery::RecoveryEngine>>, BuildError> {
+    use anovex_recovery::engine::{BackoffStrategy, RecoveryConfig};
+    let opts = &config.recovery;
+    if !opts.enabled {
+        return Ok(None);
+    }
+    let strategy = match opts.backoff.as_str() {
+        "exponential" => BackoffStrategy::Exponential,
+        "linear" => BackoffStrategy::Linear,
+        "fixed" => BackoffStrategy::Fixed,
+        other => {
+            return Err(BuildError::Config(format!(
+                "recovery.backoff: unsupported strategy '{other}'"
+            )))
+        }
+    };
+    let handler =
+        crate::recovery::RuntimeHandler::new(built.dns.clone(), built.router.clone(), config);
+    let cfg = RecoveryConfig {
+        enabled: true,
+        max_retries: opts.max_retries,
+        retry_interval: opts.retry_interval.get(),
+        strategy,
+        max_backoff: opts.max_backoff.get(),
+        breaker_threshold: opts.breaker_threshold,
+        breaker_cooldown: opts.cooldown.get(),
+    };
+    Ok(Some(anovex_recovery::RecoveryEngine::new(cfg, handler)))
+}
+
+pub struct Built {
+    pub dns: Option<Arc<DnsEngine>>,
+    pub dns_server: Option<Arc<DnsServer>>,
+    pub probe: Arc<ProbeEngine>,
+    pub router: Arc<Router>,
+    pub inbounds: Vec<Arc<dyn Inbound>>,
+    pub inbound_context: InboundContext,
+    pub inbound_tags: Vec<String>,
+    pub outbound_tags: Vec<String>,
+    pub counters: Arc<Counters>,
+    pub urltest_refresh: Option<Arc<RefreshHandle>>,
+}
+
+pub struct RefreshHandle {
+    group: Arc<UrlTestGroup>,
+    period: Duration,
+}
+
+impl RefreshHandle {
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+    pub fn spawn_refresh(
+        &self,
+        period: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        self.group.spawn_refresh(period, cancel)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("configuration error: {0}")]
+    Config(String),
+    #[error("unsupported feature: {0}")]
+    Unsupported(String),
+    #[error("inbound error: {0}")]
+    Inbound(String),
+    #[error("dns error: {0}")]
+    Dns(String),
+    #[error("route error: {0}")]
+    Route(String),
+    #[error("probe error: {0}")]
+    Probe(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
+    let rule_sets = Arc::new(RuleSetTable::new());
+
+    let (dns, dns_server) = build_dns(&config.dns, rule_sets.clone(), counters.clone())?;
+
+    let probe = build_probe(config, counters.clone())?;
+    if let Some(engine) = &dns {
+        probe.set_dns_engine(Arc::clone(engine));
+    }
+
+    let mut urltest_refresh = None;
+    let (outbounds, router, outbound_tags) =
+        build_route(config, rule_sets.clone(), &probe, &mut urltest_refresh)?;
+    let _ = outbounds;
+
+    let udp_timeout = Duration::from_secs(60);
+    let process_lookup = if config.route.find_process {
+        Some(Arc::new(anovex_platform::process::ProcessLookup::new()))
+    } else {
+        None
+    };
+    let inbound_context = InboundContext {
+        tag: String::new(),
+        router: Arc::clone(&router),
+        dns: dns.clone(),
+        counters: counters.clone(),
+        udp_timeout,
+        auth_users: Vec::new(),
+        process_lookup,
+    };
+
+    let mut inbounds: Vec<Arc<dyn Inbound>> = Vec::new();
+    let mut inbound_tags = Vec::new();
+    for inbound in &config.inbounds {
+        let object: Arc<dyn Inbound> = match &inbound.kind {
+            InboundKind::Socks(opts) => Arc::new(SocksInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(1080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+                opts.udp_timeout.map(|v| v.get()).unwrap_or(udp_timeout),
+            )),
+            InboundKind::Http(opts) => Arc::new(HttpInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(8080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+            )),
+            InboundKind::Mixed(opts) => Arc::new(MixedInbound::new(
+                inbound.tag.clone(),
+                opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                opts.listen_port.unwrap_or(1080),
+                opts.users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect(),
+            )),
+            InboundKind::Direct(opts) => {
+                let address = opts.override_address.clone().ok_or_else(|| {
+                    BuildError::Config("direct inbound requires override_address".into())
+                })?;
+                Arc::new(DirectInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    address,
+                    opts.override_port.unwrap_or(0),
+                ))
+            }
+            InboundKind::Shadowsocks(opts) => {
+                use anovex_protocol::shadow::{SsKey, SsMethod};
+                let method = SsMethod::parse(&opts.method).ok_or_else(|| {
+                    BuildError::Config(format!("unsupported shadowsocks method {}", opts.method))
+                })?;
+                Arc::new(anovex_protocol::inbound::shadow::ShadowsocksInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    SsKey::new(&opts.password, method),
+                    std::time::Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Trojan(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .ok_or_else(|| BuildError::Config("trojan inbound requires tls".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let config = anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)
+                    .map_err(BuildError::Io)?;
+                let inbound = anovex_protocol::inbound::trojan::TrojanInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    opts.password.clone(),
+                    Some(tokio_rustls::TlsAcceptor::from(config)),
+                    Duration::from_secs(10),
+                );
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
+                    Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                    None => inbound,
+                })
+            }
+            InboundKind::Vless(opts) => {
+                let mut users = Vec::with_capacity(opts.users.len());
+                for user in &opts.users {
+                    let uuid = anovex_protocol::vless::parse_uuid(&user.uuid)
+                        .map_err(|e| BuildError::Config(format!("vless uuid: {e}")))?;
+                    users.push(uuid);
+                }
+                let acceptor = match &opts.tls {
+                    Some(tls) if tls.enabled => {
+                        let cert_pem =
+                            read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                        let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                        let alpn = tls.alpn.clone().unwrap_or_default();
+                        let config =
+                            anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                        Some(tokio_rustls::TlsAcceptor::from(config))
+                    }
+                    _ => None,
+                };
+                let inbound = anovex_protocol::inbound::vless::VlessInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    users,
+                    acceptor,
+                    Duration::from_secs(10),
+                );
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
+                    Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                    None => inbound,
+                })
+            }
+            InboundKind::Vmess(opts) => {
+                let mut users = Vec::with_capacity(opts.users.len());
+                for user in &opts.users {
+                    let uuid = anovex_protocol::vless::parse_uuid(&user.uuid)
+                        .map_err(|e| BuildError::Config(format!("vmess uuid: {e}")))?;
+                    users.push(uuid);
+                }
+                let acceptor = match &opts.tls {
+                    Some(tls) if tls.enabled => {
+                        let cert_pem =
+                            read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                        let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                        let alpn = tls.alpn.clone().unwrap_or_default();
+                        let config =
+                            anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                        Some(tokio_rustls::TlsAcceptor::from(config))
+                    }
+                    _ => None,
+                };
+                Arc::new(anovex_protocol::inbound::vmess::VmessInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    users,
+                    acceptor,
+                    Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Naive(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| BuildError::Config("naive inbound requires TLS".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_else(|| vec!["h2".to_string()]);
+                let config =
+                    anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                let users = opts
+                    .users
+                    .iter()
+                    .map(|u| (u.username.clone(), u.password.clone()))
+                    .collect();
+                Arc::new(anovex_protocol::inbound::naive::NaiveInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    users,
+                    acceptor,
+                    Duration::from_secs(10),
+                ))
+            }
+            InboundKind::AnyTls(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| BuildError::Config("anytls inbound requires TLS".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let config =
+                    anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                Arc::new(anovex_protocol::inbound::anytls::AnyTlsInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    opts.password.clone(),
+                    acceptor,
+                    Duration::from_secs(10),
+                ))
+            }
+            InboundKind::Tun(_) => return Err(BuildError::Unsupported(
+                "tun inbound needs CAP_NET_ADMIN and a TUN device; not implemented on this host"
+                    .into(),
+            )),
+        };
+        inbound_tags.push(inbound.tag.clone());
+        inbounds.push(object);
+    }
+
+    Ok(Built {
+        dns,
+        dns_server,
+        probe,
+        router,
+        inbounds,
+        inbound_context,
+        inbound_tags,
+        outbound_tags,
+        counters,
+        urltest_refresh,
+    })
+}
+
+type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
+
+fn build_dns(
+    opts: &DnsOptions,
+    rule_sets: Arc<RuleSetTable>,
+    counters: Arc<Counters>,
+) -> Result<DnsBuild, BuildError> {
+    if opts.servers.is_empty() && opts.rules.is_empty() {
+        return Ok((None, None));
+    }
+    let timeout = opts
+        .timeout
+        .map(|v| v.get())
+        .unwrap_or_else(|| Duration::from_secs(5));
+
+    let mut hosts = Hosts::new();
+    let mut fakeip = None;
+    for server in &opts.servers {
+        match transport_type(server).as_str() {
+            "hosts" => {
+                if let Some(predefined) = &server.predefined {
+                    for (domain, ips) in predefined {
+                        let parsed: Vec<std::net::IpAddr> =
+                            ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+                        hosts.insert(domain, parsed);
+                    }
+                }
+            }
+            "fakeip" => {
+                fakeip = Some(
+                    FakeIpPool::new(server.inet4_range.as_deref(), server.inet6_range.as_deref())
+                        .map_err(BuildError::Dns)?,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+    for server in &opts.servers {
+        let kind = transport_type(server);
+        if matches!(kind.as_str(), "hosts" | "fakeip") {
+            continue;
+        }
+        let exchange = build_exchange(server, &kind, timeout, counters.clone())?;
+        transports.insert(server.tag.clone(), exchange);
+    }
+
+    // Groups sit on top of the individual transports: they race members concurrently and keep
+    // their own cache, so a rule can target a group tag exactly like a single upstream.
+    for group in &opts.groups {
+        let members: Vec<Arc<dyn Exchange>> = group
+            .servers
+            .iter()
+            .filter_map(|tag| transports.get(tag).cloned())
+            .collect();
+        if members.is_empty() {
+            return Err(BuildError::Config(format!(
+                "dns group `{}` has no usable members",
+                group.tag
+            )));
+        }
+        let capacity = group.cache_capacity.unwrap_or(1024).max(1) as usize;
+        let cache = DnsCache::new(capacity, 10, 3600);
+        transports.insert(
+            group.tag.clone(),
+            GroupExchange::new(group.tag.clone(), members, cache, timeout),
+        );
+    }
+
+    let rules = compile_dns_rules(&opts.rules, &rule_sets).map_err(BuildError::Dns)?;
+    let strategy = opts
+        .strategy
+        .as_deref()
+        .and_then(Strategy::parse)
+        .unwrap_or(Strategy::PreferIpv4);
+    let default = opts
+        .final_server
+        .clone()
+        .or_else(|| opts.servers.first().map(|s| s.tag.clone()));
+
+    let router = DnsRouter::new(
+        rules,
+        default,
+        transports,
+        fakeip,
+        Arc::new(hosts),
+        strategy,
+        rule_sets,
+    );
+    let cache = if opts.disable_cache {
+        None
+    } else {
+        let capacity = opts.cache_capacity.unwrap_or(4096) as usize;
+        Some(DnsCache::new(capacity, 10, 3600))
+    };
+    let engine = DnsEngine::new(DnsEngineConfig {
+        router: Arc::new(router),
+        cache,
+        timeout,
+        retries: 2,
+        counters,
+    });
+
+    let dns_server = match opts.listen_port {
+        Some(port) => {
+            let listen = opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into());
+            let ip: std::net::IpAddr = listen
+                .parse()
+                .map_err(|_| BuildError::Config("dns.listen must be an IP address".into()))?;
+            let addr = SocksAddr::new_ip(ip, port);
+            let config = DnsServerConfig {
+                listen: addr,
+                inbound_tag: "dns-in".into(),
+                udp: opts.udp,
+                tcp: opts.tcp,
+                ..Default::default()
+            };
+            let acceptor = match &opts.tls {
+                Some(tls) if tls.enabled => {
+                    let cert_pem =
+                        read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                    let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                    let alpn = tls.alpn.clone().unwrap_or_default();
+                    let cfg =
+                        anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
+                    Some(tokio_rustls::TlsAcceptor::from(cfg))
+                }
+                _ => None,
+            };
+            Some(match acceptor {
+                Some(acceptor) => DnsServer::with_tls(Arc::clone(&engine), config, acceptor),
+                None => DnsServer::new(Arc::clone(&engine), config),
+            })
+        }
+        None => None,
+    };
+
+    Ok((Some(engine), dns_server))
+}
+
+/// Reads a PEM either from a file path or from inline text (sing-box accepts both).
+fn read_pem(path: Option<&str>, inline: Option<&[String]>) -> Result<String, BuildError> {
+    if let Some(path) = path {
+        return std::fs::read_to_string(path)
+            .map_err(|e| BuildError::Io(std::io::Error::other(format!("read {path}: {e}"))));
+    }
+    if let Some(lines) = inline {
+        return Ok(lines.join("\n"));
+    }
+    Err(BuildError::Config(
+        "missing certificate/key material".into(),
+    ))
+}
+
+fn transport_type(server: &DnsServerOption) -> String {
+    if let Some(kind) = &server.server_type {
+        return kind.to_ascii_lowercase();
+    }
+    let address = server
+        .server
+        .clone()
+        .or_else(|| server.address.clone())
+        .unwrap_or_default();
+    if address.starts_with("https://") {
+        "https".into()
+    } else if address.starts_with("tls://") {
+        "tls".into()
+    } else if address.starts_with("tcp://") {
+        "tcp".into()
+    } else if address.starts_with("quic://") {
+        "quic".into()
+    } else if address.starts_with("h3://") {
+        "h3".into()
+    } else {
+        "udp".into()
+    }
+}
+
+fn server_addr(server: &DnsServerOption, default_port: u16) -> Result<(String, u16), BuildError> {
+    let raw = server
+        .server
+        .clone()
+        .or_else(|| server.address.clone())
+        .ok_or_else(|| BuildError::Dns(format!("dns server `{}` has no address", server.tag)))?;
+    let raw = raw
+        .trim_start_matches("https://")
+        .trim_start_matches("tls://")
+        .trim_start_matches("tcp://")
+        .trim_start_matches("udp://");
+    let without_path = raw.split('/').next().unwrap_or(raw);
+    let port = server.server_port.unwrap_or(default_port);
+    let (host, embedded_port) = split_host_port(without_path, port)?;
+    Ok((host, embedded_port))
+}
+
+fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16), BuildError> {
+    if let Some(rest) = input.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| BuildError::Dns(format!("invalid IPv6 address `{input}`")))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        return Ok((host.to_string(), port));
+    }
+    if input.matches(':').count() == 1 {
+        let (host, port) = input.rsplit_once(':').unwrap();
+        if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
+            return Ok((
+                host.to_string(),
+                port.parse()
+                    .map_err(|_| BuildError::Dns("bad port".into()))?,
+            ));
+        }
+    }
+    Ok((input.to_string(), default_port))
+}
+
+fn build_exchange(
+    server: &DnsServerOption,
+    kind: &str,
+    timeout: Duration,
+    _counters: Arc<Counters>,
+) -> Result<Arc<dyn Exchange>, BuildError> {
+    if server.detour.is_some() && kind == "udp" {
+        return Err(BuildError::Unsupported(format!(
+            "dns server `{}` uses udp with detour `{}`; UDP over proxy (UOT) is not implemented yet",
+            server.tag,
+            server.detour.clone().unwrap_or_default()
+        )));
+    }
+    if server.detour.is_some() && kind != "https" {
+        return Err(BuildError::Unsupported(format!(
+            "dns server `{}`: detour is only supported for https transport today",
+            server.tag
+        )));
+    }
+    let dialer = DirectDialer::new("dns-direct", timeout);
+    match kind {
+        "udp" => {
+            let (host, port) = server_addr(server, 53)?;
+            let addr = parse_host_addr(&host, port);
+            Ok(Arc::new(UdpTransport::new(
+                server.tag.clone(),
+                addr,
+                dialer,
+                timeout,
+                None,
+            )))
+        }
+        "tcp" => {
+            let (host, port) = server_addr(server, 53)?;
+            Ok(Arc::new(StreamTransport::tcp(
+                server.tag.clone(),
+                parse_host_addr(&host, port),
+                dialer,
+                timeout,
+            )))
+        }
+        "tls" => {
+            let (host, port) = server_addr(server, 853)?;
+            let config = anovex_dns::tls_client::client_config(&Default::default())
+                .map_err(|e| BuildError::Dns(e.to_string()))?;
+            Ok(Arc::new(StreamTransport::tls(
+                server.tag.clone(),
+                parse_host_addr(&host, port),
+                dialer,
+                timeout,
+                config,
+                host,
+            )))
+        }
+        "https" => {
+            let (host, port) = server_addr(server, 443)?;
+            let url = match &server.server {
+                Some(s) if s.starts_with("https://") => s.clone(),
+                _ => {
+                    let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                    format!("https://{host}:{port}{path}")
+                }
+            };
+            Ok(Arc::new(
+                HttpsTransport::new(
+                    server.tag.clone(),
+                    url,
+                    timeout,
+                    false,
+                    server.method.as_deref(),
+                    server.headers.clone(),
+                )
+                .map_err(|e| BuildError::Dns(e.to_string()))?,
+            ))
+        }
+        "quic" => {
+            let (host, port) = server_addr(server, 853)?;
+            let tls = server.tls.as_ref();
+            let insecure = tls
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let server_name = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&host)
+                .to_string();
+            Ok(Arc::new(
+                QuicTransport::new(
+                    server.tag.clone(),
+                    parse_host_addr(&host, port),
+                    server_name,
+                    timeout,
+                    insecure,
+                    None,
+                )
+                .map_err(|e| BuildError::Dns(e.to_string()))?,
+            ))
+        }
+        "h3" => Err(BuildError::Unsupported(format!(
+            "dns transport `h3` (DNS over HTTP/3) is not implemented yet (server `{}`)",
+            server.tag
+        ))),
+        "local" | "dhcp" | "mdns" => Err(BuildError::Unsupported(format!(
+            "dns transport `{kind}` is platform specific and not implemented yet (server `{})",
+            server.tag
+        ))),
+        other => Err(BuildError::Unsupported(format!(
+            "unknown dns transport `{other}`"
+        ))),
+    }
+}
+
+fn parse_host_addr(host: &str, port: u16) -> SocksAddr {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => SocksAddr::new_ip(ip, port),
+        Err(_) => SocksAddr::new_domain(host, port),
+    }
+}
+
+fn build_probe(config: &Config, counters: Arc<Counters>) -> Result<Arc<ProbeEngine>, BuildError> {
+    let testing = &config.testing;
+    let probe_config = ProbeConfig {
+        concurrency: testing.parallelism.max(1),
+        timeout: testing.timeout.get(),
+        samples: 1,
+        sample_interval: Duration::from_millis(100),
+        history_capacity: 512,
+        max_body_bytes: 64 * 1024,
+        retries: 1,
+    };
+    let engine = ProbeEngine::new(probe_config).map_err(|e| BuildError::Probe(e.to_string()))?;
+    let _ = counters;
+    Ok(engine)
+}
+
+type RouteBuild = (Vec<Arc<dyn Outbound>>, Arc<Router>, Vec<String>);
+
+fn build_route(
+    config: &Config,
+    rule_sets: Arc<RuleSetTable>,
+    probe: &Arc<ProbeEngine>,
+    urltest_refresh: &mut Option<Arc<RefreshHandle>>,
+) -> Result<RouteBuild, BuildError> {
+    let registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let mut simple: Vec<Arc<dyn Outbound>> = Vec::new();
+    let mut all: Vec<Arc<dyn Outbound>> = Vec::new();
+    let mut tags = Vec::new();
+
+    // Pass 1: non-group outbounds.
+    for outbound in &config.outbounds {
+        let object: Arc<dyn Outbound> = match &outbound.kind {
+            OutboundKind::Direct(opts) => Arc::new(
+                DirectOutbound::new(outbound.tag.clone(), None)
+                    .with_override(opts.override_address.clone(), opts.override_port)
+                    .with_bind_interface(opts.bind_interface.clone()),
+            ),
+            OutboundKind::Block => Arc::new(BlockOutbound::new(outbound.tag.clone())),
+            OutboundKind::Socks(opts) => {
+                let port = opts.server_port.unwrap_or(1080);
+                Arc::new(Socks5Outbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    None,
+                    opts.username.clone(),
+                    opts.password.clone(),
+                ))
+            }
+            OutboundKind::Http(opts) => {
+                let port = opts.server_port.unwrap_or(8080);
+                Arc::new(HttpOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    opts.username.clone(),
+                    opts.password.clone(),
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::Shadowsocks(opts) => {
+                use anovex_protocol::shadow::{ShadowsocksOutbound, SsMethod};
+                let method = SsMethod::parse(&opts.method).ok_or_else(|| {
+                    BuildError::Config(format!(
+                        "outbound `{}`: unsupported shadowsocks method `{}`",
+                        outbound.tag, opts.method
+                    ))
+                })?;
+                let port = opts.server_port.unwrap_or(8388);
+                Arc::new(ShadowsocksOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    &opts.password,
+                    method,
+                ))
+            }
+            OutboundKind::Trojan(opts) => {
+                let tls = opts.tls.as_ref();
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                let trojan = anovex_protocol::trojan::TrojanOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    opts.password.clone(),
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                );
+                Arc::new(match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => trojan.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => trojan.with_http(h),
+                    Some(HttpTransport::Grpc(g)) => trojan.with_grpc(g),
+                    None => trojan,
+                })
+            }
+            OutboundKind::Vless(opts) => {
+                let uuid = anovex_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
+                    BuildError::Config(format!("outbound `{}` vless uuid: {e}", outbound.tag))
+                })?;
+                let tls = opts.tls.as_ref();
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                let vless = anovex_protocol::vless::VlessOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    uuid,
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                    opts.flow.as_deref(),
+                )
+                .map_err(BuildError::Unsupported)?;
+                let vless = match http_transport(opts.transport.as_ref()) {
+                    Some(HttpTransport::Ws(ws)) => vless.with_ws(ws),
+                    Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => vless.with_http(h),
+                    Some(HttpTransport::Grpc(g)) => vless.with_grpc(g),
+                    None => vless,
+                };
+                Arc::new(vless)
+            }
+            OutboundKind::Vmess(opts) => {
+                let uuid = anovex_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
+                    BuildError::Config(format!("outbound `{}` vmess uuid: {e}", outbound.tag))
+                })?;
+                let tls = opts.tls.as_ref();
+                let tls_enabled = tls.map(|t| t.enabled).unwrap_or(false);
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let port = opts.server_port.unwrap_or(443);
+                Arc::new(anovex_protocol::vmess::VmessOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    uuid,
+                    tls_enabled,
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::Naive(opts) => {
+                let tls = opts.tls.as_ref();
+                if !tls.map(|t| t.enabled).unwrap_or(false) {
+                    return Err(BuildError::Config(format!(
+                        "outbound `{}`: naive requires TLS",
+                        outbound.tag
+                    )));
+                }
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                Arc::new(anovex_protocol::naive::NaiveOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                    opts.username.clone(),
+                    opts.password.clone(),
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::AnyTls(opts) => {
+                let tls = opts.tls.as_ref();
+                if !tls.map(|t| t.enabled).unwrap_or(false) {
+                    return Err(BuildError::Config(format!(
+                        "outbound `{}`: anytls requires TLS",
+                        outbound.tag
+                    )));
+                }
+                let server_name = tls.and_then(|t| t.server_name.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                Arc::new(anovex_protocol::anytls::AnyTlsOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                    opts.password.clone(),
+                    server_name,
+                    insecure,
+                    alpn,
+                    Duration::from_secs(10),
+                ))
+            }
+            OutboundKind::Selector(_)
+            | OutboundKind::UrlTest(_)
+            | OutboundKind::Fallback(_)
+            | OutboundKind::LoadBalance(_) => continue,
+        };
+        registry
+            .write()
+            .insert(outbound.tag.clone(), Arc::clone(&object));
+        tags.push(outbound.tag.clone());
+        simple.push(Arc::clone(&object));
+    }
+
+    // Pass 2: groups see all simple members through the registry.
+    let mut refresh: Option<Arc<RefreshHandle>> = None;
+    for outbound in &config.outbounds {
+        let object: Arc<dyn Outbound> = match &outbound.kind {
+            OutboundKind::Selector(opts) => {
+                let default = opts
+                    .default
+                    .clone()
+                    .or_else(|| opts.outbounds.first().cloned())
+                    .ok_or_else(|| {
+                        BuildError::Config(format!("selector `{}` has no outbounds", outbound.tag))
+                    })?;
+                Arc::new(SelectorGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    default,
+                ))
+            }
+            OutboundKind::Fallback(opts) => {
+                let default = opts
+                    .default
+                    .clone()
+                    .or_else(|| opts.outbounds.first().cloned())
+                    .ok_or_else(|| {
+                        BuildError::Config(format!("fallback `{}` has no outbounds", outbound.tag))
+                    })?;
+                Arc::new(SelectorGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    default,
+                ))
+            }
+            OutboundKind::LoadBalance(opts) => Arc::new(LoadBalanceGroup::new(
+                outbound.tag.clone(),
+                registry.clone(),
+                opts.outbounds.clone(),
+            )),
+            OutboundKind::UrlTest(opts) => {
+                let group = Arc::new(UrlTestGroup::new(
+                    outbound.tag.clone(),
+                    registry.clone(),
+                    opts.outbounds.clone(),
+                    Arc::clone(probe),
+                    opts.tolerance.unwrap_or(50) as f64,
+                ));
+                let period = opts
+                    .interval
+                    .map(|v| v.get())
+                    .unwrap_or_else(|| Duration::from_secs(60));
+                refresh = Some(Arc::new(RefreshHandle {
+                    group: Arc::clone(&group),
+                    period,
+                }));
+                group
+            }
+            _ => continue,
+        };
+        registry
+            .write()
+            .insert(outbound.tag.clone(), Arc::clone(&object));
+        tags.push(outbound.tag.clone());
+        all.push(object);
+    }
+
+    let default_outbound = config
+        .route
+        .final_outbound
+        .clone()
+        .or_else(|| tags.first().cloned());
+
+    let mut builder = RouterBuilder::new(rule_sets).rules(config.route.rules.clone());
+    if let Some(tag) = default_outbound {
+        builder = builder.default_outbound(tag);
+    }
+    for outbound in simple.into_iter().chain(all) {
+        builder = builder.add_outbound(outbound);
+    }
+    let router = Arc::new(
+        builder
+            .build()
+            .map_err(|e| BuildError::Route(e.to_string()))?,
+    );
+    *urltest_refresh = refresh;
+    Ok((Vec::new(), router, tags))
+}

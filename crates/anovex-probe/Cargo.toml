@@ -1,0 +1,29 @@
+[package]
+name = "anovex-probe"
+description = "Native async network testing engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anovex-common.workspace = true
+anovex-match.workspace = true
+anovex-option.workspace = true
+anovex-dns.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+reqwest.workspace = true
+libc.workspace = true
+url.workspace = true
+socket2.workspace = true
+parking_lot.workspace = true

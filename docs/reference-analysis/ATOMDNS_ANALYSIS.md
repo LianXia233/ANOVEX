@@ -11,7 +11,7 @@
 | 代码规模 | Rust 源文件 206 个；另有 19 个 Go 遗留文件 |
 | 配置 | YAML（MosDNS `sequence` / 插件语义），本项目保持 TOML 主配置 |
 
-**许可证结论**：AtomDNS 为 GPL-3.0，rustbox 亦为 GPL-3.0-or-later，方向兼容。但 rustbox 当前全部为独立重写，**不复制 AtomDNS 源码**；若后续直接移植具体算法，必须在该文件登记来源与版权，并保留声明（见 `docs/LICENSE_NOTES.md`）。
+**许可证结论**：AtomDNS 为 GPL-3.0，anovex 亦为 GPL-3.0-or-later，方向兼容。但 anovex 当前全部为独立重写，**不复制 AtomDNS 源码**；若后续直接移植具体算法，必须在该文件登记来源与版权，并保留声明（见 `docs/LICENSE_NOTES.md`）。
 
 ## 2. Crate 结构（workspace 拆分）
 
@@ -24,11 +24,11 @@
 | `sequence-core` | 插件序列执行 | `engine`、`program`、`state`、`shared_str` |
 | `native-host` | 宿主/运维 | `cache`、`cache_dump`、`cache_placement`、`capture`、`api`、`assembly`、`bind`、`compile_thread`、`cli` |
 
-对照 rustbox：`rbx-dns` 承担 `dns-core` + `upstream-core` + `cache-core`；`rbx-match` 承担 `matcher-core`（已有 `srs` 之外的文本/域名/IP 匹配）；`rbx-runtime` 承担 `sequence-core` 的装配职责；`rbx-api` 对应 `native-host/api`。
+对照 anovex：`anovex-dns` 承担 `dns-core` + `upstream-core` + `cache-core`；`anovex-match` 承担 `matcher-core`（已有 `srs` 之外的文本/域名/IP 匹配）；`anovex-runtime` 承担 `sequence-core` 的装配职责；`anovex-api` 对应 `native-host/api`。
 
 ## 3. 功能对照与差距（以 AtomDNS 为 DNS 基准）
 
-| AtomDNS 能力 | rustbox 现状 | 差距 / 处理 |
+| AtomDNS 能力 | anovex 现状 | 差距 / 处理 |
 | --- | --- | --- |
 | 多实例缓存（按分流组独立缓存） | 单缓存实例（`DnsCache`），`cache_capacity` 可配 | 需按上游/组实例化缓存并挂到路由目标 |
 | 乐观缓存（过期先答再刷新） | **已实现** `DnsCache::get_optimistic` + 引擎后台刷新（本会话） | 窗口固定 300s，后续配置化 |
@@ -42,26 +42,26 @@
 | 按客户端分流 | 规则上下文有 `source`（IP），未做客户端→组映射 | P2 |
 | 专属分流组（组绑定上游+独立缓存） | 规则只指定单 server | P1：路由目标扩为 `Group(tag)` |
 | 规则订阅多格式（SRS / MRS / geosite dat / Clash YAML） | 仅文本规则集（`srs` 类型未解析） | P1：SRS 二进制 + geosite dat |
-| 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL） | 无 | P2：`rbx-dns` 学习表 + 查询前置判断 |
+| 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL） | 无 | P2：`anovex-dns` 学习表 + 查询前置判断 |
 | AdGuard / Hosts / DDNS / 重定向插件语义 | Hosts 已有；其余无 | P2，按 `sequence` 语义逐项实现 |
-| WebUI（插件配置、日志、排名） | 无 UI；`rbx-api` 为空壳 | 长期：先 REST/WS，其后可选最小 UI |
+| WebUI（插件配置、日志、排名） | 无 UI；`anovex-api` 为空壳 | 长期：先 REST/WS，其后可选最小 UI |
 
 ## 4. 本会话已落地的 DNS 增强（真实代码）
 
-1. `crates/rbx-dns/src/audit.rs`：`AuditLog` 有界环形缓冲（默认 4096），记录 `name/qtype/upstream/rcode/latency/cache_hit/stale/failure`；按上游聚合 `UpstreamStat`（含 `avg_latency_ms`、`success_ratio`、`cache_hits`）；`cache_hit_ratio()`、`recent(limit)`、`upstream_stats()`。
+1. `crates/anovex-dns/src/audit.rs`：`AuditLog` 有界环形缓冲（默认 4096），记录 `name/qtype/upstream/rcode/latency/cache_hit/stale/failure`；按上游聚合 `UpstreamStat`（含 `avg_latency_ms`、`success_ratio`、`cache_hits`）；`cache_hit_ratio()`、`recent(limit)`、`upstream_stats()`。
 2. `DnsCache::get_optimistic(key, window)`：新鲜返回 `stale=false`；过期但在窗口内返回 `stale=true`（TTL 置 1）；超窗即淘汰。
 3. `DnsEngine`：命中乐观缓存即刻应答，`stale` 时后台 `tokio::spawn` 刷新（单飞去重仍由 `coalesced` 保证）；每次查询写入审计；`audit_recent`/`upstream_stats`/`spawn_prewarm` 对外暴露。
-4. 测试：+4（审计环形与聚合 2 项、乐观缓存新鲜/过期 2 项），`rbx-dns` 共 25 项通过。
+4. 测试：+4（审计环形与聚合 2 项、乐观缓存新鲜/过期 2 项），`anovex-dns` 共 25 项通过。
 
 ## 5. 后续实现顺序（DNS 方向）
 
 1. 路由目标扩展 `Group(tag)`：组 = 上游集合 + 独立缓存 + 策略，组内并发查询与择优。
 2. TCP/DoH 上游连接复用（keep-alive 池 + 空闲超时），减少握手开销。
-3. SRS（sing-box 二进制规则集）解析接入 `rbx-match`，与文本规则共用 `RuleSetTable`。
+3. SRS（sing-box 二进制规则集）解析接入 `anovex-match`，与文本规则共用 `RuleSetTable`。
 4. 缓存落盘与启动恢复（原子写入 + 校验，损坏即丢弃不阻塞启动）。
 5. requery 配置化（`[dns.prewarm] domains/interval`）并接入 runtime 生命周期。
 6. ECS 与按客户端分流：`DnsQueryMeta` 增 `client_subnet`，规则支持 `client_ip` 匹配。
-7. 查询审计接入 `rbx-api`（`GET /dns/queries`、`GET /dns/upstreams`），脱敏处理客户端 IP。
+7. 查询审计接入 `anovex-api`（`GET /dns/queries`、`GET /dns/upstreams`），脱敏处理客户端 IP。
 
 ## 6. 明确不做的事
 

@@ -7,17 +7,17 @@
 
 | 功能 | sing-box 参考 | Rust 位置 | 实现 | 测试 | 兼容 | 备注 |
 |---|---|---|---|---|---|---|
-| 配置解析/校验 | option/*, common/json | crates/rbx-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
-| 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`RBX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
+| 配置解析/校验 | option/*, common/json | crates/anovex-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
+| 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`ANOVEX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
 | 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff + recovery reload) | 部分 | ReloadConfig 恢复动作真实读取/校验/差异/软应用；需重启的变更诚实报错 |
-| 规则集 inline/local/remote | option/rule_set + rule/rule_set | rbx-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline) | 部分 | 缺 SRS binary |
+| 规则集 inline/local/remote | option/rule_set + rule/rule_set | anovex-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline) | 部分 | 缺 SRS binary |
 | 规则集 binary(SRS) | rule/rule_set/binary | — | NOT_SUPPORTED | — | — | 需二进制格式解析，P2 |
 
 ## DNS
 
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 | 备注 |
 |---|---|---|---|---|---|
-| 报文编解码 | dns/message | rbx-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、扩展 rcode |
+| 报文编解码 | dns/message | anovex-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、扩展 rcode |
 | DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
 | UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |
@@ -31,7 +31,7 @@
 | DNS 规则路由 | dns/router | router.rs | IMPLEMENTED | TESTED | 首条匹配 |
 | DNS 故障切换/健康 | dns/router + 自研 | engine.rs | IMPLEMENTED | TESTED | 3 次失败 5s 冷却 |
 | 内置 DNS 服务端 | dns/server + dns/doh | server.rs, doh.rs | IMPLEMENTED | TESTED（UDP/TCP/DoT/DoH） |
-| DNS 接管（系统 DNS/防火墙） | daemon/platform | — | PLANNED | — | rbx-platform |
+| DNS 接管（系统 DNS/防火墙） | daemon/platform | — | PLANNED | — | anovex-platform |
 
 ## 协议
 
@@ -39,39 +39,39 @@
 
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 |
 |---|---|---|---|---|
-| SOCKS5 入站（CONNECT + UDP ASSOCIATE） | protocol/socks | rbx-protocol/inbound/socks.rs | IMPLEMENTED | TESTED（e2e 隧道 + 链路） |
-| HTTP 入站（CONNECT + absolute-form） | protocol/http | rbx-protocol/inbound/http.rs | IMPLEMENTED | TESTED（e2e） |
-| mixed 入站（首字节分流） | protocol/mixed | rbx-protocol/inbound/mixed.rs | IMPLEMENTED | TESTED（e2e 双协议） |
-| direct 入站（固定目标转发） | protocol/direct | rbx-protocol/inbound/direct.rs | IMPLEMENTED | 未集成测试 |
-| direct 出站（TCP/UDP） | outbound/direct | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED |
-| block 出站 | outbound/block | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
-| SOCKS5 出站 | outbound/socks | rbx-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
-| HTTP CONNECT 出站 | outbound/http | rbx-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
-| shadowsocks（AEAD） | protocol/shadow.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
-| trojan（TLS） | protocol/trojan.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
-| vless（TLS，vision 显式拒绝） | protocol/vless.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
-| vmess（AEAD，alter_id=0） | protocol/vmess.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| SOCKS5 入站（CONNECT + UDP ASSOCIATE） | protocol/socks | anovex-protocol/inbound/socks.rs | IMPLEMENTED | TESTED（e2e 隧道 + 链路） |
+| HTTP 入站（CONNECT + absolute-form） | protocol/http | anovex-protocol/inbound/http.rs | IMPLEMENTED | TESTED（e2e） |
+| mixed 入站（首字节分流） | protocol/mixed | anovex-protocol/inbound/mixed.rs | IMPLEMENTED | TESTED（e2e 双协议） |
+| direct 入站（固定目标转发） | protocol/direct | anovex-protocol/inbound/direct.rs | IMPLEMENTED | 未集成测试 |
+| direct 出站（TCP/UDP） | outbound/direct | anovex-protocol/outbound.rs | IMPLEMENTED | TESTED |
+| block 出站 | outbound/block | anovex-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
+| SOCKS5 出站 | outbound/socks | anovex-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
+| HTTP CONNECT 出站 | outbound/http | anovex-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
+| shadowsocks（AEAD） | protocol/shadow.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| trojan（TLS） | protocol/trojan.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
+| vless（TLS，vision 显式拒绝） | protocol/vless.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
+| vmess（AEAD，alter_id=0） | protocol/vmess.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
 | 传输：WebSocket(RFC6455) | transport/v2raywebsocket | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP Upgrade | transport/v2rayhttpupgrade | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：gRPC(Hunk over h2) | transport/v2raygrpc | grpc.rs | IMPLEMENTED | TESTED（lib + VLESS/Trojan e2e） |
 | 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流；quinn 栈已引入（用于 DoQ），代理 quic 传输未实现 |
-| naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| anytls（TLS + 多路复用） | protocol/anytls.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
 
 ## 路由/代理组
 
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 |
 |---|---|---|---|---|
-| 域名/IP/端口匹配 | route/rule + common | rbx-match | IMPLEMENTED | TESTED |
-| 进程/用户匹配（Linux /proc） | route/rule + platform/process | rbx-platform/src/process.rs | IMPLEMENTED | TESTED（真实 /proc 反查 + user_id 规则 e2e） | find_process 开关；socket inode→pid→comm/exe/uid；TCP/UDP 路由注入；接口/网络类型匹配仍 PLANNED |
+| 域名/IP/端口匹配 | route/rule + common | anovex-match | IMPLEMENTED | TESTED |
+| 进程/用户匹配（Linux /proc） | route/rule + platform/process | anovex-platform/src/process.rs | IMPLEMENTED | TESTED（真实 /proc 反查 + user_id 规则 e2e） | find_process 开关；socket inode→pid→comm/exe/uid；TCP/UDP 路由注入；接口/网络类型匹配仍 PLANNED |
 | GeoIP/GeoSite | route/geoip,geosite | — | PLANNED | — |
-| 路由引擎（rule→outbound + 默认出站） | route/router | rbx-route/router.rs | IMPLEMENTED | TESTED（e2e） |
-| selector（手动切换） | outbound/selector | rbx-route/group.rs | IMPLEMENTED | 单元级 |
-| urltest（延迟选路） | outbound/urltest | rbx-route/group.rs | IMPLEMENTED（按端点延迟） | 未测试切换行为 |
-| loadbalance（轮询） | outbound/loadbalance | rbx-route/group.rs | IMPLEMENTED | 未测试 |
-| fallback | outbound/fallback | rbx-route/group.rs（复用 selector） | IMPLEMENTED（仅手动） | — |
+| 路由引擎（rule→outbound + 默认出站） | route/router | anovex-route/router.rs | IMPLEMENTED | TESTED（e2e） |
+| selector（手动切换） | outbound/selector | anovex-route/group.rs | IMPLEMENTED | 单元级 |
+| urltest（延迟选路） | outbound/urltest | anovex-route/group.rs | IMPLEMENTED（按端点延迟） | 未测试切换行为 |
+| loadbalance（轮询） | outbound/loadbalance | anovex-route/group.rs | IMPLEMENTED | 未测试 |
+| fallback | outbound/fallback | anovex-route/group.rs（复用 selector） | IMPLEMENTED（仅手动） | — |
 
 ## 探针 / 恢复 / 平台 / API
 
@@ -81,7 +81,7 @@
 | Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
 | 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）依赖未实现的 TUN 数据面，诚实失败 |
 | TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
-| DNS 接管 CLI | 自研 | `rustbox takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
+| DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
-| REST API（status/dns resolve/purge/audit） | rbx-api | rbx-api | IMPLEMENTED | TESTED（1 项集成） |
+| REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

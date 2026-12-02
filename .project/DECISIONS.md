@@ -7,13 +7,13 @@
 - 影响：编译并行度提升；跨 crate 接口需要稳定
 - 允许变更：是，条件是新 crate 能消除真实循环依赖
 
-## D-0002 匹配与规则集独立为 rbx-match（2026-12-02）
+## D-0002 匹配与规则集独立为 anovex-match（2026-12-02）
 - 背景：若 route 拥有匹配器，则 dns→route→protocol→dns 形成环
-- 方案：domain/ip/port/rule/ruleset 下沉到 rbx-match，dns 与 route 共用
+- 方案：domain/ip/port/rule/ruleset 下沉到 anovex-match，dns 与 route 共用
 - 影响：DNS 规则与路由规则共享编译产物，行为一致
 - 允许变更：否（除非出现更底层的共享层重构）
 
-## D-0003 拨号抽象为 rbx-common::dial::Dialer（2026-12-02）
+## D-0003 拨号抽象为 anovex-common::dial::Dialer（2026-12-02）
 - 背景：DNS 传输需要经代理出站拨号，而出站在 protocol crate
 - 方案：trait Dialer + DirectDialer 默认实现，protocol 实现 ProxyDialer 后注入
 - 影响：避免 dns↔protocol 直接依赖；测试可注入 fake dialer

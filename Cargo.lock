@@ -53,6 +53,272 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "anovex-api"
+version = "0.1.0"
+dependencies = [
+ "anovex-dns",
+ "anovex-option",
+ "axum",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "anovex-cli"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "anovex-dns",
+ "anovex-option",
+ "anovex-platform",
+ "anovex-probe",
+ "anovex-protocol",
+ "anovex-recovery",
+ "anovex-route",
+ "anovex-runtime",
+ "anyhow",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "anovex-common"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "libc",
+ "parking_lot",
+ "serde",
+ "socket2 0.5.10",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "anovex-dns"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "anovex-match",
+ "anovex-option",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "ipnet",
+ "lru",
+ "parking_lot",
+ "quinn",
+ "rand 0.8.8",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "anovex-match"
+version = "0.1.0"
+dependencies = [
+ "anovex-option",
+ "ipnet",
+ "parking_lot",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "anovex-option"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "anovex-platform"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "anovex-probe"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "anovex-dns",
+ "anovex-match",
+ "anovex-option",
+ "async-trait",
+ "futures",
+ "libc",
+ "parking_lot",
+ "rand 0.8.8",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "anovex-protocol"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "anovex-common",
+ "anovex-dns",
+ "anovex-match",
+ "anovex-option",
+ "anovex-platform",
+ "anovex-route",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chacha20poly1305",
+ "ctr",
+ "futures",
+ "h2",
+ "hmac",
+ "http",
+ "ipnet",
+ "md-5",
+ "rand 0.8.8",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "socket2 0.5.10",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "anovex-recovery"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "async-trait",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "anovex-route"
+version = "0.1.0"
+dependencies = [
+ "anovex-common",
+ "anovex-dns",
+ "anovex-match",
+ "anovex-option",
+ "anovex-probe",
+ "async-trait",
+ "ipnet",
+ "parking_lot",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "anovex-runtime"
+version = "0.1.0"
+dependencies = [
+ "anovex-api",
+ "anovex-common",
+ "anovex-dns",
+ "anovex-match",
+ "anovex-option",
+ "anovex-platform",
+ "anovex-probe",
+ "anovex-protocol",
+ "anovex-recovery",
+ "anovex-route",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "parking_lot",
+ "quinn",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1348,272 +1614,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rbx-api"
-version = "0.1.0"
-dependencies = [
- "axum",
- "rbx-dns",
- "rbx-option",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "rbx-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "libc",
- "rbx-common",
- "rbx-dns",
- "rbx-option",
- "rbx-platform",
- "rbx-probe",
- "rbx-protocol",
- "rbx-recovery",
- "rbx-route",
- "rbx-runtime",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rbx-common"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "libc",
- "parking_lot",
- "serde",
- "socket2 0.5.10",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rbx-dns"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "futures",
- "ipnet",
- "lru",
- "parking_lot",
- "quinn",
- "rand 0.8.8",
- "rbx-common",
- "rbx-match",
- "rbx-option",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "rbx-match"
-version = "0.1.0"
-dependencies = [
- "ipnet",
- "parking_lot",
- "rbx-option",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rbx-option"
-version = "0.1.0"
-dependencies = [
- "ipnet",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "rbx-platform"
-version = "0.1.0"
-dependencies = [
- "libc",
- "parking_lot",
- "rbx-common",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rbx-probe"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "libc",
- "parking_lot",
- "rand 0.8.8",
- "rbx-common",
- "rbx-dns",
- "rbx-match",
- "rbx-option",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "rbx-protocol"
-version = "0.1.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chacha20poly1305",
- "ctr",
- "futures",
- "h2",
- "hmac",
- "http",
- "ipnet",
- "md-5",
- "rand 0.8.8",
- "rbx-common",
- "rbx-dns",
- "rbx-match",
- "rbx-option",
- "rbx-platform",
- "rbx-route",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "socket2 0.5.10",
- "subtle",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "uuid",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "rbx-recovery"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "parking_lot",
- "rand 0.8.8",
- "rbx-common",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "rbx-route"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "ipnet",
- "parking_lot",
- "rbx-common",
- "rbx-dns",
- "rbx-match",
- "rbx-option",
- "rbx-probe",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "rbx-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures",
- "parking_lot",
- "quinn",
- "rbx-api",
- "rbx-common",
- "rbx-dns",
- "rbx-match",
- "rbx-option",
- "rbx-platform",
- "rbx-probe",
- "rbx-protocol",
- "rbx-recovery",
- "rbx-route",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

@@ -1,0 +1,16 @@
+[package]
+name = "anovex-common"
+description = "Shared primitives for anovex: addresses, constants, buffering, statistics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+async-trait.workspace = true
+socket2.workspace = true
+libc.workspace = true

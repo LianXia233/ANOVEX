@@ -1,0 +1,493 @@
+//! Top-level configuration object and typed parsing pipeline.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
+
+use crate::dns::DnsOptions;
+use crate::duration::DurationValue;
+use crate::inbound::Inbound;
+use crate::outbound::Outbound;
+use crate::route::RouteOptions;
+use crate::ConfigError;
+
+pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error", "fatal", "panic"];
+pub const LOG_FORMATS: &[&str] = &["text", "json"];
+pub const BACKOFF_MODES: &[&str] = &["exponential", "fixed", "linear"];
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogOptions {
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default)]
+    pub output: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub timestamp: bool,
+}
+
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_log_format() -> String {
+    "text".into()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for LogOptions {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            level: default_log_level(),
+            format: default_log_format(),
+            output: None,
+            timestamp: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentalOptions {
+    #[serde(default)]
+    pub api: ApiOptions,
+    #[serde(default)]
+    pub cache_file: CacheFileOptions,
+    #[serde(default)]
+    pub clash_api: Option<ClashApiOptions>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiOptions {
+    #[serde(default = "default_api_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+fn default_api_listen() -> String {
+    "127.0.0.1:9090".into()
+}
+
+impl Default for ApiOptions {
+    fn default() -> Self {
+        Self {
+            listen: default_api_listen(),
+            secret: String::new(),
+            enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheFileOptions {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClashApiOptions {
+    #[serde(default)]
+    pub external_controller: Option<String>,
+    #[serde(default)]
+    pub external_ui: Option<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Native network testing / recovery sections (anovex-specific extensions).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestingOptions {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_test_interval")]
+    pub interval: DurationValue,
+    #[serde(default = "default_test_timeout")]
+    pub timeout: DurationValue,
+    #[serde(default = "default_test_parallelism")]
+    pub parallelism: usize,
+    #[serde(default = "default_test_url")]
+    pub test_url: String,
+    #[serde(default = "default_true")]
+    pub test_dns: bool,
+    #[serde(default = "default_true")]
+    pub test_tcp: bool,
+    #[serde(default = "default_true")]
+    pub test_tls: bool,
+    #[serde(default = "default_true")]
+    pub test_http: bool,
+    #[serde(default)]
+    pub test_quic: bool,
+    #[serde(default)]
+    pub test_udp: bool,
+    #[serde(default)]
+    pub test_icmp: bool,
+    #[serde(default)]
+    pub test_download: bool,
+    #[serde(default = "default_history_capacity")]
+    pub history_capacity: usize,
+    #[serde(default = "default_degraded_rtt")]
+    pub degraded_rtt_ms: u64,
+    #[serde(default = "default_unhealthy_loss")]
+    pub unhealthy_loss_ratio: f64,
+}
+
+fn default_test_interval() -> DurationValue {
+    DurationValue::from_secs(60)
+}
+fn default_test_timeout() -> DurationValue {
+    DurationValue::from_secs(5)
+}
+fn default_test_parallelism() -> usize {
+    16
+}
+fn default_test_url() -> String {
+    "https://www.gstatic.com/generate_204".into()
+}
+fn default_history_capacity() -> usize {
+    128
+}
+fn default_degraded_rtt() -> u64 {
+    500
+}
+fn default_unhealthy_loss() -> f64 {
+    0.2
+}
+
+impl Default for TestingOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: default_test_interval(),
+            timeout: default_test_timeout(),
+            parallelism: default_test_parallelism(),
+            test_url: default_test_url(),
+            test_dns: true,
+            test_tcp: true,
+            test_tls: true,
+            test_http: true,
+            test_quic: false,
+            test_udp: false,
+            test_icmp: false,
+            test_download: false,
+            history_capacity: default_history_capacity(),
+            degraded_rtt_ms: default_degraded_rtt(),
+            unhealthy_loss_ratio: default_unhealthy_loss(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryOptions {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_interval")]
+    pub retry_interval: DurationValue,
+    #[serde(default = "default_backoff")]
+    pub backoff: String,
+    #[serde(default = "default_max_backoff")]
+    pub max_backoff: DurationValue,
+    #[serde(default = "default_true")]
+    pub restore_dns: bool,
+    #[serde(default = "default_true")]
+    pub restore_routes: bool,
+    #[serde(default = "default_true")]
+    pub restore_interfaces: bool,
+    #[serde(default = "default_cooldown")]
+    pub cooldown: DurationValue,
+    #[serde(default = "default_breaker_threshold")]
+    pub breaker_threshold: u32,
+}
+
+fn default_max_retries() -> u32 {
+    5
+}
+fn default_retry_interval() -> DurationValue {
+    DurationValue::from_secs(3)
+}
+fn default_backoff() -> String {
+    "exponential".into()
+}
+fn default_max_backoff() -> DurationValue {
+    DurationValue::from_secs(60)
+}
+fn default_cooldown() -> DurationValue {
+    DurationValue::from_secs(10)
+}
+fn default_breaker_threshold() -> u32 {
+    3
+}
+
+impl Default for RecoveryOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: default_max_retries(),
+            retry_interval: default_retry_interval(),
+            backoff: default_backoff(),
+            max_backoff: default_max_backoff(),
+            restore_dns: true,
+            restore_routes: true,
+            restore_interfaces: true,
+            cooldown: default_cooldown(),
+            breaker_threshold: default_breaker_threshold(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    #[serde(default)]
+    log: LogOptions,
+    #[serde(default)]
+    dns: DnsOptions,
+    #[serde(default)]
+    inbounds: Vec<Table>,
+    #[serde(default)]
+    outbounds: Vec<Table>,
+    #[serde(default, alias = "routing")]
+    route: RouteOptions,
+    #[serde(default)]
+    experimental: ExperimentalOptions,
+    #[serde(default)]
+    testing: TestingOptions,
+    #[serde(default)]
+    recovery: RecoveryOptions,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub log: LogOptions,
+    pub dns: DnsOptions,
+    pub inbounds: Vec<Inbound>,
+    pub outbounds: Vec<Outbound>,
+    pub route: RouteOptions,
+    pub experimental: ExperimentalOptions,
+    pub testing: TestingOptions,
+    pub recovery: RecoveryOptions,
+    pub raw: Table,
+    pub source_path: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn parse_str(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_with_path(text, None)
+    }
+
+    pub fn parse_with_path(text: &str, path: Option<PathBuf>) -> Result<Self, ConfigError> {
+        let mut table: Table = toml::from_str(text).map_err(|e| match &path {
+            Some(p) => ConfigError::Parse {
+                path: p.clone(),
+                message: format_error(e),
+            },
+            None => ConfigError::Parse {
+                path: PathBuf::from("<inline>"),
+                message: format_error(e),
+            },
+        })?;
+
+        for (_, v) in table.iter_mut() {
+            expand_env_refs(v)?;
+        }
+        apply_env_overrides(&mut table)?;
+        let text_after_env = toml::to_string(&table).map_err(|e| {
+            ConfigError::invalid("config", format!("failed to re-encode config: {e}"))
+        })?;
+
+        let raw: RawConfig = toml::from_str(&text_after_env).map_err(|e| match &path {
+            Some(p) => ConfigError::Parse {
+                path: p.clone(),
+                message: format_error(e),
+            },
+            None => ConfigError::Parse {
+                path: PathBuf::from("<inline>"),
+                message: format_error(e),
+            },
+        })?;
+
+        let mut inbounds = Vec::with_capacity(raw.inbounds.len());
+        for table in raw.inbounds {
+            inbounds.push(Inbound::parse(table)?);
+        }
+        let mut outbounds = Vec::with_capacity(raw.outbounds.len());
+        for table in raw.outbounds {
+            outbounds.push(Outbound::parse(table)?);
+        }
+
+        let config = Config {
+            log: raw.log,
+            dns: raw.dns,
+            inbounds,
+            outbounds,
+            route: raw.route,
+            experimental: raw.experimental,
+            testing: raw.testing,
+            recovery: raw.recovery,
+            raw: table,
+            source_path: path,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn to_toml_string(&self) -> String {
+        toml::to_string_pretty(&self.raw).unwrap_or_else(|e| format!("# serialization failed: {e}"))
+    }
+
+    pub fn outbound_tags(&self) -> BTreeSet<&str> {
+        self.outbounds.iter().map(|o| o.tag.as_str()).collect()
+    }
+
+    pub fn dns_server_tags(&self) -> BTreeSet<&str> {
+        self.dns.servers.iter().map(|s| s.tag.as_str()).collect()
+    }
+
+    pub fn find_outbound(&self, tag: &str) -> Option<&Outbound> {
+        self.outbounds.iter().find(|o| o.tag == tag)
+    }
+}
+
+fn format_error(e: toml::de::Error) -> String {
+    // toml errors already carry line/column information; keep it verbatim.
+    e.to_string()
+}
+
+/// Applies `ANOVEX_<SECTION>__<FIELD>` environment overrides, e.g. `ANOVEX_log__level=debug`.
+/// Section and field names are case-sensitive and must match the TOML keys (lowercase).
+///
+/// Values are parsed as TOML scalars (bool/int/float) and fall back to strings.
+pub fn apply_env_overrides(table: &mut Table) -> Result<(), ConfigError> {
+    const PREFIX: &str = "ANOVEX_";
+    let mut overrides = Vec::new();
+    for (key, value) in std::env::vars() {
+        if let Some(path) = key.strip_prefix(PREFIX) {
+            if path.is_empty() {
+                continue;
+            }
+            overrides.push((path.to_string(), value));
+        }
+    }
+    overrides.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, value) in overrides {
+        let segments: Vec<&str> = path.split("__").collect();
+        if segments.len() < 2 {
+            return Err(ConfigError::invalid(
+                format!("env {PREFIX}{path}"),
+                "environment override must use SECTION__FIELD form (e.g. ANOVEX_log__level)",
+            ));
+        }
+        let parsed = parse_scalar(&value);
+        set_path(table, &segments, parsed)
+            .map_err(|e| ConfigError::invalid(format!("env {PREFIX}{path}"), e))?;
+    }
+    Ok(())
+}
+
+fn parse_scalar(value: &str) -> Value {
+    if let Ok(v) = value.parse::<bool>() {
+        return Value::Boolean(v);
+    }
+    if let Ok(v) = value.parse::<i64>() {
+        return Value::Integer(v);
+    }
+    if let Ok(v) = value.parse::<f64>() {
+        return Value::Float(v);
+    }
+    Value::String(value.to_string())
+}
+
+/// Expands `${VAR}` references inside string values (secrets stay out of the config file).
+fn expand_env_refs(value: &mut Value) -> Result<(), ConfigError> {
+    match value {
+        Value::String(s) => {
+            if let Some(name) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+                let resolved = std::env::var(name).map_err(|_| {
+                    ConfigError::invalid(
+                        "config",
+                        format!("environment variable `{name}` is not set"),
+                    )
+                })?;
+                *s = resolved;
+            } else if s.contains("${") {
+                let mut out = String::with_capacity(s.len());
+                let mut rest = s.as_str();
+                while let Some(start) = rest.find("${") {
+                    out.push_str(&rest[..start]);
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find('}') else {
+                        return Err(ConfigError::invalid(
+                            "config",
+                            format!("unterminated env reference in `{s}`"),
+                        ));
+                    };
+                    let name = &after[..end];
+                    let resolved = std::env::var(name).map_err(|_| {
+                        ConfigError::invalid(
+                            "config",
+                            format!("environment variable `{name}` is not set"),
+                        )
+                    })?;
+                    out.push_str(&resolved);
+                    rest = &after[end + 1..];
+                }
+                out.push_str(rest);
+                *s = out;
+            }
+            Ok(())
+        }
+        Value::Table(t) => {
+            for (_, v) in t.iter_mut() {
+                expand_env_refs(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(a) => {
+            for v in a.iter_mut() {
+                expand_env_refs(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn set_path(table: &mut Table, segments: &[&str], value: Value) -> Result<(), String> {
+    if segments.len() == 1 {
+        table.insert(segments[0].to_string(), value);
+        return Ok(());
+    }
+    let key = segments[0];
+    let entry = table
+        .entry(key.to_string())
+        .or_insert_with(|| Value::Table(Table::new()));
+    match entry {
+        Value::Table(t) => set_path(t, &segments[1..], value),
+        other => Err(format!(
+            "cannot apply override into `{key}` because it is a {}",
+            other.type_str()
+        )),
+    }
+}

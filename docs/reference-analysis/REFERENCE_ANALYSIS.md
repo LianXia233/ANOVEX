@@ -5,7 +5,7 @@
 - 顶层目录：adapter / clients / cmd / common / constant / daemon / dns / experimental / include / log / option / protocol / route / schema / service / transport / test
 - 注册表：`include/registry.go` 注册 inbound / outbound / dns transport / service / certificate
 - 关键常量：`constant/proxy.go`（type 常量）、`constant/rule.go`（规则与动作）
-- 规则字段：`option/rule.go`、`option/rule_dns.go`（已全量纳入 rbx-option::rule::Rule）
+- 规则字段：`option/rule.go`、`option/rule_dns.go`（已全量纳入 anovex-option::rule::Rule）
 - DNS 选项：`option/dns.go`（servers/rules/final/strategy/cache/independent_cache/fakeip）
 - 路由：`option/route.go`（rules/rule_set/final/auto_detect_interface/strict_route）
 - QUIC：`include/quic.go`（hysteria/tuic/hysteria2 等注册）
@@ -13,16 +13,16 @@
 
 ## 与我们实现的映射
 
-| sing-box | rustbox |
+| sing-box | anovex |
 |---|---|
-| option/* + common/json | rbx-option（TOML 替代 JSON 作为主格式） |
-| route/rule + common/domain/ip | rbx-match |
-| dns/* | rbx-dns |
-| protocol/* | rbx-protocol（待实现） |
-| route/* | rbx-route（待实现） |
-| test/* | rbx-probe（待实现） |
-| daemon/* + platform | rbx-runtime + rbx-platform |
-| experimental/* | rbx-api + rbx-recovery |
+| option/* + common/json | anovex-option（TOML 替代 JSON 作为主格式） |
+| route/rule + common/domain/ip | anovex-match |
+| dns/* | anovex-dns |
+| protocol/* | anovex-protocol（待实现） |
+| route/* | anovex-route（待实现） |
+| test/* | anovex-probe（待实现） |
+| daemon/* + platform | anovex-runtime + anovex-platform |
+| experimental/* | anovex-api + anovex-recovery |
 
 ## 下一步深入项
 

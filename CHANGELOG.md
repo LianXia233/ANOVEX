@@ -14,15 +14,15 @@
 - 依赖安全：lru 升级至 0.16.4（修复 Dependabot #1/#2）
 - Shadowsocks AEAD 数据面（三种方法、帧读写、入站/出站、e2e）
 - DNS 乐观缓存与后台刷新、查询审计、上游统计、预热任务
-- rbx-recovery 恢复引擎（退避/熔断/验证/历史）
-- rbx-platform 事务式 DNS 接管（nftables/iptables 规则生成、备份、验证、回滚、simulate）+ CLI takeover
-- rbx-probe 原生异步网络测试引擎（DNS/TCP/TLS/HTTP/ICMP 分阶段计时、优先级队列、单飞合并、历史统计）
-- rbx-route 路由引擎与 selector/urltest/loadbalance 代理组
-- rbx-protocol SOCKS5（含 UDP associate）/HTTP/mixed/direct 入站，direct/block/SOCKS5/HTTP 出站
-- rbx-runtime 组件装配与优雅退出，rbx-cli（run/check/convert/probe）
+- anovex-recovery 恢复引擎（退避/熔断/验证/历史）
+- anovex-platform 事务式 DNS 接管（nftables/iptables 规则生成、备份、验证、回滚、simulate）+ CLI takeover
+- anovex-probe 原生异步网络测试引擎（DNS/TCP/TLS/HTTP/ICMP 分阶段计时、优先级队列、单飞合并、历史统计）
+- anovex-route 路由引擎与 selector/urltest/loadbalance 代理组
+- anovex-protocol SOCKS5（含 UDP associate）/HTTP/mixed/direct 入站，direct/block/SOCKS5/HTTP 出站
+- anovex-runtime 组件装配与优雅退出，anovex-cli（run/check/convert/probe）
 - 端到端测试：socks 隧道、HTTP 转发、规则拒绝、mixed 分流、socks 出站链路
 - Cargo workspace（12 crate）与持久化研发状态系统
-- rbx-common：SocksAddr、consts、net、bufpool、stats、Dialer/DirectDialer
-- rbx-option：TOML 配置全量类型化解析 + 语义校验 + 热加载 diff + JSON→TOML 转换
-- rbx-match：域名/IP/端口匹配、规则编译、规则集加载与缓存
-- rbx-dns：DNS 报文编解码、LRU/负缓存、单飞合并、UDP/TCP/DoT/DoH 客户端、hosts、fakeip、路由、引擎、UDP/TCP 服务端
+- anovex-common：SocksAddr、consts、net、bufpool、stats、Dialer/DirectDialer
+- anovex-option：TOML 配置全量类型化解析 + 语义校验 + 热加载 diff + JSON→TOML 转换
+- anovex-match：域名/IP/端口匹配、规则编译、规则集加载与缓存
+- anovex-dns：DNS 报文编解码、LRU/负缓存、单飞合并、UDP/TCP/DoT/DoH 客户端、hosts、fakeip、路由、引擎、UDP/TCP 服务端

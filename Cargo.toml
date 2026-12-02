@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rbx-common",
-    "crates/rbx-option",
-    "crates/rbx-runtime",
-    "crates/rbx-dns",
-    "crates/rbx-match",
-    "crates/rbx-route",
-    "crates/rbx-protocol",
-    "crates/rbx-probe",
-    "crates/rbx-recovery",
-    "crates/rbx-platform",
-    "crates/rbx-api",
-    "crates/rbx-cli",
+    "crates/anovex-common",
+    "crates/anovex-option",
+    "crates/anovex-runtime",
+    "crates/anovex-dns",
+    "crates/anovex-match",
+    "crates/anovex-route",
+    "crates/anovex-protocol",
+    "crates/anovex-probe",
+    "crates/anovex-recovery",
+    "crates/anovex-platform",
+    "crates/anovex-api",
+    "crates/anovex-cli",
 ]
 
 [workspace.package]
@@ -21,17 +21,17 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-rbx-common = { path = "crates/rbx-common" }
-rbx-option = { path = "crates/rbx-option" }
-rbx-runtime = { path = "crates/rbx-runtime" }
-rbx-dns = { path = "crates/rbx-dns" }
-rbx-match = { path = "crates/rbx-match" }
-rbx-route = { path = "crates/rbx-route" }
-rbx-protocol = { path = "crates/rbx-protocol" }
-rbx-probe = { path = "crates/rbx-probe" }
-rbx-recovery = { path = "crates/rbx-recovery" }
-rbx-platform = { path = "crates/rbx-platform" }
-rbx-api = { path = "crates/rbx-api" }
+anovex-common = { path = "crates/anovex-common" }
+anovex-option = { path = "crates/anovex-option" }
+anovex-runtime = { path = "crates/anovex-runtime" }
+anovex-dns = { path = "crates/anovex-dns" }
+anovex-match = { path = "crates/anovex-match" }
+anovex-route = { path = "crates/anovex-route" }
+anovex-protocol = { path = "crates/anovex-protocol" }
+anovex-probe = { path = "crates/anovex-probe" }
+anovex-recovery = { path = "crates/anovex-recovery" }
+anovex-platform = { path = "crates/anovex-platform" }
+anovex-api = { path = "crates/anovex-api" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }

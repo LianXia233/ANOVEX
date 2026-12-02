@@ -1,0 +1,29 @@
+[package]
+name = "anovex-cli"
+description = "anovex command line interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anovex"
+path = "src/main.rs"
+
+[dependencies]
+anovex-common.workspace = true
+anovex-option.workspace = true
+anovex-runtime.workspace = true
+anovex-dns.workspace = true
+anovex-route.workspace = true
+anovex-protocol.workspace = true
+anovex-probe.workspace = true
+anovex-recovery.workspace = true
+anovex-platform.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
