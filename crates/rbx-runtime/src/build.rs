@@ -41,6 +41,7 @@ use rbx_route::Router;
 enum HttpTransport {
     Ws(rbx_protocol::transport::WsConfig),
     Upgrade(rbx_protocol::transport::HttpUpgradeConfig),
+    Http(rbx_protocol::transport::HttpConfig),
     Grpc(rbx_protocol::grpc::GrpcConfig),
 }
 
@@ -63,6 +64,14 @@ fn http_transport(
                 headers: t.headers.clone().unwrap_or_default(),
             },
         )),
+        rbx_option::transport::TRANSPORT_HTTP => {
+            Some(HttpTransport::Http(rbx_protocol::transport::HttpConfig {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
+                headers: t.headers.clone().unwrap_or_default(),
+                method: t.method.clone(),
+            }))
+        }
         rbx_option::transport::TRANSPORT_GRPC => {
             Some(HttpTransport::Grpc(rbx_protocol::grpc::GrpcConfig {
                 service_name: t.service_name.clone().unwrap_or_default(),
@@ -259,6 +268,7 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                 Arc::new(match http_transport(opts.transport.as_ref()) {
                     Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
                     Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
                     Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
                     None => inbound,
                 })
@@ -293,6 +303,7 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                 Arc::new(match http_transport(opts.transport.as_ref()) {
                     Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
                     Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
                     Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
                     None => inbound,
                 })
@@ -782,6 +793,7 @@ fn build_route(
                 Arc::new(match http_transport(opts.transport.as_ref()) {
                     Some(HttpTransport::Ws(ws)) => trojan.with_ws(ws),
                     Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => trojan.with_http(h),
                     Some(HttpTransport::Grpc(g)) => trojan.with_grpc(g),
                     None => trojan,
                 })
@@ -809,6 +821,7 @@ fn build_route(
                 let vless = match http_transport(opts.transport.as_ref()) {
                     Some(HttpTransport::Ws(ws)) => vless.with_ws(ws),
                     Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
+                    Some(HttpTransport::Http(h)) => vless.with_http(h),
                     Some(HttpTransport::Grpc(g)) => vless.with_grpc(g),
                     None => vless,
                 };

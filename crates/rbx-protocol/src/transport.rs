@@ -31,6 +31,16 @@ pub struct HttpUpgradeConfig {
     pub headers: BTreeMap<String, String>,
 }
 
+/// V2Ray HTTP transport configuration (HTTP/1.1 streaming mode). The request body is a raw
+/// bidirectional byte stream; `method` defaults to PUT.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpConfig {
+    pub path: String,
+    pub host: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub method: Option<String>,
+}
+
 /// WebSocket transport configuration shared by proxy protocols.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WsConfig {
@@ -260,6 +270,102 @@ where
         ));
     }
     // read_http_head reads one byte at a time, so it never over-reads past the header block.
+    Ok(io)
+}
+
+/// Client-side V2Ray HTTP (HTTP/1.1 streaming) handshake. The request method defaults to PUT;
+/// the body that follows the header block is a raw byte stream with no Content-Length.
+pub async fn http_client_handshake<S>(
+    mut io: S,
+    path: &str,
+    server: &str,
+    headers: &BTreeMap<String, String>,
+    host: Option<&str>,
+    method: Option<&str>,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let path = if path.is_empty() { "/" } else { path };
+    let method = method.filter(|m| !m.is_empty()).unwrap_or("PUT");
+    let host_value = host
+        .map(str::to_string)
+        .unwrap_or_else(|| host_from_server(server));
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {host_value}\r\n\
+         Cache-Control: no-store\r\n"
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    io.write_all(req.as_bytes()).await?;
+    io.flush().await?;
+
+    let head = read_http_head(&mut io).await?;
+    let text = String::from_utf8_lossy(&head);
+    let status = text.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("http transport rejected: {status}"),
+        ));
+    }
+    Ok(io)
+}
+
+/// Server-side V2Ray HTTP (HTTP/1.1 streaming) handshake. Validates method/path, then answers
+/// 200 with `Cache-Control: no-store` and exposes the raw hijacked stream.
+pub async fn http_server_handshake<S>(
+    mut io: S,
+    expected_path: &str,
+    expected_host: Option<&str>,
+    expected_method: Option<&str>,
+) -> io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let head = read_http_head(&mut io).await?;
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.lines();
+    let request = lines.next().unwrap_or("");
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    if let Some(want) = expected_method {
+        if !want.is_empty() && method != want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("http transport method mismatch: {method} != {want}"),
+            ));
+        }
+    }
+    let expected = if expected_path.is_empty() {
+        "/"
+    } else {
+        expected_path
+    };
+    // sing-box matches by path prefix; the request URI may carry query parameters.
+    let request_path = path.split('?').next().unwrap_or(path);
+    if !request_path.starts_with(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("http transport path mismatch: {request_path} !~ {expected}"),
+        ));
+    }
+    if let Some(want) = expected_host {
+        let host = lines.clone().find_map(|line| header_value(line, "host"));
+        if host != Some(want) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "http transport host mismatch",
+            ));
+        }
+    }
+    let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n\r\n";
+    io.write_all(response.as_bytes()).await?;
+    io.flush().await?;
     Ok(io)
 }
 

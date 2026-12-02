@@ -26,6 +26,7 @@ pub struct TrojanInbound {
     handshake_timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
+    http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
 }
 
@@ -47,28 +48,43 @@ impl TrojanInbound {
             handshake_timeout,
             ws: None,
             http_upgrade: None,
+            http: None,
             grpc: None,
         }
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
-    pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+    fn clear_transports(&mut self) {
+        self.ws = None;
         self.http_upgrade = None;
+        self.http = None;
+        self.grpc = None;
+    }
+
+    /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
+    pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.clear_transports();
         self.ws = Some(config);
         self
     }
 
     /// Enables the V2Ray HTTP Upgrade transport layered on top of TLS.
     pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
-        self.ws = None;
+        self.clear_transports();
         self.http_upgrade = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray HTTP transport (HTTP/1.1 streaming) layered on top of TLS.
+    pub fn with_http(mut self, config: crate::transport::HttpConfig) -> Self {
+        self.clear_transports();
+        self.http = Some(config);
         self
     }
 
     /// Enables the V2Ray gRPC transport layered on top of HTTP/2 (TLS ALPN `h2`).
     pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
-        self.ws = None;
-        self.http_upgrade = None;
+        self.clear_transports();
         self.grpc = Some(config);
         self
     }
@@ -163,6 +179,16 @@ impl TrojanInbound {
                 });
             }
             return Ok(());
+        } else if let Some(http) = &self.http {
+            let upgraded = crate::transport::http_server_handshake(
+                stream,
+                &http.path,
+                http.host.as_deref(),
+                http.method.as_deref(),
+            )
+            .await
+            .map_err(|e| InboundError::Protocol(format!("trojan http transport: {e}")))?;
+            stream = Box::new(upgraded);
         } else if let Some(ws) = &self.ws {
             let upgraded = crate::transport::server_handshake(stream, &ws.path)
                 .await

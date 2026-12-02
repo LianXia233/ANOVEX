@@ -178,6 +178,7 @@ pub struct TrojanOutbound {
     timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
+    http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
 }
 
@@ -202,28 +203,42 @@ impl TrojanOutbound {
             timeout,
             ws: None,
             http_upgrade: None,
+            http: None,
             grpc: None,
         }
     }
 
+    fn clear_transports(&mut self) {
+        self.ws = None;
+        self.http_upgrade = None;
+        self.http = None;
+        self.grpc = None;
+    }
+
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
     pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
-        self.http_upgrade = None;
+        self.clear_transports();
         self.ws = Some(config);
         self
     }
 
     /// Enables the V2Ray HTTP Upgrade transport layered on top of TLS.
     pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
-        self.ws = None;
+        self.clear_transports();
         self.http_upgrade = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray HTTP transport (HTTP/1.1 streaming) layered on top of TLS.
+    pub fn with_http(mut self, config: crate::transport::HttpConfig) -> Self {
+        self.clear_transports();
+        self.http = Some(config);
         self
     }
 
     /// Enables the V2Ray gRPC transport layered on top of HTTP/2 (TLS ALPN `h2`).
     pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
-        self.ws = None;
-        self.http_upgrade = None;
+        self.clear_transports();
         self.grpc = Some(config);
         self
     }
@@ -312,6 +327,25 @@ impl TrojanOutbound {
                 .await
                 .map_err(|e| OutboundError::Io(io::Error::other(format!("trojan grpc: {e}"))))?;
             return Ok(stream);
+        }
+        if let Some(http) = &self.http {
+            let host = http
+                .host
+                .clone()
+                .unwrap_or_else(|| self.server.host_string());
+            let stream = crate::transport::http_client_handshake(
+                tls,
+                &http.path,
+                &host,
+                &http.headers,
+                http.host.as_deref(),
+                http.method.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                OutboundError::Io(io::Error::other(format!("trojan http transport: {e}")))
+            })?;
+            return Ok(Box::new(stream));
         }
         if let Some(ws) = &self.ws {
             let host = ws.host.clone().unwrap_or_else(|| self.server.host_string());

@@ -1174,7 +1174,7 @@ fn validate_transport_ws(
     let ty = transport.transport_type.as_str();
     match ty {
         TRANSPORT_TCP => Ok(()),
-        TRANSPORT_WS | TRANSPORT_HTTPUPGRADE => {
+        TRANSPORT_WS | TRANSPORT_HTTPUPGRADE | TRANSPORT_HTTP => {
             if transport.path.as_deref().unwrap_or("").is_empty() {
                 return Err(ConfigError::invalid(
                     format!("outbounds[{tag}].transport"),
