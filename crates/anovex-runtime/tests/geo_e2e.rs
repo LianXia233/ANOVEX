@@ -197,8 +197,9 @@ async fn legacy_geo_databases_route_by_geoip_and_geosite() {
         blocked.is_err() || blocked != Ok(0),
         "geosite-matching domain must be blocked, got {blocked:?}"
     );
-    // "localhost" resolves to 127.0.0.1 where the origin server listens.
-    let passed = socks_connect_domain(g_port, "localhost", origin_port).await;
+    // Use an IPv4 literal as the SOCKS domain so the direct outbound never picks IPv6 `::1`
+    // (where the origin is not listening); this keeps the test deterministic across resolvers.
+    let passed = socks_connect_domain(g_port, "127.0.0.1", origin_port).await;
     assert_eq!(passed, Ok(0), "non-geosite domain must pass direct");
     runtime.shutdown();
     runtime.wait().await;
