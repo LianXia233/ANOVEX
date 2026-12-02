@@ -91,6 +91,38 @@ fn http_transport(
     }
 }
 
+/// Builds a QUIC outbound transport client when the requested transport type is `quic`.
+/// QUIC owns its UDP socket and TLS 1.3 layer, so it is constructed separately from the
+/// HTTP-based upgrade transports handled by [`http_transport`].
+fn quic_client(
+    transport: Option<&anovex_option::transport::TransportOptions>,
+    server: &SocksAddr,
+    server_name: Option<String>,
+    alpn: Vec<String>,
+    insecure: bool,
+    timeout: Duration,
+) -> Result<Option<Arc<anovex_protocol::quic::QuicClient>>, BuildError> {
+    let Some(t) = transport else {
+        return Ok(None);
+    };
+    if t.transport_type != anovex_option::transport::TRANSPORT_QUIC {
+        return Ok(None);
+    }
+    let config = anovex_protocol::quic::QuicConfig {
+        idle_timeout: t.idle_timeout.map(|d| d.get()),
+    };
+    let client = anovex_protocol::quic::QuicClient::new(
+        server.clone(),
+        server_name,
+        alpn,
+        insecure,
+        timeout,
+        &config,
+    )
+    .map_err(BuildError::Config)?;
+    Ok(Some(Arc::new(client)))
+}
+
 /// Translates the TOML recovery section into a live engine bound to this runtime's components.
 pub fn recovery(
     config: &anovex_option::Config,
@@ -304,24 +336,46 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
                 let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
                 let alpn = tls.alpn.clone().unwrap_or_default();
-                let config = anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)
-                    .map_err(BuildError::Io)?;
-                let inbound = anovex_protocol::inbound::trojan::TrojanInbound::new(
-                    inbound.tag.clone(),
-                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
-                    opts.listen_port.unwrap_or(0),
-                    opts.password.clone(),
-                    Some(tokio_rustls::TlsAcceptor::from(config)),
-                    Duration::from_secs(10),
-                );
-                Arc::new(match http_transport(opts.transport.as_ref()) {
-                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
-                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
-                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
-                    Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
-                    Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
-                    None => inbound,
-                })
+                let is_quic = opts
+                    .transport
+                    .as_ref()
+                    .map(|t| t.transport_type == anovex_option::transport::TRANSPORT_QUIC)
+                    .unwrap_or(false);
+                if is_quic {
+                    let quic_config =
+                        anovex_protocol::quic::quic_server_config(&cert_pem, &key_pem, &alpn)
+                            .map_err(BuildError::Io)?;
+                    let inbound = anovex_protocol::inbound::trojan::TrojanInbound::new(
+                        inbound.tag.clone(),
+                        opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                        opts.listen_port.unwrap_or(0),
+                        opts.password.clone(),
+                        None,
+                        Duration::from_secs(10),
+                    )
+                    .with_quic(quic_config);
+                    Arc::new(inbound)
+                } else {
+                    let config =
+                        anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)
+                            .map_err(BuildError::Io)?;
+                    let inbound = anovex_protocol::inbound::trojan::TrojanInbound::new(
+                        inbound.tag.clone(),
+                        opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                        opts.listen_port.unwrap_or(0),
+                        opts.password.clone(),
+                        Some(tokio_rustls::TlsAcceptor::from(config)),
+                        Duration::from_secs(10),
+                    );
+                    Arc::new(match http_transport(opts.transport.as_ref()) {
+                        Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                        Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                        Some(HttpTransport::Http(h)) => inbound.with_http(h),
+                        Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                        Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
+                        None => inbound,
+                    })
+                }
             }
             InboundKind::Vless(opts) => {
                 let mut users = Vec::with_capacity(opts.users.len());
@@ -330,17 +384,41 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                         .map_err(|e| BuildError::Config(format!("vless uuid: {e}")))?;
                     users.push(uuid);
                 }
+                let is_quic = opts
+                    .transport
+                    .as_ref()
+                    .map(|t| t.transport_type == anovex_option::transport::TRANSPORT_QUIC)
+                    .unwrap_or(false);
+                let mut quic_config = None;
                 let acceptor = match &opts.tls {
                     Some(tls) if tls.enabled => {
                         let cert_pem =
                             read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
                         let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
                         let alpn = tls.alpn.clone().unwrap_or_default();
-                        let config =
-                            anovex_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)?;
-                        Some(tokio_rustls::TlsAcceptor::from(config))
+                        if is_quic {
+                            quic_config = Some(
+                                anovex_protocol::quic::quic_server_config(
+                                    &cert_pem, &key_pem, &alpn,
+                                )
+                                .map_err(BuildError::Io)?,
+                            );
+                            None
+                        } else {
+                            let config = anovex_protocol::tls_server::server_config(
+                                &cert_pem, &key_pem, &alpn,
+                            )?;
+                            Some(tokio_rustls::TlsAcceptor::from(config))
+                        }
                     }
-                    _ => None,
+                    _ => {
+                        if is_quic {
+                            return Err(BuildError::Config(
+                                "vless QUIC inbound requires tls with certificate/key".into(),
+                            ));
+                        }
+                        None
+                    }
                 };
                 let inbound = anovex_protocol::inbound::vless::VlessInbound::new(
                     inbound.tag.clone(),
@@ -350,13 +428,17 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     acceptor,
                     Duration::from_secs(10),
                 );
-                Arc::new(match http_transport(opts.transport.as_ref()) {
-                    Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
-                    Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
-                    Some(HttpTransport::Http(h)) => inbound.with_http(h),
-                    Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
-                    Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
-                    None => inbound,
+                Arc::new(if let Some(quic_config) = quic_config {
+                    inbound.with_quic(quic_config)
+                } else {
+                    match http_transport(opts.transport.as_ref()) {
+                        Some(HttpTransport::Ws(ws)) => inbound.with_ws(ws),
+                        Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
+                        Some(HttpTransport::Http(h)) => inbound.with_http(h),
+                        Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                        Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
+                        None => inbound,
+                    }
                 })
             }
             InboundKind::Vmess(opts) => {
@@ -938,22 +1020,36 @@ fn build_route(
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
+                let server_addr = parse_host_addr(&opts.server, port);
+                let timeout = Duration::from_secs(10);
+                let quic = quic_client(
+                    opts.transport.as_ref(),
+                    &server_addr,
+                    server_name.clone(),
+                    alpn.clone(),
+                    insecure,
+                    timeout,
+                )?;
                 let trojan = anovex_protocol::trojan::TrojanOutbound::new(
                     outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
+                    server_addr,
                     opts.password.clone(),
                     server_name,
                     insecure,
                     alpn,
-                    Duration::from_secs(10),
+                    timeout,
                 );
-                Arc::new(match http_transport(opts.transport.as_ref()) {
-                    Some(HttpTransport::Ws(ws)) => trojan.with_ws(ws),
-                    Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
-                    Some(HttpTransport::Http(h)) => trojan.with_http(h),
-                    Some(HttpTransport::Grpc(g)) => trojan.with_grpc(g),
-                    Some(HttpTransport::Http2(h)) => trojan.with_http2(h),
-                    None => trojan,
+                Arc::new(if let Some(quic) = quic {
+                    trojan.with_quic(quic)
+                } else {
+                    match http_transport(opts.transport.as_ref()) {
+                        Some(HttpTransport::Ws(ws)) => trojan.with_ws(ws),
+                        Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
+                        Some(HttpTransport::Http(h)) => trojan.with_http(h),
+                        Some(HttpTransport::Grpc(g)) => trojan.with_grpc(g),
+                        Some(HttpTransport::Http2(h)) => trojan.with_http2(h),
+                        None => trojan,
+                    }
                 })
             }
             OutboundKind::Vless(opts) => {
@@ -965,24 +1061,38 @@ fn build_route(
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
+                let server_addr = parse_host_addr(&opts.server, port);
+                let timeout = Duration::from_secs(10);
+                let quic = quic_client(
+                    opts.transport.as_ref(),
+                    &server_addr,
+                    server_name.clone(),
+                    alpn.clone(),
+                    insecure,
+                    timeout,
+                )?;
                 let vless = anovex_protocol::vless::VlessOutbound::new(
                     outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
+                    server_addr,
                     uuid,
                     server_name,
                     insecure,
                     alpn,
-                    Duration::from_secs(10),
+                    timeout,
                     opts.flow.as_deref(),
                 )
                 .map_err(BuildError::Unsupported)?;
-                let vless = match http_transport(opts.transport.as_ref()) {
-                    Some(HttpTransport::Ws(ws)) => vless.with_ws(ws),
-                    Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
-                    Some(HttpTransport::Http(h)) => vless.with_http(h),
-                    Some(HttpTransport::Grpc(g)) => vless.with_grpc(g),
-                    Some(HttpTransport::Http2(h)) => vless.with_http2(h),
-                    None => vless,
+                let vless = if let Some(quic) = quic {
+                    vless.with_quic(quic)
+                } else {
+                    match http_transport(opts.transport.as_ref()) {
+                        Some(HttpTransport::Ws(ws)) => vless.with_ws(ws),
+                        Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
+                        Some(HttpTransport::Http(h)) => vless.with_http(h),
+                        Some(HttpTransport::Grpc(g)) => vless.with_grpc(g),
+                        Some(HttpTransport::Http2(h)) => vless.with_http2(h),
+                        None => vless,
+                    }
                 };
                 Arc::new(vless)
             }

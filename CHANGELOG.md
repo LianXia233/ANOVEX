@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- QUIC 代理传输（`transport/quic`，sing-box `v2rayquic` 兼容）：anovex-protocol 新增 `quic.rs`——`QuicClient` 出站（UDP endpoint + TLS1.3，默认 ALPN h3，连接复用 + open_bi，失效自动重建）、`QuicStream`（quinn bi stream 包装为 AsyncRead/Write）、`spawn_quic_listener` 服务端（accept connection/stream）、`quic_server_config`（PEM→quinn ServerConfig）；无自定义认证头，认证完全由 TLS 承担。trojan/vless 入出站 `with_quic`，QUIC 自带 UDP+TLS 故跳过 tokio-rustls acceptor；build.rs/validate 全接线；真实 QUIC server + VLESS/Trojan over QUIC 全链路 e2e（SOCKS→quic-out→quic-in→direct→origin）。
 - `dns.client_subnet`（EDNS Client Subnet，RFC 7871）：报文层新增 `set_client_subnet`/`client_subnet`（option code 8，IPv4/IPv6、source/scope 前缀、按前缀截断地址、无 OPT 时自动创建），DnsEngine 按 `dns.client_subnet` 配置在出站查询注入 ECS；报文往返单测 + 真 UDP 上游 E2E。
 - `dns.disable_expire`：缓存条目永不过期，TTL 保持原始值不递减，仅由 LRU 压力或手动清除移除（`DnsCache::with_disable_expire`；get/get_optimistic/purge_expired/快照均遵守）。全局与组缓存接线，单测 + E2E 验证配置驱动。
 - `dns.reverse_mapping` 反向映射：DNS 解析时为 A/AAAA 记录建立 `IP → domain` 的 TTL 有界映射（`anovex-dns/reverse.rs`），DnsEngine 缓存命中与上游响应均记录；`reverse_lookup()` API；Clash `/connections` 与 WS 快照在目标无域名时用反查补全 host。真 UDP 上游 E2E 验证开关语义。

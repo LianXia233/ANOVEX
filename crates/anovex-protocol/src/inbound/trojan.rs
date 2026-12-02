@@ -29,6 +29,7 @@ pub struct TrojanInbound {
     http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
     http2: Option<crate::http2::Http2Config>,
+    quic: Option<quinn::ServerConfig>,
 }
 
 impl TrojanInbound {
@@ -52,6 +53,7 @@ impl TrojanInbound {
             http: None,
             grpc: None,
             http2: None,
+            quic: None,
         }
     }
 
@@ -62,6 +64,7 @@ impl TrojanInbound {
         self.http = None;
         self.grpc = None;
         self.http2 = None;
+        self.quic = None;
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
@@ -98,6 +101,14 @@ impl TrojanInbound {
         self.http2 = Some(config);
         self
     }
+
+    /// Enables the QUIC transport (sing-box `v2rayquic`). QUIC owns its UDP socket and TLS 1.3,
+    /// so the tokio-rustls acceptor is bypassed for this transport.
+    pub fn with_quic(mut self, config: quinn::ServerConfig) -> Self {
+        self.clear_transports();
+        self.quic = Some(config);
+        self
+    }
 }
 
 #[async_trait]
@@ -116,6 +127,30 @@ impl Inbound for TrojanInbound {
         shutdown: CancellationToken,
     ) -> Result<(), InboundError> {
         let addr: SocketAddr = listen_addr(&self.listen, self.port)?;
+        if let Some(config) = self.quic.clone() {
+            tracing::info!(tag = %self.tag, %addr, "trojan QUIC inbound listening");
+            let me = Arc::clone(&self);
+            let ctx = ctx.clone();
+            crate::quic::spawn_quic_listener(
+                addr,
+                config,
+                shutdown.clone(),
+                move |stream, peer| {
+                    let me = Arc::clone(&me);
+                    let ctx = Arc::clone(&ctx);
+                    tokio::spawn(async move {
+                        if let Err(e) = me.serve_stream(Box::new(stream), peer, ctx).await {
+                            tracing::debug!(error = %e, %peer, "trojan QUIC stream ended");
+                        }
+                    });
+                },
+            )
+            .map_err(|source| InboundError::Bind {
+                addr: addr.to_string(),
+                source,
+            })?;
+            return Ok(());
+        }
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|source| InboundError::Bind {

@@ -219,6 +219,7 @@ pub struct VlessOutbound {
     http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
     http2: Option<crate::http2::Http2Config>,
+    quic: Option<Arc<crate::quic::QuicClient>>,
 }
 
 impl VlessOutbound {
@@ -248,6 +249,7 @@ impl VlessOutbound {
             http: None,
             grpc: None,
             http2: None,
+            quic: None,
         })
     }
 
@@ -257,6 +259,7 @@ impl VlessOutbound {
         self.http = None;
         self.grpc = None;
         self.http2 = None;
+        self.quic = None;
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
@@ -291,6 +294,14 @@ impl VlessOutbound {
     pub fn with_http2(mut self, config: crate::http2::Http2Config) -> Self {
         self.clear_transports();
         self.http2 = Some(config);
+        self
+    }
+
+    /// Enables the QUIC transport (sing-box `v2rayquic`). QUIC owns its UDP socket and TLS 1.3,
+    /// so it replaces the TCP+TLS transport entirely.
+    pub fn with_quic(mut self, client: Arc<crate::quic::QuicClient>) -> Self {
+        self.clear_transports();
+        self.quic = Some(client);
         self
     }
 }
@@ -373,8 +384,12 @@ impl Outbound for VlessOutbound {
 }
 
 impl VlessOutbound {
-    /// Opens the transport beneath the VLESS header: TCP dial → TLS → optional WebSocket.
+    /// Opens the transport beneath the VLESS header: QUIC stream when configured, otherwise
+    /// TCP dial → TLS → optional HTTP-based upgrade transport.
     async fn open_transport(&self) -> Result<Box<dyn OutboundStream>, OutboundError> {
+        if let Some(quic) = &self.quic {
+            return quic.dial().await;
+        }
         let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
             .await
             .map_err(|_| {

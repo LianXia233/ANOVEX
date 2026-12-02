@@ -239,5 +239,5 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 接入：DnsEngineConfig 加 `client_subnet: Option<String>`；DnsEngine 存 client_subnet，query() 在 dispatch 前对发出的 query clone 注入 ECS（CacheKey 仅基于 question，不含 ECS，缓存不分片；insert 会移除 OPT，故缓存无 ECS 残留）；build.rs 传 opts.client_subnet。
 - E2E：`client_subnet_e2e.rs` +2（真 UDP 上游捕获 ECS option 验证 family/source/地址；无配置时上游不见 ECS）。
 - 修复：clippy manual_div_ceil（(prefix+7)/8 → div_ceil(8)）。
-- 全量闭环：`cargo test --workspace`（231 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 全量闭环：`cargo test --workspace`（236 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → Clash DNS query 端点 DisableReverseMapping 语义。

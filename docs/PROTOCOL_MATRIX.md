@@ -30,7 +30,8 @@
 | 出站 | wireguard (endpoint) / tor / ssh | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 | 配置类型 | HTTP/2 CONNECT 原始字节隧道（trojan/vless） | IMPLEMENTED / TESTED |
-| 传输 | quic / reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 quinn/REALITY 栈） |
+| 传输 | quic (v2rayquic) | 配置类型 | 纯 QUIC 双向流（UDP endpoint + TLS1.3 默认 ALPN h3，连接复用；trojan/vless 入出站） | IMPLEMENTED / TESTED（真 QUIC server + VLESS/Trojan over QUIC e2e） |
+| 传输 | reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 TLS-in-TLS/REALITY 栈） |
 | 已移除（参考项目不再支持） | shadowsocksr、wireguard outbound、dns outbound | — | — | NOT_SUPPORTED（对齐参考） |
 
 说明：sing-box 已移除 shadowsocksr / wireguard outbound / dns outbound，本项目的转换工具会对其给出明确错误或警告，不静默丢弃。

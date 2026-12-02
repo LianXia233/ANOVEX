@@ -12,6 +12,7 @@ pub mod inbound;
 pub mod naive;
 pub mod outbound;
 pub mod outbound_clients;
+pub mod quic;
 pub mod shadow;
 pub mod shadowtls;
 pub mod tls_server;

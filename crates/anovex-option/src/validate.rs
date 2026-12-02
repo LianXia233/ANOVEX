@@ -1304,10 +1304,13 @@ fn validate_transport_ws(
             Ok(())
         }
         TRANSPORT_GRPC | TRANSPORT_HTTP2 => Ok(()),
+        // QUIC is a native transport (UDP + TLS 1.3 owned by quinn); no `path` needed. TLS must
+        // still be configured (see the outbound TLS validation) so QUIC has a certificate chain.
+        TRANSPORT_QUIC => Ok(()),
         other => Err(ConfigError::unsupported(
             format!("outbounds[{tag}].transport"),
             format!(
-                "transport `{other}` is not implemented for this protocol in this build (tcp, ws, httpupgrade, grpc, http2)"
+                "transport `{other}` is not implemented for this protocol in this build (tcp, ws, httpupgrade, grpc, http2, quic)"
             ),
         )),
     }

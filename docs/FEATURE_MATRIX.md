@@ -60,7 +60,8 @@
 | 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP/2 CONNECT (h2 裸流) | transport/http2 | anovex-protocol/http2.rs | IMPLEMENTED | TESTED（真 TLS h2 隧道 e2e，trojan/vless） | authority-form CONNECT + 原始字节桥接，ALPN h2 |
 | 传输：gRPC(Hunk over h2) | transport/v2raygrpc | grpc.rs | IMPLEMENTED | TESTED（lib + VLESS/Trojan e2e） |
-| 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流；quinn 栈已引入（用于 DoQ），代理 quic 传输未实现 |
+| 传输：http2 | transport/http2 | anovex-protocol/http2.rs | IMPLEMENTED | TESTED（真 TLS h2 CONNECT e2e） | h2 CONNECT authority-form + 原始字节桥接；trojan/vless 入出站 with_http2 |
+| 传输：quic (v2rayquic) | transport/quic | anovex-protocol/quic.rs | IMPLEMENTED | TESTED（真 QUIC server + VLESS/Trojan over QUIC 全链路 e2e） | 纯 QUIC 双向流，UDP endpoint + TLS1.3（默认 ALPN h3），连接复用+open_bi，无自定义认证头；trojan/vless 入出站 with_quic |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage |

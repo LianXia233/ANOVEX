@@ -181,6 +181,7 @@ pub struct TrojanOutbound {
     http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
     http2: Option<crate::http2::Http2Config>,
+    quic: Option<Arc<crate::quic::QuicClient>>,
 }
 
 impl TrojanOutbound {
@@ -207,6 +208,7 @@ impl TrojanOutbound {
             http: None,
             grpc: None,
             http2: None,
+            quic: None,
         }
     }
 
@@ -216,6 +218,7 @@ impl TrojanOutbound {
         self.http = None;
         self.grpc = None;
         self.http2 = None;
+        self.quic = None;
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
@@ -250,6 +253,14 @@ impl TrojanOutbound {
     pub fn with_http2(mut self, config: crate::http2::Http2Config) -> Self {
         self.clear_transports();
         self.http2 = Some(config);
+        self
+    }
+
+    /// Enables the QUIC transport (sing-box `v2rayquic`). QUIC owns its UDP socket and TLS 1.3,
+    /// so it replaces the TCP+TLS transport entirely.
+    pub fn with_quic(mut self, client: Arc<crate::quic::QuicClient>) -> Self {
+        self.clear_transports();
+        self.quic = Some(client);
         self
     }
 }
@@ -296,6 +307,9 @@ impl Outbound for TrojanOutbound {
 
 impl TrojanOutbound {
     async fn open_transport(&self) -> Result<Box<dyn OutboundStream>, OutboundError> {
+        if let Some(quic) = &self.quic {
+            return quic.dial().await;
+        }
         let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
             .await
             .map_err(|_| {
