@@ -10,12 +10,11 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::Dialer;
+use anovex_common::dial::{BoxedStream, StreamConnector};
 
 use super::{verify_response, DnsError, Exchange};
 use crate::message::Message;
@@ -24,8 +23,8 @@ use crate::tls_client::server_name;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum Stream {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Plain(BoxedStream),
+    Tls(Box<TlsStream<BoxedStream>>),
 }
 
 impl AsyncRead for Stream {
@@ -86,7 +85,7 @@ pub struct StreamTransport {
     tag: String,
     kind: &'static str,
     server: SocksAddr,
-    dialer: Arc<dyn Dialer>,
+    connector: Arc<dyn StreamConnector>,
     timeout: Duration,
     mode: Mode,
     pool: Mutex<Option<PooledStream>>,
@@ -106,14 +105,14 @@ impl StreamTransport {
     pub fn tcp(
         tag: impl Into<String>,
         server: SocksAddr,
-        dialer: Arc<dyn Dialer>,
+        connector: Arc<dyn StreamConnector>,
         timeout: Duration,
     ) -> Self {
         Self {
             tag: tag.into(),
             kind: "tcp",
             server,
-            dialer,
+            connector,
             timeout,
             mode: Mode::Plain,
             pool: Mutex::new(None),
@@ -123,7 +122,7 @@ impl StreamTransport {
     pub fn tls(
         tag: impl Into<String>,
         server: SocksAddr,
-        dialer: Arc<dyn Dialer>,
+        connector: Arc<dyn StreamConnector>,
         timeout: Duration,
         config: Arc<ClientConfig>,
         server_name: impl Into<String>,
@@ -132,7 +131,7 @@ impl StreamTransport {
             tag: tag.into(),
             kind: "tls",
             server,
-            dialer,
+            connector,
             timeout,
             mode: Mode::Tls {
                 config,
@@ -144,8 +143,8 @@ impl StreamTransport {
 
     async fn connect(&self) -> Result<Stream, DnsError> {
         let tcp = self
-            .dialer
-            .dial_tcp(&self.server)
+            .connector
+            .connect(&self.server)
             .await
             .map_err(|e| DnsError::Io(format!("connect to {} failed: {e}", self.server)))?;
         match &self.mode {
@@ -239,7 +238,7 @@ impl Exchange for StreamTransport {
     }
 }
 
-async fn exchange_over_stream<S>(
+pub async fn exchange_over_stream<S>(
     stream: &mut S,
     query: &Message,
     timeout: Duration,

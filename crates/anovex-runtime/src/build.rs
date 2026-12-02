@@ -194,17 +194,24 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     let rule_sets = Arc::new(RuleSetTable::new());
     load_rule_sets(config, &rule_sets).await?;
 
-    let (dns, dns_server) = build_dns(&config.dns, rule_sets.clone(), counters.clone())?;
-
+    // Build order matters for DNS detour: outbounds must exist before the DNS transports that
+    // tunnel through them. Probe is built first (it does not need DNS yet), outbounds next, then
+    // DNS (which may reference an outbound by tag), and finally the probe gets its DNS engine.
     let probe = build_probe(config, counters.clone())?;
+    let mut urltest_refresh = None;
+    let (outbounds, router, outbound_tags, outbound_registry) =
+        build_route(config, rule_sets.clone(), &probe, &mut urltest_refresh)?;
+    let _ = outbounds;
+
+    let (dns, dns_server) = build_dns(
+        &config.dns,
+        rule_sets.clone(),
+        counters.clone(),
+        &outbound_registry,
+    )?;
     if let Some(engine) = &dns {
         probe.set_dns_engine(Arc::clone(engine));
     }
-
-    let mut urltest_refresh = None;
-    let (outbounds, router, outbound_tags) =
-        build_route(config, rule_sets.clone(), &probe, &mut urltest_refresh)?;
-    let _ = outbounds;
 
     let udp_timeout = Duration::from_secs(60);
     let process_lookup = if config.route.find_process {
@@ -450,6 +457,7 @@ fn build_dns(
     opts: &DnsOptions,
     rule_sets: Arc<RuleSetTable>,
     counters: Arc<Counters>,
+    outbound_registry: &OutboundRegistry,
 ) -> Result<DnsBuild, BuildError> {
     if opts.servers.is_empty() && opts.rules.is_empty() {
         return Ok((None, None));
@@ -488,7 +496,7 @@ fn build_dns(
         if matches!(kind.as_str(), "hosts" | "fakeip") {
             continue;
         }
-        let exchange = build_exchange(server, &kind, timeout, counters.clone())?;
+        let exchange = build_exchange(server, &kind, timeout, counters.clone(), outbound_registry)?;
         transports.insert(server.tag.clone(), exchange);
     }
 
@@ -677,20 +685,30 @@ fn build_exchange(
     kind: &str,
     timeout: Duration,
     _counters: Arc<Counters>,
+    outbound_registry: &OutboundRegistry,
 ) -> Result<Arc<dyn Exchange>, BuildError> {
-    if server.detour.is_some() && kind == "udp" {
+    // TCP and DoT upstreams can be tunnelled through a proxy outbound via StreamConnector.
+    // UDP/quic/h3 need a datagram-capable proxy session (UOT) and HTTPS needs a proxied HTTP
+    // client; both are tracked separately, so reject them explicitly instead of silently
+    // ignoring `detour`.
+    let detour = server.detour.as_deref();
+    if detour.is_some() && !matches!(kind, "tcp" | "tls") {
         return Err(BuildError::Unsupported(format!(
-            "dns server `{}` uses udp with detour `{}`; UDP over proxy (UOT) is not implemented yet",
-            server.tag,
-            server.detour.clone().unwrap_or_default()
-        )));
-    }
-    if server.detour.is_some() && kind != "https" {
-        return Err(BuildError::Unsupported(format!(
-            "dns server `{}`: detour is only supported for https transport today",
+            "dns server `{}`: detour is only supported for tcp/tls transports today (got `{kind}`)",
             server.tag
         )));
     }
+    let connector: Arc<dyn anovex_common::dial::StreamConnector> = if let Some(tag) = detour {
+        let outbound = outbound_registry.read().get(tag).cloned().ok_or_else(|| {
+            BuildError::Config(format!(
+                "dns server `{}` detour `{tag}` references an unknown outbound",
+                server.tag
+            ))
+        })?;
+        Arc::new(anovex_route::OutboundConnector::new(outbound))
+    } else {
+        DirectDialer::new("dns-direct", timeout)
+    };
     let dialer = DirectDialer::new("dns-direct", timeout);
     match kind {
         "udp" => {
@@ -709,7 +727,7 @@ fn build_exchange(
             Ok(Arc::new(StreamTransport::tcp(
                 server.tag.clone(),
                 parse_host_addr(&host, port),
-                dialer,
+                connector,
                 timeout,
             )))
         }
@@ -720,7 +738,7 @@ fn build_exchange(
             Ok(Arc::new(StreamTransport::tls(
                 server.tag.clone(),
                 parse_host_addr(&host, port),
-                dialer,
+                connector,
                 timeout,
                 config,
                 host,
@@ -835,7 +853,12 @@ fn build_probe(config: &Config, counters: Arc<Counters>) -> Result<Arc<ProbeEngi
     Ok(engine)
 }
 
-type RouteBuild = (Vec<Arc<dyn Outbound>>, Arc<Router>, Vec<String>);
+type RouteBuild = (
+    Vec<Arc<dyn Outbound>>,
+    Arc<Router>,
+    Vec<String>,
+    OutboundRegistry,
+);
 
 fn build_route(
     config: &Config,
@@ -1206,5 +1229,5 @@ fn build_route(
             .map_err(|e| BuildError::Route(e.to_string()))?,
     );
     *urltest_refresh = refresh;
-    Ok((Vec::new(), router, tags))
+    Ok((Vec::new(), router, tags, registry))
 }

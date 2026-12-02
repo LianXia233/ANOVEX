@@ -194,3 +194,15 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：group.rs +3 单测（ipv4_only 丢 AAAA、prefer_ipv6 排序、ipv6_only 拒绝纯 A 成员），`anovex-runtime/tests/dns_group_strategy_e2e.rs` +2（真 UDP 双栈上游→ipv4_only 组只出 IPv4、ipv6_only 组只出 IPv6）。
 - 全量闭环：`cargo test --workspace`（213 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - detour 评估：`Dialer::dial_tcp` 返回具体 TcpStream，而 `Outbound::connect` 返回 `Box<dyn OutboundStream>`，类型不匹配；且 DNS 在 build 顺序上先于 outbound 构建。detour 完整支持需重构 DNS transport 连接抽象 + 调整 build 顺序，作为独立模块继续推进（当前 udp/tcp/tls/quic detour 仍显式 Unsupported）。
+
+## 2026-12-03 DNS detour（dns.servers[].detour，tcp/tls 走出站）
+- 背景：`DnsServer.detour` 配置层已有且 validate 校验引用，但数据面被 build_exchange 显式拒绝（仅声称 https 支持，实际 HttpsTransport 根本没用 detour——静默忽略 bug）。sing-box 参考副本不含 route/dns 实现，按 detour 语义自实现。
+- 障碍：`Dialer::dial_tcp` 返回具体 TcpStream，无法桥接 `Outbound::connect` 的 `Box<dyn OutboundStream>`；且 DNS 在 build 顺序上先于出站构建。依赖环：build_dns 需 registry ← build_route 需 probe ← probe.set_dns_engine 需 dns。
+- 解环 + 抽象：
+  - anovex-common/dial.rs 新增 `IoStream` marker trait + `BoxedStream = Pin<Box<dyn IoStream>>` + `StreamConnector` trait（connect→BoxedStream）；`DirectDialer` 实现 StreamConnector。
+  - anovex-dns/client/stream.rs：`Stream` 枚举改用 BoxedStream；StreamTransport 的 dialer→connector（Arc<dyn StreamConnector>）；tcp/tls 构造器与 connect() 相应改；`exchange_over_stream` 改 pub。
+  - anovex-route/dns_detour.rs（新增）：`OutboundConnector` 包装 `Arc<dyn Outbound>`，把 SocksAddr 转 OutboundTarget 后调 outbound.connect，boxed 成 BoxedStream；lib.rs 导出。
+  - build.rs：RouteBuild 增 registry 并返回；build 顺序改为 probe→build_route(得 registry)→build_dns(registry)→probe.set_dns_engine；build_exchange 增 registry 参数，detour tag 经 registry 查出站→OutboundConnector；tcp/tls 支持 detour，udp/quic/h3/https 显式 Unsupported（修正 https 静默忽略）。
+- 测试：anovex-route/dns_detour.rs +1 单测（connector 双向流 echo）；`anovex-runtime/tests/dns_detour_e2e.rs` +2（真 TCP DNS 上游经 direct 出站 detour resolve 成功；未知出站 config 期拒绝 + udp detour build 期拒绝）。
+- 全量闭环：`cargo test --workspace`（216 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展。
