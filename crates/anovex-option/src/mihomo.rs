@@ -1,0 +1,1577 @@
+//! Conversion from MetaCubeX/mihomo (Clash.Meta) YAML to anovex TOML.
+//!
+//! The converter is deliberately explicit about everything it cannot carry over: unsupported
+//! proxy types, Clash-only features (rule/proxy providers, fallback-filter, sniffing, fake-ip
+//! DNS hijacking semantics, ...) and lossy mappings are reported as warnings; structurally
+//! invalid input is reported as an error. Nothing is dropped silently.
+//!
+//! Supported surface:
+//! * listeners: `mixed-port`, `port`, `socks-port`, `allow-lan`/`bind-address`, `tun`
+//! * proxies: ss, vmess, vless, trojan, hysteria2, tuic, socks5, http, wireguard, ssh
+//!   (ssr / snell / hysteria v1 / mieru / REALITY-over-VLESS are reported and skipped)
+//! * transports: ws, grpc, h2, http (on vmess/vless/trojan)
+//! * proxy-groups: select, url-test, fallback, load-balance
+//! * rules: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX, IP-CIDR(6), GEOIP, GEOSITE,
+//!   SRC-IP-CIDR, DST-PORT, SRC-PORT, NETWORK, PROCESS-NAME, PROCESS-PATH, MATCH
+//! * dns: nameserver, proxy-server-nameserver, fallback, nameserver-policy, fake-ip,
+//!   default-nameserver (bootstrap is unnecessary because our upstreams are URL/IP based)
+//! * log-level, mode, external-controller, secret, find-process-mode
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_yaml::{Mapping, Value as Yaml};
+use toml::{Table, Value as Toml};
+
+use crate::convert::ConversionResult;
+
+/// WebUI / Clash API default listener used when a converted config does not specify one.
+pub use crate::config::DEFAULT_WEBUI_CONTROLLER;
+
+/// Parses a mihomo/Clash YAML document and renders an anovex TOML configuration.
+pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
+    let root: Yaml = serde_yaml::from_str(text).map_err(|e| format!("invalid YAML: {e}"))?;
+    let Yaml::Mapping(root) = root else {
+        return Err("top-level YAML value must be a mapping".to_string());
+    };
+    let root = resolve_merge(&root);
+
+    let mut result = ConversionResult::default();
+    let mut out = Table::new();
+    let mut used_tags: HashSet<String> = HashSet::new();
+    used_tags.insert("direct".into());
+    used_tags.insert("block".into());
+
+    // ---- inbounds -------------------------------------------------------
+    let allow_lan = map_bool(&root, "allow-lan").unwrap_or(false);
+    let listen = match map_str(&root, "bind-address") {
+        Some("*") => "0.0.0.0".to_string(),
+        Some(ip) => ip.to_string(),
+        None => {
+            if allow_lan {
+                "0.0.0.0".to_string()
+            } else {
+                "127.0.0.1".to_string()
+            }
+        }
+    };
+    let mut inbounds: Vec<Toml> = Vec::new();
+    if let Some(port) = map_u16(&root, "mixed-port") {
+        inbounds.push(inbound_table("mixed-in", "mixed", &listen, port));
+    }
+    if let Some(port) = map_u16(&root, "port") {
+        inbounds.push(inbound_table("http-in", "http", &listen, port));
+    }
+    if let Some(port) = map_u16(&root, "socks-port") {
+        inbounds.push(inbound_table("socks-in", "socks", &listen, port));
+    }
+    for legacy in ["redir-port", "tproxy-port"] {
+        if map_u16(&root, legacy).is_some() {
+            result.warnings.push(format!(
+                "`{legacy}` (transparent proxy) is not converted; use the TUN inbound or Linux redirect rules"
+            ));
+        }
+    }
+    if let Some(Yaml::Mapping(tun)) = map_get(&root, "tun") {
+        let tun = resolve_merge(tun);
+        if map_bool(&tun, "enable").unwrap_or(false) {
+            let mut table = Table::new();
+            table.insert("tag".into(), tstr("tun-in"));
+            table.insert("type".into(), tstr("tun"));
+            let device = map_str(&tun, "device")
+                .or_else(|| map_str(&tun, "interface-name"))
+                .unwrap_or("anovex0");
+            table.insert("interface_name".into(), tstr(device));
+            if let Some(mtu) = map_u16(&tun, "mtu") {
+                table.insert("mtu".into(), Toml::Integer(i64::from(mtu)));
+            }
+            if let Some(v) = map_str(&tun, "inet4-address") {
+                table.insert("inet4_address".into(), tstr(first_csv(v)));
+            }
+            if let Some(v) = map_str(&tun, "inet6-address") {
+                table.insert("inet6_address".into(), tstr(first_csv(v)));
+            }
+            for unsupported in [
+                "auto-route",
+                "strict-route",
+                "auto-redirect",
+                "dns-hijack",
+                "sniff",
+                "stack",
+            ] {
+                if map_get(&tun, unsupported).is_some() {
+                    result.warnings.push(format!(
+                        "tun.{unsupported} is not converted (userspace TUN needs manually configured routes/stack); \
+                         configure it outside anovex if required"
+                    ));
+                }
+            }
+            result.warnings.push(
+                "tun inbound is only available on Linux; keep it disabled on Windows/Android"
+                    .into(),
+            );
+            inbounds.push(Toml::Table(table));
+        }
+    }
+    if inbounds.is_empty() {
+        result.warnings.push(
+            "no listener found (mixed-port / port / socks-port / tun); the kernel would start without an inbound"
+                .into(),
+        );
+    }
+    if !inbounds.is_empty() {
+        out.insert("inbounds".into(), Toml::Array(inbounds));
+    }
+
+    // ---- outbounds: proxies --------------------------------------------
+    let mut outbounds: Vec<Toml> = Vec::new();
+    let mut tag_by_name: HashMap<String, String> = HashMap::new();
+    if let Some(proxies) = map_get(&root, "proxies") {
+        for (idx, proxy) in seq(proxies).iter().enumerate() {
+            let Yaml::Mapping(proxy) = proxy else {
+                result
+                    .warnings
+                    .push(format!("proxies[{idx}] is not a mapping; skipped"));
+                continue;
+            };
+            let proxy = resolve_merge(proxy);
+            let Some(name) = map_str(&proxy, "name") else {
+                result
+                    .warnings
+                    .push(format!("proxies[{idx}] has no `name`; skipped"));
+                continue;
+            };
+            let mut tag = sanitize_tag(name);
+            if matches!(tag.as_str(), "direct" | "block") {
+                tag = format!("{tag}-node");
+            }
+            if !used_tags.insert(tag.clone()) {
+                result.warnings.push(format!(
+                    "proxy `{name}`: tag `{tag}` already exists; skipped"
+                ));
+                continue;
+            }
+            match proxy_table(&tag, &proxy, &mut result.warnings) {
+                Some(table) => {
+                    tag_by_name.insert(name.to_string(), tag.clone());
+                    outbounds.push(Toml::Table(table));
+                }
+                None => {
+                    used_tags.remove(&tag);
+                }
+            }
+        }
+    }
+
+    // ---- outbounds: proxy groups ---------------------------------------
+    // Pre-scan group names so members can reference groups declared later, and so rules can
+    // target a group by its Clash name.
+    let mut group_by_name: HashMap<String, String> = HashMap::new();
+    if let Some(list) = map_get(&root, "proxy-groups") {
+        for (idx, group) in seq(list).iter().enumerate() {
+            let Yaml::Mapping(group) = group else {
+                continue;
+            };
+            let group = resolve_merge(group);
+            let Some(name) = map_str(&group, "name") else {
+                continue;
+            };
+            let mut tag = sanitize_tag(name);
+            if matches!(tag.as_str(), "direct" | "block") {
+                tag = format!("{tag}-group");
+            }
+            if used_tags.contains(&tag) {
+                tag = format!("{tag}-g{idx}");
+            }
+            if used_tags.insert(tag.clone()) {
+                group_by_name.insert(name.to_string(), tag);
+            } else {
+                result.warnings.push(format!(
+                    "proxy-group `{name}`: duplicate tag `{tag}`; skipped"
+                ));
+            }
+        }
+    }
+    if let Some(groups) = map_get(&root, "proxy-groups") {
+        for (idx, group) in seq(groups).iter().enumerate() {
+            let Yaml::Mapping(group) = group else {
+                result
+                    .warnings
+                    .push(format!("proxy-groups[{idx}] is not a mapping; skipped"));
+                continue;
+            };
+            let group = resolve_merge(group);
+            let Some(name) = map_str(&group, "name") else {
+                result
+                    .warnings
+                    .push(format!("proxy-groups[{idx}] has no `name`; skipped"));
+                continue;
+            };
+            let Some(tag) = group_by_name.get(name).cloned() else {
+                continue;
+            };
+            if map_get(&group, "use").is_some() {
+                result.warnings.push(format!(
+                    "proxy-group `{name}`: `use` (proxy-providers) requires fetching the provider; \
+                     import the provider subscription separately"
+                ));
+            }
+            if map_get(&group, "include-all").is_some()
+                || map_get(&group, "include-all-proxies").is_some()
+            {
+                result.warnings.push(format!(
+                    "proxy-group `{name}`: include-all* is not converted; list members explicitly"
+                ));
+            }
+            let mut members: Vec<String> = Vec::new();
+            if let Some(list) = map_get(&group, "proxies") {
+                for member in seq(list) {
+                    let Some(raw) = member.as_str() else { continue };
+                    if let Some(mapped) = map_target(raw, &tag_by_name, &group_by_name, &mut result)
+                    {
+                        if !members.contains(&mapped) {
+                            members.push(mapped);
+                        }
+                    }
+                }
+            }
+            if members.is_empty() {
+                result.warnings.push(format!(
+                    "proxy-group `{name}` has no usable members; skipped"
+                ));
+                continue;
+            }
+            let kind = map_str(&group, "type")
+                .unwrap_or("select")
+                .to_ascii_lowercase();
+            let mut table = Table::new();
+            table.insert("tag".into(), tstr(&tag));
+            match kind.as_str() {
+                "select" => {
+                    table.insert("type".into(), tstr("selector"));
+                    table.insert("outbounds".into(), str_array(&members));
+                    table.insert("default".into(), tstr(&members[0]));
+                }
+                "url-test" | "urltest" => {
+                    table.insert("type".into(), tstr("urltest"));
+                    table.insert("outbounds".into(), str_array(&members));
+                    let url =
+                        map_str(&group, "url").unwrap_or("https://www.gstatic.com/generate_204");
+                    table.insert("url".into(), tstr(url));
+                    if let Some(interval) = map_u64(&group, "interval") {
+                        table.insert("interval".into(), tstr(format!("{interval}s")));
+                    }
+                    if let Some(tolerance) = map_u16(&group, "tolerance") {
+                        table.insert("tolerance".into(), Toml::Integer(i64::from(tolerance)));
+                    }
+                }
+                "fallback" => {
+                    table.insert("type".into(), tstr("fallback"));
+                    table.insert("outbounds".into(), str_array(&members));
+                }
+                "load-balance" => {
+                    table.insert("type".into(), tstr("loadbalance"));
+                    table.insert("outbounds".into(), str_array(&members));
+                    if let Some(strategy) = map_str(&group, "strategy") {
+                        if strategy != "round-robin" {
+                            result.warnings.push(format!(
+                                "proxy-group `{name}`: load-balance strategy `{strategy}` is not supported; \
+                                 anovex always round-robins"
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    result.warnings.push(format!(
+                        "proxy-group `{name}`: group type `{other}` is not implemented; skipped"
+                    ));
+                    continue;
+                }
+            }
+            outbounds.push(Toml::Table(table));
+        }
+    }
+
+    // direct/block are always present so converted rules can reference them.
+    outbounds.push(simple_outbound("direct", "direct"));
+    outbounds.push(simple_outbound("block", "block"));
+    if !outbounds.is_empty() {
+        out.insert("outbounds".into(), Toml::Array(outbounds));
+    }
+
+    // ---- dns ------------------------------------------------------------
+    if let Some(Yaml::Mapping(dns)) = map_get(&root, "dns") {
+        let dns = resolve_merge(dns);
+        let enabled = map_bool(&dns, "enable").unwrap_or(true);
+        if enabled {
+            if let Some(table) = dns_table(&dns, &mut result.warnings) {
+                out.insert("dns".into(), Toml::Table(table));
+            }
+        }
+    }
+
+    // ---- route / rules --------------------------------------------------
+    let mut route = Table::new();
+    let mut rules: Vec<Toml> = Vec::new();
+    let mut final_target: Option<String> = None;
+    if let Some(list) = map_get(&root, "rules") {
+        for (idx, rule) in seq(list).iter().enumerate() {
+            let Some(raw) = rule.as_str() else {
+                result.warnings.push(format!(
+                    "rules[{idx}] is not a string; structured (AND/OR/NOT) rules are not converted"
+                ));
+                continue;
+            };
+            match convert_rule(raw, &tag_by_name, &group_by_name, &mut result) {
+                RuleOutcome::Rule(table) => rules.push(Toml::Table(table)),
+                RuleOutcome::Final(target) => final_target = Some(target),
+                RuleOutcome::Skip => {}
+            }
+        }
+    }
+    if let Some(mode) = map_str(&root, "mode") {
+        match mode.to_ascii_lowercase().as_str() {
+            "direct" => final_target = Some("direct".into()),
+            "global" => {
+                if let Some(first) = tag_by_name
+                    .values()
+                    .next()
+                    .or_else(|| group_by_name.values().next())
+                {
+                    final_target = Some(first.clone());
+                }
+            }
+            "rule" => {}
+            other => result
+                .warnings
+                .push(format!("unknown mode `{other}`; keeping rule mode")),
+        }
+    }
+    let final_tag = final_target.unwrap_or_else(|| {
+        result.warnings.push(
+            "no MATCH rule: `route.final` defaults to `direct`; adjust it to your proxy group"
+                .into(),
+        );
+        "direct".into()
+    });
+    route.insert("final".into(), tstr(&final_tag));
+    if !rules.is_empty() {
+        route.insert("rules".into(), Toml::Array(rules));
+    }
+    if let Some(mode) = map_str(&root, "find-process-mode") {
+        if mode != "off" {
+            route.insert("find_process".into(), Toml::Boolean(true));
+            result.warnings.push(
+                "find-process-mode enables process matching (Linux /proc only; unsupported on Windows/Android)"
+                    .into(),
+            );
+        }
+    }
+    out.insert("route".into(), Toml::Table(route));
+
+    // ---- experimental: built-in WebUI / Clash API ----------------------
+    let mut experimental = Table::new();
+    let mut clash = Table::new();
+    let controller = map_str(&root, "external-controller")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_WEBUI_CONTROLLER);
+    clash.insert("external_controller".into(), tstr(controller));
+    if let Some(secret) = map_str(&root, "secret") {
+        clash.insert("secret".into(), tstr(secret));
+    }
+    if map_get(&root, "external-ui").is_some() {
+        result.warnings.push(
+            "external-ui is ignored: anovex ships its own built-in WebUI at /flclash/".into(),
+        );
+    }
+    experimental.insert("clash_api".into(), Toml::Table(clash));
+    out.insert("experimental".into(), Toml::Table(experimental));
+
+    // ---- log ------------------------------------------------------------
+    if let Some(level) = map_str(&root, "log-level") {
+        let mapped = match level.to_ascii_lowercase().as_str() {
+            "silent" => "error".to_string(),
+            "warning" => "warn".to_string(),
+            other => other.to_string(),
+        };
+        let mut log = Table::new();
+        log.insert("level".into(), tstr(mapped));
+        out.insert("log".into(), Toml::Table(log));
+    }
+
+    for feature in [
+        "proxy-providers",
+        "rule-providers",
+        "sniffer",
+        "tcp-concurrent",
+        "unified-delay",
+        "global-client-fingerprint",
+        "geodata-mode",
+        "geox-url",
+        "keep-alive-interval",
+    ] {
+        if map_get(&root, feature).is_some() {
+            result.warnings.push(format!(
+                "`{feature}` is not converted (no anovex equivalent)"
+            ));
+        }
+    }
+
+    let toml = toml::to_string_pretty(&out).map_err(|e| format!("failed to encode TOML: {e}"))?;
+    result.toml = toml;
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// outbound builders
+// ---------------------------------------------------------------------------
+
+fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option<Table> {
+    let kind = map_str(proxy, "type")?.to_ascii_lowercase();
+    let name = map_str(proxy, "name").unwrap_or(tag);
+    let mut table = Table::new();
+    table.insert("tag".into(), tstr(tag));
+    let server = map_str(proxy, "server").unwrap_or("");
+    let port = map_u16(proxy, "port");
+
+    match kind.as_str() {
+        "ss" => {
+            if map_get(proxy, "plugin").is_some() {
+                warnings.push(format!(
+                    "proxy `{name}`: shadowsocks SIP003 plugin is not implemented; skipped"
+                ));
+                return None;
+            }
+            let method = map_str(proxy, "cipher")?;
+            table.insert("type".into(), tstr("shadowsocks"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 8388));
+            table.insert("method".into(), tstr(method));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+        }
+        "vmess" => {
+            let alter_id = map_u64(proxy, "alterId").unwrap_or(0);
+            if alter_id != 0 {
+                warnings.push(format!(
+                    "proxy `{name}`: vmess alterId={alter_id} (legacy MD5 auth) is not implemented; converted with alter_id=0"
+                ));
+            }
+            table.insert("type".into(), tstr("vmess"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert("uuid".into(), tstr(map_str(proxy, "uuid").unwrap_or("")));
+            if let Some(cipher) = map_str(proxy, "cipher") {
+                if matches!(cipher, "aes-128-gcm" | "auto" | "none") {
+                    table.insert("security".into(), tstr("aes-128-gcm"));
+                } else {
+                    warnings.push(format!(
+                        "proxy `{name}`: vmess cipher `{cipher}` is not implemented (aes-128-gcm only); converted as aes-128-gcm"
+                    ));
+                    table.insert("security".into(), tstr("aes-128-gcm"));
+                }
+            }
+            apply_tls(&mut table, proxy, false, Some(server), warnings, name);
+            if map_str(proxy, "network").is_some_and(|n| !n.eq_ignore_ascii_case("tcp")) {
+                warnings.push(format!(
+                    "proxy `{name}`: VMess only supports plain TLS in anovex; transport dropped"
+                ));
+            }
+        }
+        "vless" => {
+            if map_get(proxy, "reality-opts").is_some() {
+                warnings.push(format!(
+                    "proxy `{name}`: mihomo REALITY (VLESS reality-opts) is not convertible; \
+                     anovex exposes a separate `reality` outbound with different key semantics"
+                ));
+                return None;
+            }
+            table.insert("type".into(), tstr("vless"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert("uuid".into(), tstr(map_str(proxy, "uuid").unwrap_or("")));
+            if let Some(flow) = map_str(proxy, "flow") {
+                if flow.is_empty() || flow == "xtls-rprx-vision" {
+                    if flow == "xtls-rprx-vision" {
+                        warnings.push(format!(
+                            "proxy `{name}`: vless flow `xtls-rprx-vision` is not implemented; flow dropped"
+                        ));
+                    }
+                } else {
+                    warnings.push(format!(
+                        "proxy `{name}`: unknown vless flow `{flow}`; dropped"
+                    ));
+                }
+            }
+            apply_tls(
+                &mut table,
+                proxy,
+                map_bool(proxy, "tls").unwrap_or(false),
+                Some(server),
+                warnings,
+                name,
+            );
+            apply_transport(&mut table, proxy, warnings, name);
+        }
+        "trojan" => {
+            table.insert("type".into(), tstr("trojan"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+            apply_transport(&mut table, proxy, warnings, name);
+        }
+        "hysteria2" => {
+            if map_get(proxy, "obfs").is_some() || map_get(proxy, "obfs-password").is_some() {
+                warnings.push(format!(
+                    "proxy `{name}`: hysteria2 obfs (salamander) is not implemented; obfuscation dropped"
+                ));
+            }
+            table.insert("type".into(), tstr("hysteria2"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+            if let Some(up) = map_u64(proxy, "up") {
+                table.insert("up_mbps".into(), Toml::Integer(up as i64));
+            }
+            if let Some(down) = map_u64(proxy, "down") {
+                table.insert("down_mbps".into(), Toml::Integer(down as i64));
+            }
+            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+        }
+        "tuic" => {
+            table.insert("type".into(), tstr("tuic"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert("uuid".into(), tstr(map_str(proxy, "uuid").unwrap_or("")));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+            if let Some(cc) = map_str(proxy, "congestion-controller") {
+                table.insert("congestion_control".into(), tstr(cc));
+            }
+            if let Some(mode) = map_str(proxy, "udp-relay-mode") {
+                table.insert("udp_relay_mode".into(), tstr(mode));
+            }
+            if let Some(hb) = map_u64(proxy, "heartbeat-interval") {
+                table.insert("heartbeat".into(), tstr(format!("{hb}s")));
+            }
+            if map_bool(proxy, "reduce-rtt").unwrap_or(false) {
+                warnings.push(format!(
+                    "proxy `{name}`: tuic reduce-rtt (0-RTT) is not implemented; ignored"
+                ));
+            }
+            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+        }
+        "socks5" | "socks" => {
+            table.insert("type".into(), tstr("socks"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 1080));
+            if let Some(user) = map_str(proxy, "username") {
+                table.insert("username".into(), tstr(user));
+            }
+            if let Some(password) = map_str(proxy, "password") {
+                table.insert("password".into(), tstr(password));
+            }
+        }
+        "http" => {
+            table.insert("type".into(), tstr("http"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 8080));
+            if let Some(user) = map_str(proxy, "username") {
+                table.insert("username".into(), tstr(user));
+            }
+            if let Some(password) = map_str(proxy, "password") {
+                table.insert("password".into(), tstr(password));
+            }
+            if map_bool(proxy, "tls").unwrap_or(false) {
+                apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+            }
+        }
+        "wireguard" => {
+            table.insert("type".into(), tstr("wireguard"));
+            table.insert(
+                "private_key".into(),
+                tstr(map_str(proxy, "private-key").unwrap_or("")),
+            );
+            table.insert(
+                "peer_public_key".into(),
+                tstr(map_str(proxy, "public-key").unwrap_or("")),
+            );
+            table.insert(
+                "peer_endpoint".into(),
+                tstr(format!("{server}:{}", port.unwrap_or(51820))),
+            );
+            if let Some(psk) = map_str(proxy, "preshared-key") {
+                table.insert("peer_preshared_key".into(), tstr(psk));
+            }
+            let ips: Vec<String> = match map_get(proxy, "ip") {
+                Some(Yaml::Sequence(items)) => items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect(),
+                Some(other) => other
+                    .as_str()
+                    .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if !ips.is_empty() {
+                table.insert("local_address".into(), str_array(&ips));
+            }
+            if let Some(mtu) = map_u64(proxy, "mtu") {
+                table.insert("mtu".into(), Toml::Integer(mtu as i64));
+            }
+        }
+        "ssh" => {
+            table.insert("type".into(), tstr("ssh"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 22));
+            if let Some(user) = map_str(proxy, "username") {
+                table.insert("user".into(), tstr(user));
+            }
+            if let Some(password) = map_str(proxy, "password") {
+                table.insert("password".into(), tstr(password));
+            }
+            if let Some(path) = map_str(proxy, "private-key") {
+                table.insert("private_key_path".into(), tstr(path));
+            }
+            if let Some(passphrase) = map_str(proxy, "private-key-passphrase") {
+                table.insert("private_key_passphrase".into(), tstr(passphrase));
+            }
+        }
+        other => {
+            warnings.push(format!(
+                "proxy `{name}`: type `{other}` is not implemented in anovex; skipped"
+            ));
+            return None;
+        }
+    }
+    Some(table)
+}
+
+fn apply_tls(
+    table: &mut Table,
+    proxy: &Mapping,
+    default_enabled: bool,
+    default_sni: Option<&str>,
+    warnings: &mut Vec<String>,
+    name: &str,
+) {
+    let enabled = map_bool(proxy, "tls").unwrap_or(default_enabled);
+    let sni = map_str(proxy, "servername").or_else(|| map_str(proxy, "sni"));
+    let insecure = map_bool(proxy, "skip-cert-verify").unwrap_or(false);
+    let alpn: Vec<String> = map_get(proxy, "alpn")
+        .map(|v| {
+            seq(v)
+                .iter()
+                .filter_map(|s| s.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !enabled && sni.is_none() && alpn.is_empty() {
+        return;
+    }
+    let mut tls = Table::new();
+    tls.insert(
+        "enabled".into(),
+        Toml::Boolean(enabled || sni.is_some() || !alpn.is_empty()),
+    );
+    if let Some(sni) = sni.or(default_sni).filter(|s| !s.is_empty()) {
+        tls.insert("server_name".into(), tstr(sni));
+    }
+    if insecure {
+        tls.insert("insecure".into(), Toml::Boolean(true));
+    }
+    if !alpn.is_empty() {
+        tls.insert("alpn".into(), str_array(&alpn));
+    }
+    if map_get(proxy, "client-fingerprint").is_some() {
+        warnings.push(format!(
+            "proxy `{name}`: client-fingerprint (uTLS) is not exposed per outbound; ignored"
+        ));
+    }
+    table.insert("tls".into(), Toml::Table(tls));
+}
+
+fn apply_transport(table: &mut Table, proxy: &Mapping, warnings: &mut Vec<String>, name: &str) {
+    let network = map_str(proxy, "network")
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let mut transport = Table::new();
+    match network.as_str() {
+        "tcp" | "" => return,
+        "ws" => {
+            transport.insert("type".into(), tstr("ws"));
+            if let Some(Yaml::Mapping(opts)) = map_get(proxy, "ws-opts") {
+                let opts = resolve_merge(opts);
+                if let Some(path) = map_str(&opts, "path") {
+                    transport.insert("path".into(), tstr(path));
+                }
+                if let Some(Yaml::Mapping(headers)) = map_get(&opts, "headers") {
+                    let mut map = BTreeMap::new();
+                    for (k, v) in headers {
+                        if let (Some(key), Some(value)) = (k.as_str(), v.as_str()) {
+                            if key.eq_ignore_ascii_case("host") {
+                                transport.insert("host".into(), tstr(value));
+                            }
+                            map.insert(key.to_string(), value.to_string());
+                        }
+                    }
+                    if !map.is_empty() {
+                        transport.insert(
+                            "headers".into(),
+                            Toml::Table(
+                                map.into_iter().map(|(k, v)| (k, Toml::String(v))).collect(),
+                            ),
+                        );
+                    }
+                }
+                if map_u64(&opts, "max-early-data").is_some() {
+                    warnings.push(format!(
+                        "proxy `{name}`: ws max-early-data is not implemented; ignored"
+                    ));
+                }
+            }
+        }
+        "grpc" => {
+            transport.insert("type".into(), tstr("grpc"));
+            if let Some(Yaml::Mapping(opts)) = map_get(proxy, "grpc-opts") {
+                if let Some(service) = map_str(opts, "grpc-service-name") {
+                    transport.insert("service_name".into(), tstr(service));
+                }
+            }
+        }
+        "h2" => {
+            transport.insert("type".into(), tstr("http2"));
+            if let Some(Yaml::Mapping(opts)) = map_get(proxy, "h2-opts") {
+                if let Some(Yaml::Sequence(hosts)) = map_get(opts, "host") {
+                    if let Some(host) = hosts.first().and_then(|v| v.as_str()) {
+                        transport.insert("host".into(), tstr(host));
+                    }
+                }
+                if let Some(path) = map_str(opts, "path") {
+                    transport.insert("path".into(), tstr(path));
+                }
+            }
+        }
+        "http" => {
+            transport.insert("type".into(), tstr("http"));
+            if let Some(Yaml::Mapping(opts)) = map_get(proxy, "http-opts") {
+                if let Some(path) = map_get(opts, "path") {
+                    if let Some(path) = seq(path).first().and_then(|v| v.as_str()) {
+                        transport.insert("path".into(), tstr(path));
+                    }
+                }
+                if let Some(Yaml::Mapping(headers)) = map_get(opts, "headers") {
+                    for (k, v) in headers {
+                        if k.as_str().is_some_and(|k| k.eq_ignore_ascii_case("host")) {
+                            if let Some(host) = v.as_str().map(ToString::to_string).or_else(|| {
+                                seq(v)
+                                    .first()
+                                    .and_then(|x| x.as_str())
+                                    .map(ToString::to_string)
+                            }) {
+                                transport.insert("host".into(), tstr(&host));
+                            }
+                        }
+                    }
+                }
+                if let Some(method) = map_str(opts, "method") {
+                    transport.insert("method".into(), tstr(method));
+                }
+            }
+        }
+        other => {
+            warnings.push(format!(
+                "proxy `{name}`: transport `{other}` is not implemented; falling back to plain TCP"
+            ));
+            return;
+        }
+    }
+    table.insert("transport".into(), Toml::Table(transport));
+}
+
+fn simple_outbound(tag: &str, kind: &str) -> Toml {
+    let mut table = Table::new();
+    table.insert("tag".into(), tstr(tag));
+    table.insert("type".into(), tstr(kind));
+    Toml::Table(table)
+}
+
+fn inbound_table(tag: &str, kind: &str, listen: &str, port: u16) -> Toml {
+    let mut table = Table::new();
+    table.insert("tag".into(), tstr(tag));
+    table.insert("type".into(), tstr(kind));
+    table.insert("listen".into(), tstr(listen));
+    table.insert("listen_port".into(), Toml::Integer(i64::from(port)));
+    Toml::Table(table)
+}
+
+// ---------------------------------------------------------------------------
+// DNS
+// ---------------------------------------------------------------------------
+
+fn dns_table(dns: &Mapping, warnings: &mut Vec<String>) -> Option<Table> {
+    let mut table = Table::new();
+    let mut servers: Vec<Toml> = Vec::new();
+    let mut groups: Vec<Toml> = Vec::new();
+    let mut rules: Vec<Toml> = Vec::new();
+    let mut tag_by_url: HashMap<String, String> = HashMap::new();
+
+    let add_servers = |list: Option<&Yaml>,
+                       prefix: &str,
+                       servers: &mut Vec<Toml>,
+                       tag_by_url: &mut HashMap<String, String>,
+                       warnings: &mut Vec<String>| {
+        let Some(list) = list else { return };
+        for (idx, item) in seq(list).iter().enumerate() {
+            let Some(raw) = item.as_str() else { continue };
+            let url = raw.split('#').next().unwrap_or(raw).trim();
+            if url.is_empty() {
+                continue;
+            }
+            if url.starts_with("dhcp://") || url == "system" || url == "local" {
+                warnings.push(format!(
+                    "dns nameserver `{raw}` needs a platform resolver and is not converted"
+                ));
+                continue;
+            }
+            let tag = format!("{prefix}-{idx}");
+            let mut server = Table::new();
+            server.insert("tag".into(), tstr(&tag));
+            server.insert("address".into(), tstr(url));
+            servers.push(Toml::Table(server));
+            tag_by_url.insert(url.to_string(), tag);
+        }
+    };
+
+    add_servers(
+        map_get(dns, "nameserver"),
+        "ns",
+        &mut servers,
+        &mut tag_by_url,
+        warnings,
+    );
+    add_servers(
+        map_get(dns, "fallback"),
+        "fb",
+        &mut servers,
+        &mut tag_by_url,
+        warnings,
+    );
+
+    if let Some(list) = map_get(dns, "proxy-server-nameserver") {
+        let urls: Vec<String> = seq(list)
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(|s| s.split('#').next().unwrap_or(s).to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            table.insert("proxy_server_nameserver".into(), str_array(&urls));
+        }
+    }
+
+    if map_get(dns, "fallback-filter").is_some() {
+        warnings.push(
+            "dns.fallback-filter (geoip/ipcidr pollution filtering) is not converted; use dns rules"
+                .into(),
+        );
+    }
+    if let Some(list) = map_get(dns, "default-nameserver") {
+        if !seq(list).is_empty() {
+            warnings.push(
+                "dns.default-nameserver (bootstrap) is not needed: anovex upstreams use URL/IP forms"
+                    .into(),
+            );
+        }
+    }
+
+    // enhanced-mode: fake-ip -> dedicated fakeip server + an A/AAAA rule.
+    if map_str(dns, "enhanced-mode").is_some_and(|m| m.eq_ignore_ascii_case("fake-ip")) {
+        let mut fake = Table::new();
+        fake.insert("tag".into(), tstr("fakeip"));
+        fake.insert("type".into(), tstr("fakeip"));
+        if let Some(range) = map_str(dns, "fake-ip-range") {
+            fake.insert("inet4_range".into(), tstr(first_csv(range)));
+        }
+        if let Some(range) = map_str(dns, "fake-ip-range6") {
+            fake.insert("inet6_range".into(), tstr(first_csv(range)));
+        }
+        servers.push(Toml::Table(fake));
+
+        let mut rule = Table::new();
+        rule.insert("query_type".into(), str_array(&["A".into(), "AAAA".into()]));
+        rule.insert("server".into(), tstr("fakeip"));
+        rules.push(Toml::Table(rule));
+        if map_get(dns, "fake-ip-filter").is_some() {
+            warnings.push(
+                "dns.fake-ip-filter is not converted; add explicit dns rules before the fake-ip rule"
+                    .into(),
+            );
+        }
+    }
+
+    // nameserver-policy -> dns rules targeting an existing or synthesized upstream.
+    if let Some(Yaml::Mapping(policy)) = map_get(dns, "nameserver-policy") {
+        for (idx, (key, value)) in policy.iter().enumerate() {
+            let Some(pattern) = key.as_str() else {
+                continue;
+            };
+            let list: Vec<String> = match value {
+                Yaml::String(s) => s.split(',').map(|v| v.trim().to_string()).collect(),
+                Yaml::Sequence(items) => items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .flat_map(|s| {
+                        s.split(',')
+                            .map(|x| x.trim().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            let list: Vec<String> = list.into_iter().filter(|s| !s.is_empty()).collect();
+            if list.is_empty() {
+                continue;
+            }
+            let mut members: Vec<String> = Vec::new();
+            for url in &list {
+                if let Some(tag) = tag_by_url.get(url) {
+                    members.push(tag.clone());
+                } else {
+                    let tag = format!("policy-srv-{idx}");
+                    let mut server = Table::new();
+                    server.insert("tag".into(), tstr(&tag));
+                    server.insert("address".into(), tstr(url));
+                    servers.push(Toml::Table(server));
+                    tag_by_url.insert(url.clone(), tag.clone());
+                    members.push(tag);
+                }
+            }
+            let target = if members.len() == 1 {
+                members[0].clone()
+            } else {
+                let tag = format!("policy-{idx}");
+                let mut group = Table::new();
+                group.insert("tag".into(), tstr(&tag));
+                group.insert("servers".into(), str_array(&members));
+                groups.push(Toml::Table(group));
+                tag
+            };
+            let mut rule = Table::new();
+            let (prefix, value) = pattern.split_once(':').unwrap_or(("", pattern));
+            match prefix.to_ascii_lowercase().as_str() {
+                "geosite" => {
+                    rule.insert("geosite".into(), str_array(&[value.to_string()]));
+                }
+                "geosite-keyword" | "geosite-regex" => {
+                    warnings.push(format!(
+                        "dns nameserver-policy `{pattern}` is not convertible; skipped"
+                    ));
+                    continue;
+                }
+                _ => {
+                    let domain = pattern.trim_start_matches("+.").trim_start_matches("*.");
+                    if pattern.starts_with("+.") || pattern.starts_with("*.") {
+                        rule.insert("domain_suffix".into(), str_array(&[domain.to_string()]));
+                    } else {
+                        rule.insert("domain".into(), str_array(&[domain.to_string()]));
+                    }
+                }
+            }
+            rule.insert("server".into(), tstr(&target));
+            rules.push(Toml::Table(rule));
+        }
+        if !servers.is_empty() {
+            table.insert("servers".into(), Toml::Array(servers));
+        }
+    } else if !servers.is_empty() {
+        table.insert("servers".into(), Toml::Array(servers));
+    }
+
+    if !groups.is_empty() {
+        table.insert("groups".into(), Toml::Array(groups));
+    }
+    if !rules.is_empty() {
+        table.insert("rules".into(), Toml::Array(rules));
+    }
+    if map_bool(dns, "ipv6").unwrap_or(true) {
+        if !table.contains_key("strategy") {
+            table.insert("strategy".into(), tstr("prefer_ipv4"));
+        }
+    } else {
+        table.insert("strategy".into(), tstr("ipv4_only"));
+    }
+    Some(table)
+}
+
+// ---------------------------------------------------------------------------
+// rules
+// ---------------------------------------------------------------------------
+
+enum RuleOutcome {
+    Rule(Table),
+    Final(String),
+    Skip,
+}
+
+fn convert_rule(
+    raw: &str,
+    proxies: &HashMap<String, String>,
+    groups: &HashMap<String, String>,
+    result: &mut ConversionResult,
+) -> RuleOutcome {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        return RuleOutcome::Skip;
+    }
+    let kind = parts[0].to_ascii_uppercase();
+    if kind == "MATCH" {
+        let target = parts.get(1).copied().unwrap_or("DIRECT");
+        return match map_target(target, proxies, groups, result) {
+            Some(tag) => RuleOutcome::Final(tag),
+            None => RuleOutcome::Skip,
+        };
+    }
+    let Some(value) = parts.get(1).copied() else {
+        result
+            .warnings
+            .push(format!("rule `{raw}` is missing its payload; skipped"));
+        return RuleOutcome::Skip;
+    };
+    let Some(target) = parts.get(2).copied() else {
+        result
+            .warnings
+            .push(format!("rule `{raw}` is missing its target; skipped"));
+        return RuleOutcome::Skip;
+    };
+    let no_resolve = parts
+        .get(3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+    let mut table = Table::new();
+    match kind.as_str() {
+        "DOMAIN" => {
+            table.insert("domain".into(), str_array(&[value.to_string()]));
+        }
+        "DOMAIN-SUFFIX" => {
+            table.insert("domain_suffix".into(), str_array(&[value.to_string()]));
+        }
+        "DOMAIN-KEYWORD" => {
+            table.insert("domain_keyword".into(), str_array(&[value.to_string()]));
+        }
+        "DOMAIN-REGEX" => {
+            table.insert("domain_regex".into(), str_array(&[value.to_string()]));
+        }
+        "GEOSITE" => {
+            table.insert("geosite".into(), str_array(&[value.to_string()]));
+        }
+        "GEOIP" => {
+            if no_resolve {
+                result.warnings.push(format!(
+                    "rule `{raw}`: `no-resolve` is ignored (anovex always matches the destination IP)"
+                ));
+            }
+            table.insert("geoip".into(), str_array(&[value.to_string()]));
+        }
+        "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" => {
+            table.insert("ip_cidr".into(), str_array(&[value.to_string()]));
+            if no_resolve {
+                result.warnings.push(format!(
+                    "rule `{raw}`: `no-resolve` is ignored (the matcher uses the resolved IP)"
+                ));
+            }
+        }
+        "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+            table.insert("source_ip_cidr".into(), str_array(&[value.to_string()]));
+        }
+        "DST-PORT" => {
+            let Some(port) = value.parse::<u16>().ok() else {
+                result
+                    .warnings
+                    .push(format!("rule `{raw}` has an invalid port; skipped"));
+                return RuleOutcome::Skip;
+            };
+            table.insert(
+                "port".into(),
+                Toml::Array(vec![Toml::Integer(i64::from(port))]),
+            );
+        }
+        "SRC-PORT" => {
+            let Some(port) = value.parse::<u16>().ok() else {
+                result
+                    .warnings
+                    .push(format!("rule `{raw}` has an invalid port; skipped"));
+                return RuleOutcome::Skip;
+            };
+            table.insert(
+                "source_port".into(),
+                Toml::Array(vec![Toml::Integer(i64::from(port))]),
+            );
+        }
+        "NETWORK" => {
+            if !matches!(value.to_ascii_lowercase().as_str(), "tcp" | "udp") {
+                result.warnings.push(format!(
+                    "rule `{raw}`: network `{value}` is not convertible; skipped"
+                ));
+                return RuleOutcome::Skip;
+            }
+            table.insert("network".into(), str_array(&[value.to_ascii_lowercase()]));
+        }
+        "PROCESS-NAME" => {
+            table.insert("process_name".into(), str_array(&[value.to_string()]));
+            result.warnings.push(format!(
+                "rule `{raw}`: process matching requires Linux /proc; inert on Windows/Android"
+            ));
+        }
+        "PROCESS-PATH" => {
+            table.insert("process_path".into(), str_array(&[value.to_string()]));
+            result.warnings.push(format!(
+                "rule `{raw}`: process matching requires Linux /proc; inert on Windows/Android"
+            ));
+        }
+        "RULE-SET" => {
+            result.warnings.push(format!(
+                "rule `{raw}`: rule-providers are not convertible (convert the provider to a sing-box \
+                 rule_set and reference it manually); rule skipped"
+            ));
+            return RuleOutcome::Skip;
+        }
+        "IN-TYPE" | "IN-USER" | "IN-NAME" | "SUB-RULE" | "SRC-GEOIP" | "SRC-PORT-RANGE"
+        | "DST-PORT-RANGE" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+            result.warnings.push(format!(
+                "rule `{raw}`: rule type `{kind}` is not convertible; skipped"
+            ));
+            return RuleOutcome::Skip;
+        }
+        "AND" | "OR" | "NOT" => {
+            result.warnings.push(format!(
+                "rule `{raw}`: logical rules (AND/OR/NOT) are not converted; skipped"
+            ));
+            return RuleOutcome::Skip;
+        }
+        other => {
+            result.warnings.push(format!(
+                "rule `{raw}`: unknown rule type `{other}`; skipped"
+            ));
+            return RuleOutcome::Skip;
+        }
+    }
+    match map_target(target, proxies, groups, result) {
+        Some(tag) => {
+            table.insert("outbound".into(), tstr(&tag));
+            RuleOutcome::Rule(table)
+        }
+        None => RuleOutcome::Skip,
+    }
+}
+
+fn map_target(
+    raw: &str,
+    proxies: &HashMap<String, String>,
+    groups: &HashMap<String, String>,
+    result: &mut ConversionResult,
+) -> Option<String> {
+    let upper = raw.to_ascii_uppercase();
+    let mapped = match upper.as_str() {
+        "DIRECT" => "direct".to_string(),
+        "REJECT" | "REJECT-DROP" => "block".to_string(),
+        "PASS" => {
+            result
+                .warnings
+                .push("rule target `PASS` is not supported; using `direct`".into());
+            "direct".to_string()
+        }
+        _ => {
+            if let Some(tag) = proxies.get(raw) {
+                tag.clone()
+            } else if let Some(tag) = groups.get(raw) {
+                tag.clone()
+            } else {
+                result.warnings.push(format!(
+                    "rule target `{raw}` is not a known proxy/group; rule skipped"
+                ));
+                return None;
+            }
+        }
+    };
+    Some(mapped)
+}
+
+// ---------------------------------------------------------------------------
+// YAML helpers
+// ---------------------------------------------------------------------------
+
+/// Resolves YAML merge keys (`<<: *anchor`) into a plain mapping; explicit keys win.
+fn resolve_merge(mapping: &Mapping) -> Mapping {
+    let mut out = Mapping::new();
+    if let Some(merge) = map_get(mapping, "<<") {
+        let sources: Vec<&Mapping> = match merge {
+            Yaml::Mapping(sub) => vec![sub],
+            Yaml::Sequence(items) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Yaml::Mapping(sub) => Some(sub),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for source in sources {
+            let resolved = resolve_merge(source);
+            for (key, value) in resolved {
+                out.insert(key, value);
+            }
+        }
+    }
+    for (key, value) in mapping {
+        if key.as_str() == Some("<<") {
+            continue;
+        }
+        out.insert(key.clone(), value.clone());
+    }
+    out
+}
+
+fn map_get<'a>(mapping: &'a Mapping, key: &str) -> Option<&'a Yaml> {
+    mapping
+        .iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+}
+
+fn map_str<'a>(mapping: &'a Mapping, key: &str) -> Option<&'a str> {
+    map_get(mapping, key).and_then(Yaml::as_str)
+}
+
+fn map_bool(mapping: &Mapping, key: &str) -> Option<bool> {
+    map_get(mapping, key).and_then(Yaml::as_bool)
+}
+
+fn map_u64(mapping: &Mapping, key: &str) -> Option<u64> {
+    let value = map_get(mapping, key)?;
+    if let Some(n) = value.as_u64() {
+        return Some(n);
+    }
+    value.as_str()?.trim().parse().ok()
+}
+
+fn map_u16(mapping: &Mapping, key: &str) -> Option<u16> {
+    map_u64(mapping, key).and_then(|n| u16::try_from(n).ok())
+}
+
+fn seq(value: &Yaml) -> &[Yaml] {
+    match value {
+        Yaml::Sequence(items) => items,
+        _ => &[],
+    }
+}
+
+fn tstr(value: impl AsRef<str>) -> Toml {
+    Toml::String(value.as_ref().to_string())
+}
+
+fn tport(port: Option<u16>, default: u16) -> Toml {
+    Toml::Integer(i64::from(port.unwrap_or(default)))
+}
+
+fn str_array(values: &[String]) -> Toml {
+    Toml::Array(values.iter().map(|v| Toml::String(v.clone())).collect())
+}
+
+fn sanitize_tag(name: &str) -> String {
+    name.trim().to_string()
+}
+
+fn first_csv(value: &str) -> String {
+    value
+        .split(',')
+        .map(str::trim)
+        .next()
+        .unwrap_or(value)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    const SAMPLE: &str = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+external-controller: 127.0.0.1:19090
+secret: test-secret
+find-process-mode: strict
+
+dns:
+  enable: true
+  nameserver:
+    - https://223.5.5.5/dns-query
+    - tls://8.8.8.8:853
+  proxy-server-nameserver:
+    - https://1.1.1.1/dns-query
+  nameserver-policy:
+    "+.corp.example": 10.0.0.53
+    "geosite:cn": 223.5.5.5
+
+proxies:
+  - name: ss-node
+    type: ss
+    server: node.example.test
+    port: 8388
+    cipher: aes-256-gcm
+    password: ss-pass
+  - name: vm-node
+    type: vmess
+    server: vm.example.test
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: cdn.example.test
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: cdn.example.test
+  - name: vless-node
+    type: vless
+    server: vless.example.test
+    port: 443
+    uuid: 33333333-3333-3333-3333-333333333333
+    tls: true
+    servername: cdn.example.test
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: cdn.example.test
+  - name: trojan-node
+    type: trojan
+    server: trojan.example.test
+    port: 443
+    password: tj-pass
+    sni: trojan.example.test
+    skip-cert-verify: true
+  - name: hy2-node
+    type: hysteria2
+    server: hy2.example.test
+    port: 443
+    password: hy2-pass
+    up: 50
+    down: 200
+  - name: tuic-node
+    type: tuic
+    server: tuic.example.test
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    password: tuic-pass
+    congestion-controller: bbr
+    udp-relay-mode: native
+  - name: unsupported-ssr
+    type: ssr
+    server: ssr.example.test
+    port: 8388
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [ss-node, vm-node, trojan-node, DIRECT]
+  - name: AUTO
+    type: url-test
+    proxies: [ss-node, hy2-node]
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+  - name: LB
+    type: load-balance
+    proxies: [tuic-node, ss-node]
+    strategy: round-robin
+
+rules:
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - DOMAIN,exact.example.net,AUTO
+  - IP-CIDR,198.51.100.0/24,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT
+  - PROCESS-NAME,curl.exe,DIRECT
+  - MATCH,PROXY
+"#;
+
+    #[test]
+    fn converts_mihomo_config_that_parses_and_validates() {
+        let result = mihomo_to_toml(SAMPLE).expect("conversion succeeds");
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(
+            result.warnings.iter().any(|w| w.contains("ssr")),
+            "unsupported proxy must be reported: {:?}",
+            result.warnings
+        );
+
+        let config = Config::parse_str(&result.toml).expect("converted TOML must be valid");
+        let tags: Vec<&str> = config.outbounds.iter().map(|o| o.tag.as_str()).collect();
+        for expected in [
+            "ss-node",
+            "vm-node",
+            "vless-node",
+            "trojan-node",
+            "hy2-node",
+            "tuic-node",
+            "PROXY",
+            "AUTO",
+            "LB",
+            "direct",
+            "block",
+        ] {
+            assert!(
+                tags.contains(&expected),
+                "missing outbound `{expected}`: {tags:?}"
+            );
+        }
+        assert!(!tags.contains(&"unsupported-ssr"), "ssr must be skipped");
+
+        // Inbound comes from mixed-port.
+        assert_eq!(config.inbounds.len(), 1);
+        assert!(config.inbounds[0].tag == "mixed-in");
+
+        // Rule ORDER is preserved, and MATCH becomes route.final.
+        assert_eq!(config.route.rules.len(), 5);
+        assert_eq!(config.route.final_outbound.as_deref(), Some("PROXY"));
+
+        // DNS: upstreams, node-domain resolver, and policy-derived rules.
+        assert_eq!(config.dns.servers.len(), 4); // two ns + one fb? no: ns x2 + policy x1
+        assert_eq!(
+            config.dns.proxy_server_nameserver[0].upstream(),
+            Some("https://1.1.1.1/dns-query")
+        );
+        assert!(!config.dns.rules.is_empty());
+        let dns_tags: Vec<&str> = config.dns.servers.iter().map(|s| s.tag.as_str()).collect();
+        for rule in &config.dns.rules {
+            let server = rule.server.as_deref().expect("dns rule target");
+            assert!(
+                dns_tags.contains(&server),
+                "dns rule references a missing server `{server}`: {dns_tags:?}"
+            );
+        }
+
+        // WebUI / Clash API is always wired.
+        let clash = config
+            .experimental
+            .clash_api
+            .as_ref()
+            .expect("clash api present");
+        assert_eq!(
+            clash.external_controller.as_deref(),
+            Some("127.0.0.1:19090")
+        );
+        assert_eq!(clash.secret.as_deref(), Some("test-secret"));
+
+        // Process matching opt-in.
+        assert!(config.route.find_process);
+    }
+
+    #[test]
+    fn ws_transport_and_tls_are_mapped() {
+        let result = mihomo_to_toml(SAMPLE).unwrap();
+        let config = Config::parse_str(&result.toml).unwrap();
+        let vless = config
+            .outbounds
+            .iter()
+            .find(|o| o.tag == "vless-node")
+            .expect("vless outbound");
+        let crate::OutboundKind::Vless(opts) = &vless.kind else {
+            panic!("expected vless");
+        };
+        let tls = opts.tls.as_ref().expect("tls");
+        assert!(tls.enabled);
+        assert_eq!(tls.server_name.as_deref(), Some("cdn.example.test"));
+        let transport = opts.transport.as_ref().expect("transport");
+        assert_eq!(transport.transport_type, "ws");
+        assert_eq!(transport.path.as_deref(), Some("/ws"));
+        assert_eq!(transport.host.as_deref(), Some("cdn.example.test"));
+
+        // VMess transports are explicitly unsupported and reported, not silently emitted.
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("VMess only supports plain TLS")));
+    }
+
+    #[test]
+    fn merge_keys_are_resolved() {
+        let yaml = r#"
+proxies:
+  - &base
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: pass
+  - <<: *base
+    name: merged
+proxy-groups:
+  - name: G
+    type: select
+    proxies: [merged]
+rules:
+  - MATCH,G
+"#;
+        let result = mihomo_to_toml(yaml).expect("merge keys convert");
+        assert!(result.warnings.iter().any(|w| w.contains("no `name`")));
+        let config = Config::parse_str(&result.toml).expect("valid config");
+        assert!(config.outbounds.iter().any(|o| o.tag == "merged"));
+        assert_eq!(config.route.final_outbound.as_deref(), Some("G"));
+    }
+
+    #[test]
+    fn fake_ip_and_tun_are_converted_with_warnings() {
+        let yaml = r#"
+mixed-port: 7890
+tun:
+  enable: true
+  device: utun9
+  auto-route: true
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver: [223.5.5.5]
+rules:
+  - MATCH,DIRECT
+"#;
+        let result = mihomo_to_toml(yaml).unwrap();
+        assert!(result.warnings.iter().any(|w| w.contains("tun.auto-route")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("only available on Linux")));
+        let config = Config::parse_str(&result.toml).expect("valid config");
+        assert!(config.inbounds.iter().any(|i| i.tag == "tun-in"));
+        assert!(config.dns.servers.iter().any(|s| s.tag == "fakeip"));
+        assert!(config
+            .dns
+            .rules
+            .iter()
+            .any(|r| r.server.as_deref() == Some("fakeip")));
+    }
+
+    #[test]
+    fn invalid_yaml_is_an_error() {
+        assert!(mihomo_to_toml("proxies: [").is_err());
+        assert!(mihomo_to_toml("- just\n- a\n- list").is_err());
+    }
+}

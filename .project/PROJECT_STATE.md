@@ -5,21 +5,22 @@
 - 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai）
 - 技术栈：Rust stable / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / smoltcp 0.11（proto-ipv4+ipv6）/ 自研 DNS 报文层
 - 当前阶段：sing-box 基准内可闭环模块完成；矩阵剩余入站 shadowtls/ssh（PLANNED）
-- 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour）；入站 shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通
+- 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour/Mihomo 配置转换与订阅导入/内置 WebUI 默认高位端口）；入站 shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通；Linux/Windows/Android 三平台编译验证（Android/Windows 为交叉 check）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master
-- 最新提交：本轮 feat：DNS-032 AtomDNS 能力对齐（prewarm/乐观窗口/按客户端分流 e2e/域名排名）+ 内置 WebUI「DNS 引擎」视图 + Clash API /dns/upstreams
-- 当前编译状态：`cargo build --workspace` 通过（Linux 与 Windows 均可编译）
-- 当前测试状态：`cargo test --workspace` 全绿（Linux CI 为准；Windows 本地 `cargo test --workspace -j 2` 全绿）；含 WireGuard 字节级参考握手向量、TUN IPv4/IPv6 TCP+UDP e2e、入站 hysteria2/tuic、DNS detour 全 6 种传输、proxy_server_nameserver（DoH 表格/URL 字符串、隔离、禁 detour、回退）、direct 入站/HTTP 出站/代理组/多协议/多传输/DNS detour/Clash/v2ray API/cache_file 等 e2e
+- 最新提交：本轮 feat：Mihomo/Clash YAML → TOML 转换 + 订阅导入（本地/URL/base64）+ 内置 WebUI 默认 127.0.0.1:9090 + 配置字段诚实边界（reject_ignored_fields）+ Windows/Android 交叉编译
+- 当前编译状态：`cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
+- 当前测试状态：`cargo test --workspace` 全绿（Linux；含 mihomo 转换单测 5、字段拒绝单测 6、mihomo 导入 runtime e2e 2）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector（anovex-common）
-  - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验、热加载 diff、sing-box JSON→TOML（anovex-option）
+  - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验（未实现字段显式拒绝）、热加载 diff、sing-box JSON→TOML、**Mihomo/Clash YAML→TOML**（anovex-option）
+  - **CLI 配置迁移：`convert`（auto/singbox/mihomo）+ `import`（本地文件 / HTTP(S) 订阅 / base64，校验后写盘）**（anovex-cli）
   - 域名/IP/端口/进程/用户匹配、规则编译、inline/local/remote 规则集、SRS 二进制、legacy GeoIP/GeoSite（anovex-match）
   - DNS 报文/缓存（LRU、负缓存、乐观刷新(窗口可配)、单飞、disable_expire、cache_file 持久化、prewarm 预热）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping/按客户端分流(source_ip_cidr)、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（专用直连引擎 + 出站注入 + 国内 DoH 回退）、审计/上游统计/域名排名 + Clash API /dns/upstreams + WebUI「DNS 引擎」视图（anovex-dns）
-  - Linux /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
+  - Linux/Android /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
   - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP（anovex-protocol）
-  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API
-- 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；urltest 仅测端点 TCP 延迟（未 through-tunnel）；接口/网络类型匹配器缺数据源；REALITY 认证 tag 为自定义 HMAC；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）
+  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 FlClash WebUI（默认高位端口 9090）
+- 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；urltest 仅测端点 TCP 延迟（未 through-tunnel）；接口/网络类型匹配器缺数据源；REALITY 认证 tag 为自定义 HMAC；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/REALITY-over-VLESS/rule-providers/逻辑规则（显式 warning）
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面
 - 最近更新日期：2026-12-03
-- 下一步开发方向：入站 shadowtls v3 → 入站 ssh → urltest through-tunnel 延迟 → 接口/网络类型匹配数据源
+- 下一步开发方向：入站 shadowtls v3 → 入站 ssh → urltest through-tunnel 延迟 → 接口/网络类型匹配数据源 → Mihomo 转换补齐 rule-providers/逻辑规则

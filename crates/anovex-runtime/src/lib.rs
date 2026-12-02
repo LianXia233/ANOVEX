@@ -180,8 +180,15 @@ impl Runtime {
         }
 
         // Clash-compatible API + embedded FlClash WebUI (experimental.clash_api).
+        // `external_controller` defaults to the designated high port (127.0.0.1:9090) so the
+        // built-in WebUI is always reachable when the section is enabled.
         if let Some(clash_opts) = &config.experimental.clash_api {
-            if let Some(controller) = &clash_opts.external_controller {
+            let controller = clash_opts
+                .external_controller
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(anovex_option::config::DEFAULT_WEBUI_CONTROLLER);
+            {
                 let addr: std::net::SocketAddr = controller.parse().map_err(|e| {
                     BuildError::Config(format!(
                         "experimental.clash_api.external_controller `{controller}`: {e}"

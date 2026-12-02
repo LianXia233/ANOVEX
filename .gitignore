@@ -1,4 +1,5 @@
 /target
+target-cross*/
 .tmp-tool-results/
 *.log
 .DS_Store

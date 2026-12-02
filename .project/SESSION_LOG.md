@@ -1,5 +1,18 @@
 # Development Session Log
 
+## 2026-12-03 Mihomo 配置转换/订阅导入 + WebUI 固定高位端口 + 三平台编译
+- 需求：全量检查仓库；吸收 MetaCubeX/mihomo（Clash.Meta）优点并支持其配置转换与导入；复查 sing-box 对齐遗漏；Linux/Android/Windows 全平台兼容；内置 WebUI 全面接线并指定高位端口；确保内核可编译、功能与 WebUI 正常。
+- 实现：
+  - `anovex-option/src/mihomo.rs`（新，约 1500 行）：`mihomo_to_toml` 把 Clash/Mihomo YAML 转为 ANOVEX TOML。端口→mixed/socks 入站、tun→TUN 入站、代理（ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh）、proxy-groups（select/url-test/fallback/load-balance）、规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/NETWORK/DST-PORT/SRC-PORT/MATCH）、DNS（nameserver/fallback/proxy-server-nameserver/nameserver-policy/fake-ip）、TLS 与 ws/httpupgrade/http/grpc/h2 传输；`resolve_merge` 处理 YAML `<<`；不支持项（SSR/snell/hysteria v1/REALITY-over-VLESS/rule-providers/逻辑规则）逐条 warning。
+  - CLI：`convert --format auto|singbox|mihomo` 自动识别；`import <url|file>` 拉取 http(s) 订阅（UA 声明）、base64 解码、转换、强制校验后写盘（默认 config.toml）。
+  - WebUI：`DEFAULT_WEBUI_CONTROLLER = "127.0.0.1:9090"`、`WEBUI_PATH = "/flclash/"`；`[experimental.clash_api]` 未配 `external_controller` 时默认绑定 9090，runtime 接线。
+  - 诚实边界：validate 新增 `reject_ignored_fields`，拒绝已解析未实现的出站/入站/route/TUN 字段；TUN stack 仅 gvisor/userspace；loadbalance 仅 round-robin；出站 network 仅 tcp。
+  - 跨平台：ICMP 与进程反查 cfg 扩至 Android；CI 新增 cross-compile 矩阵（windows-gnu、aarch64-linux-android）；本机两目标 `cargo check --workspace` 通过（NDK 26.1 clang wrapper）。
+- 测试：mihomo 单测 5 项、validate 字段拒绝单测 5 项、`mihomo_import_e2e`（YAML→TOML→runtime→SOCKS 隧道→WebUI API/静态页；默认 9090 端口绑定）2 项；全量 `cargo test --workspace -j 2` 324 项通过。
+- 文档：README、CHANGELOG、docs/ARCHITECTURE（5.1 跨平台 / 5.2 转换导入与 WebUI）、docs/FEATURE_MATRIX、examples/config.toml。
+- 下一步：入站 shadowtls/ssh（矩阵 PLANNED）、urltest through-tunnel、route 字段逐步实现并解除校验拒绝。
+- 脱敏检查：沙箱无 gitleaks，已用等效文本模式扫描本次全部待推送差异（凭据关键字 / 私钥 / 邮箱 / 手机号）；命中项均为测试占位值（test-secret、ss-pass、import-secret、change-me）与字段名，无真实凭据。
+
 ## 2026-12-03 DNS-032 AtomDNS 能力对齐 + 内置 WebUI DNS 引擎接线
 - 需求：DNS 能力对齐 https://github.com/jasonxtt/atomdns（不使用其 WebUI，把 DNS 能力接到内置 FlClash WebUI 上）。
 - 差距核查（对照 docs/reference-analysis/ATOMDNS_ANALYSIS.md 与代码）：多实例缓存/cache_file/DoQ/DoH3/ECS/组 strategy 此前已关闭；本轮关闭 requery 预热未接线、乐观窗口固定 300s、审计无排名、API 无 /dns/upstreams、WebUI 查询日志视图与后端形状不一致、按客户端分流缺 e2e。

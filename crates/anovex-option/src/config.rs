@@ -17,6 +17,12 @@ pub const LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error", "fa
 pub const LOG_FORMATS: &[&str] = &["text", "json"];
 pub const BACKOFF_MODES: &[&str] = &["exponential", "fixed", "linear"];
 
+/// Designated WebUI / Clash API listener used when `[experimental.clash_api]` is present but
+/// `external_controller` is omitted. A high port keeps it clear of privileged listeners.
+pub const DEFAULT_WEBUI_CONTROLLER: &str = "127.0.0.1:9090";
+/// Path under which the built-in WebUI is served on the Clash API listener.
+pub const WEBUI_PATH: &str = "/flclash/";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogOptions {

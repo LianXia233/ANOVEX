@@ -38,9 +38,12 @@
   - Recovery Engine：失败分类、指数/线性/固定退避、熔断与冷却、`SwitchOutbound` / `SwitchDnsServer` / `RestartDnsServer` / `ResetConnectionPool` / `FlushDnsCache` / `ReloadConfig` 真实执行与验证。
 - **控制面 API 与内置 WebUI（`anovex-api`）**
   - REST API（`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer 鉴权）。
-  - **Clash 兼容 API + 内置 FlClash WebUI**（`/flclash/` 编译进二进制，支持 `/flclash/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等）。
+  - **Clash 兼容 API + 内置 FlClash WebUI**：`[experimental.clash_api]` 启用，默认监听 **127.0.0.1:9090**（高位端口，无需 root），浏览器打开 `http://127.0.0.1:9090/flclash/`；支持 `/flclash/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等。
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
+- **配置迁移（`anovex convert` / `anovex import`）**
+  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy/fake-ip）与 TUN 映射；不支持项逐条告警而非静默丢弃。
+  - `anovex import` 支持 http(s) 订阅链接（含 base64 订阅）导入并校验后落盘。
 - **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
   - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。
   - Linux DNS 接管（`anovex takeover`：preflight、字节级备份、nftables/iptables 规则应用、回读验证、失败回滚与 `--simulate`）。
@@ -88,7 +91,7 @@
 | `crates/anovex-platform` | Linux `/proc` 进程反查、nftables/iptables DNS 接管、TUN 设备抽象（非 Linux 显式 `Unsupported`） |
 | `crates/anovex-api` | REST API、Clash 兼容 API + FlClash WebUI、v2ray StatsService gRPC API |
 | `crates/anovex-runtime` | 配置构建装配、运行时生命周期管理、Recovery 接线 |
-| `crates/anovex-cli` | `anovex` 二进制入口（`run` / `check` / `convert` / `probe` / `takeover`） |
+| `crates/anovex-cli` | `anovex` 二进制入口（`run` / `check` / `convert` / `import` / `probe` / `takeover`） |
 | `docs/` | [架构文档](docs/ARCHITECTURE.md)、[功能矩阵](docs/FEATURE_MATRIX.md)、[协议矩阵](docs/PROTOCOL_MATRIX.md)、[许可证说明](docs/LICENSE_NOTES.md) |
 | `examples/` | 示例配置 [config.toml](examples/config.toml) |
 
@@ -121,11 +124,17 @@ cargo bench -p anovex-probe
 # 校验配置文件
 anovex check examples/config.toml
 
-# 启动运行时
+# 启动运行时（WebUI 默认 http://127.0.0.1:9090/flclash/）
 anovex run --config examples/config.toml
 
-# 将 sing-box JSON 配置转换为 TOML
+# sing-box JSON → TOML（自动识别 JSON/YAML）
 anovex convert singbox.json -o config.toml
+
+# mihomo/Clash YAML → TOML（转换 + 校验）
+anovex convert clash.yaml -o config.toml --format mihomo --validate
+
+# 订阅导入：本地文件或 http(s) 订阅链接（base64/YAML 自动识别），校验后写盘
+anovex import https://example.com/sub?flag=clash -o config.toml
 
 # 主动网络探测
 anovex probe https://example.com

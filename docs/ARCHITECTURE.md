@@ -137,9 +137,24 @@ Clash API 系统管理类端点已赋予 ANOVEX 核心内真实语义（鉴权�
 ## 5.1 跨平台构建
 
 Linux 专属能力（`LinuxTunDevice`、`/proc` 进程反查、ICMP ping socket、resolv.conf/nftables
-接管）均以 `cfg(target_os = "linux")` 隔离；非 Linux 目标编译出同一套 API，运行到这些能力时
-返回明确的 `Unsupported`，而不是编译失败或静默直连。CI 增加 `windows-portability` 任务执行
-`cargo clippy --workspace --all-targets -- -D warnings`，防止 Linux 专属代码再次泄漏到公共路径。
+接管）均以 `cfg(target_os = "linux")` 隔离；进程反查与 ICMP ping socket 在 Android 同样可用
+（`cfg(any(target_os = "linux", target_os = "android"))`），TUN/DNS 接管在 Android 编译为显式
+`Unsupported`（需要 VpnService/特权，由宿主 App 提供）。非 Linux 目标编译出同一套 API，运行到
+这些能力时返回明确的 `Unsupported`，而不是编译失败或静默直连。CI 同时执行：
+`windows-portability`（windows-latest clippy `-D warnings`）与 `cross-compile` 矩阵
+（`x86_64-pc-windows-gnu`、`aarch64-linux-android` 的 `cargo check --workspace`）。
+
+## 5.2 配置转换、订阅导入与内置 WebUI
+
+`anovex-option/src/mihomo.rs` 提供 Mihomo/Clash YAML → ANOVEX TOML 的纯 Rust 转换（无外部
+二进制依赖），CLI 侧 `anovex convert --format mihomo` 与 `anovex import <url|file>` 复用同一条
+管线：读取（HTTP(S) 订阅 / 本地文件）→ 自动识别（YAML 或 sing-box JSON）→ 可选 base64 订阅
+解码 → 转换 → `Config::parse_str` 强制校验 → 原子写盘。未实现项（SSR/snell/hysteria v1、
+rule-providers、逻辑规则等）逐条输出 warning，不静默丢弃。
+
+内置 WebUI 由 `experimental.clash_api` 驱动，静态资源通过 `include_dir` 编译进二进制。
+未显式配置 `external_controller` 时默认监听 `127.0.0.1:9090`（高位端口，无需 root），
+浏览器打开 `http://127.0.0.1:9090/flclash/` 即可；REST/WS API 位于 `/flclash/api/*`。
 
 ## 6. 性能基准
 

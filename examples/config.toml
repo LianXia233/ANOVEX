@@ -13,6 +13,12 @@ strategy = "prefer_ipv4"
 cache_capacity = 8192
 timeout = "5s"
 
+# 节点域名解析（Mihomo proxy-server-nameserver 语义）：仅用于解析出站节点服务器域名，
+# 与主 DNS 完全隔离，仅直连（禁 detour）杜绝环回；订阅未下发时回退内置国内 DoH。
+# 支持 Mihomo 原生 URL 字符串或 [[dns.proxy_server_nameserver]] 表格形式。
+# 注意：必须写在 [[dns.servers]]/[[dns.rules]] 之前，否则会被 TOML 归入最后一个子表。
+proxy_server_nameserver = ["https://223.5.5.5/dns-query"]
+
 [[dns.servers]]
 tag = "dns-direct"
 address = "223.5.5.5"
@@ -24,11 +30,6 @@ address = "https://dns.google/dns-query"
 [[dns.rules]]
 domain_suffix = ["internal.example"]
 server = "dns-direct"
-
-# 节点域名解析（Mihomo proxy-server-nameserver 语义）：仅用于解析出站节点服务器域名，
-# 与主 DNS 完全隔离，仅直连（禁 detour）杜绝环回；订阅未下发时回退内置国内 DoH。
-# 支持 Mihomo 原生 URL 字符串或 [[dns.proxy_server_nameserver]] 表格形式。
-proxy_server_nameserver = ["https://223.5.5.5/dns-query"]
 
 [[inbounds]]
 tag = "mixed-in"
@@ -88,3 +89,9 @@ max_retries = 5
 retry_interval = "3s"
 backoff = "exponential"
 max_backoff = "60s"
+
+# 内置 WebUI / Clash 兼容 API（高位端口，无需 root）。
+# 浏览器打开 http://127.0.0.1:9090/flclash/ 即可；省略 external_controller 时默认就是该地址。
+[experimental.clash_api]
+external_controller = "127.0.0.1:9090"
+# secret = "change-me"

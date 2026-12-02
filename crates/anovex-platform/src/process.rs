@@ -265,7 +265,7 @@ mod tests {
         assert!(lookup.cache.lock().is_empty());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn resolves_local_process_by_peer_addr() {
         use std::net::TcpListener;

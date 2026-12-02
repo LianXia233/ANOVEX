@@ -1,15 +1,26 @@
-//! anovex CLI: run / check / convert / probe.
+//! anovex CLI: run / check / convert / import / probe.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anovex_option::convert::json_to_toml;
+use anovex_option::convert::{json_to_toml, ConversionResult};
 use anovex_option::load;
+use anovex_option::mihomo::mihomo_to_toml;
 use anovex_probe::engine::ProbeConfig;
 use anovex_probe::{Check, ProbeEngine, ProbeRequest, Target};
 use anovex_runtime::Runtime;
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ConfigFormat {
+    /// Detect from the document shape (JSON object vs YAML mapping).
+    Auto,
+    /// sing-box / anovex JSON configuration.
+    Singbox,
+    /// MetaCubeX/mihomo (Clash.Meta) YAML configuration.
+    Mihomo,
+}
 
 #[derive(Parser)]
 #[command(
@@ -34,11 +45,26 @@ enum Command {
         #[arg(default_value = "config.toml")]
         config: PathBuf,
     },
-    /// Convert a sing-box JSON configuration to TOML.
+    /// Convert a sing-box JSON or mihomo/Clash YAML configuration to TOML.
     Convert {
         input: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Source format; `auto` inspects the document.
+        #[arg(long, value_enum, default_value_t = ConfigFormat::Auto)]
+        format: ConfigFormat,
+        /// Validate the converted TOML before writing it.
+        #[arg(long)]
+        validate: bool,
+    },
+    /// Import a local file or subscription URL and write a validated anovex TOML config.
+    Import {
+        /// Local path or http(s) subscription URL.
+        source: String,
+        #[arg(short, long, default_value = "config.toml")]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t = ConfigFormat::Auto)]
+        format: ConfigFormat,
     },
     /// Manage the transactional DNS takeover (Linux).
     Takeover {
@@ -78,7 +104,17 @@ fn main() -> Result<()> {
         match cli.command {
             Command::Run { config } => run(config).await,
             Command::Check { config } => check(config),
-            Command::Convert { input, output } => convert(input, output),
+            Command::Convert {
+                input,
+                output,
+                format,
+                validate,
+            } => convert(input, output, format, validate),
+            Command::Import {
+                source,
+                output,
+                format,
+            } => import(source, output, format).await,
             Command::Probe {
                 target,
                 https,
@@ -126,30 +162,157 @@ fn check(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn convert(input: PathBuf, output: Option<PathBuf>) -> Result<()> {
+fn convert(
+    input: PathBuf,
+    output: Option<PathBuf>,
+    format: ConfigFormat,
+    validate: bool,
+) -> Result<()> {
     let text =
         std::fs::read_to_string(&input).with_context(|| format!("reading {}", input.display()))?;
-    let result = json_to_toml(&text).map_err(|e| anyhow::anyhow!("conversion failed: {e}"))?;
-    for warning in &result.warnings {
-        eprintln!("warning: {warning}");
-    }
-    for error in &result.errors {
-        eprintln!("error: {error}");
-    }
+    let result = convert_text(&text, format)?;
+    report(&result);
     if !result.errors.is_empty() {
         anyhow::bail!(
             "conversion produced {} error(s); output not written",
             result.errors.len()
         );
     }
+    if validate {
+        validate_generated(&result.toml)?;
+    }
+    write_output(&result.toml, output)
+}
+
+async fn import(source: String, output: PathBuf, format: ConfigFormat) -> Result<()> {
+    let text = if source.starts_with("http://") || source.starts_with("https://") {
+        fetch_subscription(&source).await?
+    } else {
+        std::fs::read_to_string(&source).with_context(|| format!("reading {source}"))?
+    };
+    let (text, decoded) = maybe_decode_base64(&text);
+    if decoded {
+        println!("input looked like a base64 subscription; decoded before conversion");
+    }
+    let result = convert_text(&text, format)?;
+    report(&result);
+    if !result.errors.is_empty() {
+        anyhow::bail!(
+            "conversion produced {} error(s); output not written",
+            result.errors.len()
+        );
+    }
+    validate_generated(&result.toml)?;
+    write_output(&result.toml, Some(output.clone()))?;
+    println!(
+        "imported into {} (WebUI: http://{} {} )",
+        output.display(),
+        anovex_option::config::DEFAULT_WEBUI_CONTROLLER,
+        anovex_option::config::WEBUI_PATH
+    );
+    Ok(())
+}
+
+fn convert_text(text: &str, format: ConfigFormat) -> Result<ConversionResult> {
+    let format = match format {
+        ConfigFormat::Auto => {
+            if text.trim_start().starts_with('{') {
+                ConfigFormat::Singbox
+            } else {
+                ConfigFormat::Mihomo
+            }
+        }
+        other => other,
+    };
+    match format {
+        ConfigFormat::Singbox => {
+            json_to_toml(text).map_err(|e| anyhow::anyhow!("conversion failed: {e}"))
+        }
+        ConfigFormat::Mihomo => {
+            mihomo_to_toml(text).map_err(|e| anyhow::anyhow!("conversion failed: {e}"))
+        }
+        ConfigFormat::Auto => unreachable!("auto is resolved above"),
+    }
+}
+
+fn report(result: &ConversionResult) {
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for error in &result.errors {
+        eprintln!("error: {error}");
+    }
+}
+
+fn validate_generated(toml_text: &str) -> Result<()> {
+    let config = anovex_option::Config::parse_str(toml_text)
+        .map_err(|e| anyhow::anyhow!("converted configuration is invalid: {e}"))?;
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!("converted configuration fails validation: {e}"))?;
+    println!(
+        "validated: inbounds={} outbounds={} dns_servers={} rules={}",
+        config.inbounds.len(),
+        config.outbounds.len(),
+        config.dns.servers.len(),
+        config.route.rules.len()
+    );
+    Ok(())
+}
+
+fn write_output(toml_text: &str, output: Option<PathBuf>) -> Result<()> {
     match output {
         Some(path) => {
-            std::fs::write(&path, &result.toml)?;
+            std::fs::write(&path, toml_text)?;
             println!("wrote {}", path.display());
         }
-        None => print!("{}", result.toml),
+        None => print!("{toml_text}"),
     }
     Ok(())
+}
+
+async fn fetch_subscription(url: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("anovex/0.1 (clash.meta compatible)")
+        .build()
+        .context("building HTTP client")?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("fetching {url}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("subscription fetch failed: HTTP {status}");
+    }
+    response.text().await.context("reading subscription body")
+}
+
+/// Subscriptions are frequently base64-encoded YAML. Returns the original text when decoding
+/// does not produce something that looks like a configuration document.
+fn maybe_decode_base64(text: &str) -> (String, bool) {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 64 || compact.contains(':') {
+        return (text.to_string(), false);
+    }
+    use base64::Engine;
+    for engine in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(&compact) {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                let trimmed = decoded.trim_start();
+                if trimmed.starts_with('{') || trimmed.contains(':') || trimmed.contains("proxies")
+                {
+                    return (decoded, true);
+                }
+            }
+        }
+    }
+    (text.to_string(), false)
 }
 
 async fn takeover(port: u16, simulate: bool, rollback: bool, resolv_conf: PathBuf) -> Result<()> {

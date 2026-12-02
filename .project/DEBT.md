@@ -18,3 +18,5 @@
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
 - TD-016 DoH 服务端未记录客户端 IP（axum ConnectInfo 接入），DoH 入站查询暂不参与按客户端分流；UDP/TCP/DoT 已支持。
 - TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（DoQ/DoH3/DoH(reqwest) 已复用）。
+- TD-018 Mihomo 转换未覆盖：SSR/snell/hysteria v1/vless REALITY 参数/rule-providers/逻辑规则（AND/OR/NOT）—— 转换时逐条 warning 跳过，不生成无效配置。
+- TD-019 已解析但未实现的配置字段（domain_strategy/packet_encoding/bind_interface/udp_over_tcp/入站 sniff/TUN auto_route 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。

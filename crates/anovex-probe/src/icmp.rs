@@ -3,20 +3,20 @@
 //! Raw sockets are attempted first only when permitted; otherwise the datagram interface is
 //! used, which requires `net.ipv4.ping_group_range` to include the current gid.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::io;
 use std::net::IpAddr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::net::SocketAddr;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::unix::AsyncFd;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::Interest;
 
 #[derive(Debug, Clone, Copy)]
@@ -25,7 +25,7 @@ pub struct IcmpOutcome {
     pub ttl: Option<u8>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub async fn ping(
     _target: IpAddr,
     _timeout: Duration,
@@ -36,7 +36,7 @@ pub async fn ping(
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub async fn ping(
     target: IpAddr,
     timeout: Duration,
@@ -99,7 +99,7 @@ pub async fn ping(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
     let fd = socket.as_raw_fd();
@@ -111,7 +111,7 @@ fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn echo_request(seq: u16) -> Vec<u8> {
     let mut packet = Vec::with_capacity(16);
     packet.push(8u8); // echo request
@@ -122,7 +122,7 @@ fn echo_request(seq: u16) -> Vec<u8> {
     packet
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
     match target {
         IpAddr::V4(_) => packet.len() >= 20 && packet[0] == 0 && packet[9] == 1,
@@ -130,7 +130,7 @@ fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
     match target {
         IpAddr::V4(_) if packet.len() >= 20 => Some(packet[8]),
@@ -139,7 +139,7 @@ fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn icmp_error_hint(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::PermissionDenied => {

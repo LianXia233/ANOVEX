@@ -53,6 +53,11 @@
 - [x] benches：criterion 三基准（anovex-dns/benches/dns_cache.rs 插入/热查/乐观过期/LRU/disable_expire；anovex-match/benches/rule_match.rs 大域名集/正则/规则集；anovex-probe/benches/probe_sched.rs 报告聚合 P50/P95/抖动/调度辅助），cargo bench 实测通过
 
 ## P3 - Low（2026-12-03 接手补充）
+- [x] CFG-002 Mihomo/Clash YAML → TOML 转换器（`anovex-option/src/mihomo.rs`）：端口/TUN、10 类代理、4 类代理组、13 类规则、DNS 段、merge key；不支持项逐条 warning
+- [x] CFG-003 CLI 配置迁移：`convert --format auto|singbox|mihomo` + `import <url|file>`（http(s) 订阅 UA、base64 解码、强制校验后写盘）
+- [x] UI-001 内置 WebUI 高位端口：`DEFAULT_WEBUI_CONTROLLER = 127.0.0.1:9090`，clash_api 未配地址时默认绑定，`/flclash/` 静态页 + API e2e
+- [x] CFG-004 配置字段诚实边界：`reject_ignored_fields` 拒绝已解析未实现的出站/入站/route/TUN 字段；loadbalance 仅 round-robin；出站 network 仅 tcp
+- [x] PLAT-003 Windows/Android 交叉编译：CI cross-compile 矩阵；ICMP/进程反查 cfg 扩至 Android；本机两目标 `cargo check` 通过
 - [x] DNS-032 AtomDNS 能力对齐 + 内置 WebUI 接线：`[dns.prewarm]` 预热接线 runtime、`[dns.optimistic] interval` 配置化、审计 top_domains 域名排名、Clash API `/dns/upstreams`、`/dns/queries` 视图形状对齐、WebUI「DNS 引擎」视图、按客户端分流 e2e（source_ip_cidr）—— 已实现并 e2e
 - [x] DNS-031 节点域名解析 `dns.proxy_server_nameserver`（Mihomo proxy-server-nameserver 语义）：专用仅直连引擎 + 出站 dialer/resolve_server 注入 + 国内 DoH 回退 + Mihomo URL/表格双格式 + e2e（隔离/仅节点域名/禁 detour/回退）—— 已实现并 e2e
 - [x] PLAT-002 跨平台编译：Linux 专属 TUN/geteuid/ICMP 按 `cfg(target_os="linux")` 隔离，非 Linux 返回显式 Unsupported；CI 新增 `windows-portability`（Windows clippy `-D warnings`）

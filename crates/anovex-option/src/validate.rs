@@ -458,11 +458,81 @@ impl Config {
                             ),
                         ));
                     }
+                    for (field, set) in [
+                        ("auto_route", o.auto_route),
+                        ("strict_route", o.strict_route),
+                        ("auto_redirect", o.auto_redirect),
+                        ("endpoint_independent_nat", o.endpoint_independent_nat),
+                        ("sniff", o.sniff),
+                        ("address", o.address.is_some()),
+                        ("inet4_address", o.inet4_address.is_some()),
+                        ("inet6_address", o.inet6_address.is_some()),
+                        ("udp_timeout", o.udp_timeout.is_some()),
+                    ] {
+                        if set {
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].{field}", inbound.tag),
+                                "route/address programming for TUN is not implemented; \
+                                 configure the interface address and routes with the OS",
+                            ));
+                        }
+                    }
+                    if let Some(stack) = &o.stack {
+                        if !matches!(stack.as_str(), "gvisor" | "userspace") {
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].stack", inbound.tag),
+                                format!(
+                                    "TUN stack `{stack}` is not implemented (only the userspace/gVisor-like stack exists)"
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
             if let InboundKind::Socks(o) = &inbound.kind {
                 validate_users(&o.users, &inbound.tag)?;
             }
+            reject_ignored_fields(
+                &inbound.raw,
+                &format!("inbounds[{}]", inbound.tag),
+                &[
+                    "sniff",
+                    "sniff_override_destination",
+                    "domain_strategy",
+                    "tcp_fast_open",
+                    "tcp_multi_path",
+                    "detour",
+                ],
+            )?;
+        }
+        if self.route.auto_detect_interface {
+            return Err(ConfigError::unsupported(
+                "route.auto_detect_interface",
+                "automatic default-interface detection is not implemented",
+            ));
+        }
+        if self
+            .route
+            .default_interface
+            .as_deref()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(ConfigError::unsupported(
+                "route.default_interface",
+                "binding outbound sockets to an interface is not implemented",
+            ));
+        }
+        if self.route.default_mark.is_some() {
+            return Err(ConfigError::unsupported(
+                "route.default_mark",
+                "socket marking (SO_MARK) is not implemented",
+            ));
+        }
+        if self.route.override_android_vpn {
+            return Err(ConfigError::unsupported(
+                "route.override_android_vpn",
+                "Android VPN bypass is not implemented",
+            ));
         }
         Ok(())
     }
@@ -849,17 +919,37 @@ impl Config {
                 }
                 OutboundKind::LoadBalance(o) => {
                     validate_group(&o.outbounds, &outbound.tag, &tags)?;
-                    if o.strategy.as_deref().is_some_and(|s| {
-                        !matches!(s, "round-robin" | "consistent-hash" | "least-conn")
-                    }) {
-                        return Err(ConfigError::invalid(
+                    if o.strategy.as_deref().is_some_and(|s| s != "round-robin") {
+                        return Err(ConfigError::unsupported(
                             format!("outbounds[{}].strategy", outbound.tag),
-                            "loadbalance strategy must be round-robin, consistent-hash or least-conn",
+                            "loadbalance only implements round-robin",
                         ));
                     }
                     if let Some(detour) = &o.detour {
                         check_detour(&tags, Some(detour.as_str()), &outbound.tag)?;
                     }
+                }
+            }
+            reject_ignored_fields(
+                &outbound.raw,
+                &format!("outbounds[{}]", outbound.tag),
+                &[
+                    "domain_strategy",
+                    "packet_encoding",
+                    "bind_interface",
+                    "udp_over_tcp",
+                    "global_padding",
+                    "authenticated_length",
+                ],
+            )?;
+            if let Some(network) = outbound.raw.get("network").and_then(|v| v.as_str()) {
+                if network != "tcp" && !network.is_empty() {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}].network", outbound.tag),
+                        format!(
+                            "outbound network restriction `{network}` is not implemented (both TCP and UDP are always available)"
+                        ),
+                    ));
                 }
             }
         }
@@ -1298,6 +1388,37 @@ fn require_port(port: Option<u16>, tag: &str) -> Result<(), ConfigError> {
         )),
         _ => Ok(()),
     }
+}
+
+/// Rejects fields that are parsed for schema parity but have no implementation behind them.
+/// Silently accepting them would make a configuration look effective when it is not.
+fn reject_ignored_fields(
+    raw: &toml::Table,
+    context: &str,
+    fields: &[&str],
+) -> Result<(), ConfigError> {
+    use toml::Value;
+    for field in fields {
+        let Some(value) = raw.get(*field) else {
+            continue;
+        };
+        let is_default = match value {
+            Value::Boolean(v) => !*v,
+            Value::String(v) => v.is_empty(),
+            Value::Integer(v) => *v == 0,
+            Value::Float(v) => *v == 0.0,
+            Value::Array(v) => v.is_empty(),
+            Value::Table(v) => v.is_empty(),
+            Value::Datetime(_) => false,
+        };
+        if !is_default {
+            return Err(ConfigError::unsupported(
+                format!("{context}.{field}"),
+                "this field is not implemented in this build; remove it (see docs/FEATURE_MATRIX.md)",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn register_listener(
@@ -1928,10 +2049,123 @@ pub fn parse_port_range(input: &str) -> Result<(u16, u16), String> {
 mod tests {
     use super::*;
 
+    fn unsupported_context(toml: &str) -> String {
+        match Config::parse_str(toml) {
+            Err(ConfigError::Unsupported { context, .. }) => context,
+            Err(other) => panic!("expected Unsupported, got {other:?}"),
+            Ok(_) => panic!("expected Unsupported, config was accepted:\n{toml}"),
+        }
+    }
+
     #[test]
     fn port_ranges() {
         assert_eq!(parse_port_range("1000-2000").unwrap(), (1000, 2000));
         assert_eq!(parse_port_range("443").unwrap(), (443, 443));
         assert!(parse_port_range("2000-1000").is_err());
+    }
+
+    #[test]
+    fn parsed_but_unimplemented_outbound_fields_are_rejected() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+bind_interface = "eth0"
+"#;
+        assert_eq!(
+            unsupported_context(toml),
+            "outbounds[direct].bind_interface"
+        );
+    }
+
+    #[test]
+    fn default_values_of_ignored_fields_are_accepted() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+bind_interface = ""
+"#;
+        Config::parse_str(toml).expect("empty/default values must not be rejected");
+    }
+
+    #[test]
+    fn parsed_but_unimplemented_inbound_fields_are_rejected() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen_port = 2080
+sniff = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "inbounds[mixed-in].sniff");
+    }
+
+    #[test]
+    fn loadbalance_only_implements_round_robin() {
+        let unsupported = r#"
+[route]
+final = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "lb"
+type = "loadbalance"
+outbounds = ["direct"]
+strategy = "consistent-hashing"
+"#;
+        assert_eq!(unsupported_context(unsupported), "outbounds[lb].strategy");
+
+        let supported = r#"
+[route]
+final = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "lb"
+type = "loadbalance"
+outbounds = ["direct"]
+strategy = "round-robin"
+"#;
+        Config::parse_str(supported).expect("round-robin is implemented");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tun_rejects_route_programming_fields() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[inbounds]]
+tag = "tun-in"
+type = "tun"
+interface_name = "anovex0"
+stack = "system"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "inbounds[tun-in].stack");
     }
 }

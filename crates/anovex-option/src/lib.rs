@@ -12,6 +12,7 @@ pub mod dns;
 pub mod duration;
 pub mod inbound;
 pub mod load;
+pub mod mihomo;
 pub mod outbound;
 pub mod route;
 pub mod rule;
