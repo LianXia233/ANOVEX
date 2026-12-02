@@ -25,7 +25,7 @@
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
 | 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP 0x401/UDP datagram | IMPLEMENTED / TESTED |
-| 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram | IMPLEMENTED / TESTED |
+| 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram + UoT 单向流（udp_relay_mode=quic） | IMPLEMENTED / TESTED |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | IMPLEMENTED / TESTED |
 | 出站 | wireguard (endpoint) / tor / ssh | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |

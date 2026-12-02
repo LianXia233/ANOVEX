@@ -59,7 +59,7 @@
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage |
-| tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制 |
+| tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；`udp_relay_mode=quic`（UoT）每包走单向流、按 ASSOC_ID 分流；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；udp_over_stream/zero_rtt 显式拒绝 |
 | shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
 | hysteria / ssh / tor / wireguard | protocol/* | — | PLANNED | — | ssh/tor/wireguard 未实现 |
 

@@ -153,3 +153,13 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：`shadowtls.rs` 5 项单测（ClientHello 形状、session_id HMAC 校验、KDF/XOR 往返、HMAC 链有序性、完整 v3 duplex roundtrip）+ `anovex-runtime/tests/shadowtls_e2e.rs`（真实 ShadowTLS v3 server：验 ClientHello HMAC→回 ServerHello→记录层验签/XOR/echo；SOCKS→st-out→server 全链路明文回环 + v2/空密码校验），共 7 项全通过。
 - 全量闭环：`cargo test --workspace`（194 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → tuic UoT → v2ray API → ssh/tor/wireguard/REALITY/uTLS。
+
+## 2026-12-02 TUIC v5 udp_relay_mode=quic（UoT，UDP over uni stream）
+- 参考：sing-box/sing-quic tuic `client_packet.go`（udpStream 分支）/ `client.go`（loopUniStreams、udpStream 开关）。确认 UoT 与 native 的 UDPMessage 线格式完全一致（pack() 相同），仅传输不同：每包一条 client-initiated uni stream（写后 Close），server 回复走 server-initiated uni stream；Dissociate 也走 uni stream `[05 03 ASSOC]`；心跳仍为 datagram。
+- `anovex-protocol::tuic`：
+  - `TuicSession` 增 `udp_stream_dispatch: Arc<Mutex<HashMap<u16, UnboundedSender<Bytes>>>>`；`establish()` 在 UoT 模式 spawn `accept_uni()` 循环，按 `[VER][CMD_PACKET][ASSOC:2]` 分流到对应 association 的 mpsc。
+  - 新增 `TuicUdpStreamSession`：`send_to` 每包 `open_uni()` 写 `build_packet_bytes` 后 `finish()`；`recv_from` 从 mpsc 取包后复用 `parse_packet_bytes`（含分片重组）；Drop 注销分流项并 fire-and-forget 发 Dissociate uni stream。
+  - `connect_udp_session()` 按 `udp_relay_mode=="quic"` 选择 UoT/native；validate 移除对 quic 的 unsupported，native/quic 均可用（udp_over_stream/zero_rtt 仍显式拒绝）。
+- 测试：`anovex-runtime/tests/tuic_e2e.rs` 新增 `start_uot_udp_server`（认证 uni stream + 客户端包 uni stream 收 + server uni stream 回复，转发到上游 UDP echo）+ `tuic_uot_udp_relay_through_real_server`（SOCKS UDP ASSOCIATE→tuic UoT→echo 全链路），并把 validate 测试改为断言 quic 模式可接受；tuic_e2e 4 项全通过。
+- 全量闭环：`cargo test --workspace`（195 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → v2ray API → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。

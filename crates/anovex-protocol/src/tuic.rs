@@ -12,6 +12,10 @@
 //! - UDP relay (native mode): QUIC unreliable datagrams carrying
 //!   `[0x05][0x02][ASSOC_ID:2][PKT_ID:2][FRAG_TOTAL:1][FRAG_ID:1][SIZE:2][ADDR][payload]`.
 //!   A heartbeat is a datagram `[0x05][0x04]`.
+//! - UDP relay (UoT / `udp_relay_mode=quic`): the same packet bytes are sent over one
+//!   **unidirectional stream per packet** (client→server); server replies arrive as
+//!   server-initiated unidirectional streams. Dissociate is a uni stream
+//!   `[0x05][0x03][ASSOC_ID:2]`.
 //! - `ADDR`: `[TYPE:1][ADDR:variable][PORT:2]`, TYPE ∈ {0x00 FQDN (len-prefixed),
 //!   0x01 IPv4, 0x02 IPv6, 0xff None}.
 //!
@@ -36,7 +40,7 @@ use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 const TUIC_ALPN: &str = "tuic-v5";
 const VERSION: u8 = 0x05;
@@ -186,6 +190,9 @@ impl AsyncWrite for TuicStream {
 
 struct TuicSession {
     conn: Connection,
+    /// UoT mode only: routes server-initiated unidirectional streams (each carrying one
+    /// UDP packet) to the association that owns the matching ASSOC_ID.
+    udp_stream_dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +381,48 @@ impl TuicOutbound {
             }
         });
 
-        Ok(TuicSession { conn })
+        // In UoT (`udp_relay_mode=quic`) the server delivers UDP packets over
+        // server-initiated unidirectional streams instead of datagrams. Spawn a demultiplexer
+        // that reads each such stream and routes the packet to the association by ASSOC_ID.
+        let udp_stream_dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        if self.udp_relay_mode == "quic" {
+            let uot_conn = conn.clone();
+            let uot_dispatch = Arc::clone(&udp_stream_dispatch);
+            tokio::spawn(async move {
+                loop {
+                    let mut recv = match uot_conn.accept_uni().await {
+                        Ok(recv) => recv,
+                        Err(_) => break, // connection closed
+                    };
+                    let dispatch = Arc::clone(&uot_dispatch);
+                    tokio::spawn(async move {
+                        // One UDP packet per server-initiated uni stream.
+                        let bytes = match recv.read_to_end(64 * 1024).await {
+                            Ok(bytes) => bytes,
+                            Err(_) => return,
+                        };
+                        // Packet layout: [VER][CMD_PACKET][ASSOC_ID:2] ... — route by ASSOC_ID.
+                        if bytes.len() < 4 || bytes[0] != VERSION || bytes[1] != CMD_PACKET {
+                            return;
+                        }
+                        let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
+                        let sender = {
+                            let map = dispatch.lock().await;
+                            map.get(&assoc_id).cloned()
+                        };
+                        if let Some(sender) = sender {
+                            let _ = sender.send(Bytes::from(bytes));
+                        }
+                    });
+                }
+            });
+        }
+
+        Ok(TuicSession {
+            conn,
+            udp_stream_dispatch,
+        })
     }
 
     async fn session(&self) -> Result<Arc<TuicSession>, OutboundError> {
@@ -462,15 +510,27 @@ impl Outbound for TuicOutbound {
     }
 
     async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
-        if self.udp_relay_mode == "quic" {
-            return Err(OutboundError::NotSupported(
-                "tuic udp_relay_mode `quic` (unidirectional stream) is not implemented; use `native`".into(),
-            ));
-        }
         let session = self.session().await?;
+        let assoc_id = rand::random::<u16>();
+        if self.udp_relay_mode == "quic" {
+            let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+            session
+                .udp_stream_dispatch
+                .lock()
+                .await
+                .insert(assoc_id, tx);
+            return Ok(Box::new(TuicUdpStreamSession {
+                conn: session.conn.clone(),
+                assoc_id,
+                packet_id: AtomicU16::new(0),
+                rx: Mutex::new(rx),
+                fragments: Mutex::new(HashMap::new()),
+                dispatch: Arc::clone(&session.udp_stream_dispatch),
+            }));
+        }
         Ok(Box::new(TuicUdpSession {
             conn: session.conn.clone(),
-            assoc_id: rand::random::<u16>(),
+            assoc_id,
             packet_id: AtomicU16::new(0),
             fragments: Mutex::new(HashMap::new()),
         }))
@@ -607,6 +667,86 @@ impl OutboundUdp for TuicUdpSession {
             let mut fragments = self.fragments.lock().await;
             if let Some((payload, source)) =
                 parse_packet_bytes(&datagram, self.assoc_id, &mut fragments)?
+            {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, source));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UDP relay over unidirectional streams (UoT / `udp_relay_mode=quic`)
+// ---------------------------------------------------------------------------
+
+/// UDP association that carries each packet over its own unidirectional QUIC stream.
+/// The wire payload is byte-for-byte identical to the native datagram format
+/// ([`build_packet_bytes`]), so fragmentation/reassembly is shared via
+/// [`parse_packet_bytes`]. Replies are delivered by the session-level demultiplexer.
+struct TuicUdpStreamSession {
+    conn: Connection,
+    assoc_id: u16,
+    packet_id: AtomicU16,
+    /// Per-association queue populated by the session's uni-stream demultiplexer.
+    rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    fragments: Mutex<HashMap<u16, Fragment>>,
+    dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>>,
+}
+
+impl Drop for TuicUdpStreamSession {
+    fn drop(&mut self) {
+        // Deregister this association so late packets are dropped rather than queued forever.
+        if let Ok(mut map) = self.dispatch.try_lock() {
+            map.remove(&self.assoc_id);
+        }
+        // TUIC Dissociate must travel over a uni stream in UoT mode (not a datagram). fire-and-forget.
+        let mut msg = Vec::with_capacity(4);
+        msg.put_u8(VERSION);
+        msg.put_u8(CMD_DISSOCIATE);
+        msg.put_u16(self.assoc_id);
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            if let Ok(mut stream) = conn.open_uni().await {
+                let _ = stream.write_all(&msg).await;
+                let _ = stream.finish();
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl OutboundUdp for TuicUdpStreamSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
+        let packet = build_packet_bytes(self.assoc_id, packet_id, data, target)?;
+        // One unidirectional stream per UDP packet; FIN terminates the message.
+        let mut stream =
+            self.conn.open_uni().await.map_err(|e| {
+                OutboundError::Io(io::Error::other(format!("tuic UoT open_uni: {e}")))
+            })?;
+        stream
+            .write_all(&packet)
+            .await
+            .map_err(|e| OutboundError::Io(io::Error::other(format!("tuic UoT send: {e}"))))?;
+        let _ = stream.finish();
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        loop {
+            let bytes = {
+                let mut rx = self.rx.lock().await;
+                rx.recv().await.ok_or_else(|| {
+                    OutboundError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "tuic UoT stream closed",
+                    ))
+                })?
+            };
+            let mut fragments = self.fragments.lock().await;
+            if let Some((payload, source)) =
+                parse_packet_bytes(&bytes, self.assoc_id, &mut fragments)?
             {
                 let n = payload.len().min(buf.len());
                 buf[..n].copy_from_slice(&payload[..n]);

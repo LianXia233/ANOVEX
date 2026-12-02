@@ -556,12 +556,8 @@ impl Config {
                                 "tuic udp_relay_mode must be `native` or `quic`",
                             ));
                         }
-                        if mode == "quic" {
-                            return Err(ConfigError::unsupported(
-                                format!("outbounds[{}].udp_relay_mode", outbound.tag),
-                                "tuic udp_relay_mode `quic` (UDP over unidirectional stream) is not implemented; use `native`",
-                            ));
-                        }
+                        // Both `native` (QUIC datagram) and `quic` (UDP over uni stream, UoT)
+                        // are implemented in the data plane.
                     }
                     if o.udp_over_stream == Some(true) {
                         return Err(ConfigError::unsupported(

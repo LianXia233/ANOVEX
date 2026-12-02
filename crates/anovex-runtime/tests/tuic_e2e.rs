@@ -577,9 +577,10 @@ password = "pw"
 udp_relay_mode = "quic"
 tls.enabled = true
 "#;
+    // `udp_relay_mode=quic` (UoT) is now implemented; it must parse and validate.
     assert!(
-        Config::parse_str(unsupported).is_err(),
-        "tuic udp_relay_mode=quic rejected explicitly"
+        Config::parse_str(unsupported).is_ok(),
+        "tuic udp_relay_mode=quic (UoT) must be accepted"
     );
 
     let zero_rtt = unsupported.replace("udp_relay_mode = \"quic\"", "zero_rtt_handshake = true");
@@ -653,6 +654,163 @@ async fn tuic_udp_relay_through_real_server() {
         result.as_ref().ok().map(|s| s.as_str()),
         Some("ping-echo"),
         "tuic udp relay roundtrip failed: {result:?}"
+    );
+
+    runtime.shutdown();
+    runtime.wait().await;
+    echo_task.abort();
+    server.abort();
+}
+
+/// TUIC server that authenticates and relays UDP over unidirectional streams (UoT mode).
+/// Each client UDP packet arrives on its own client-initiated uni stream; each reply is
+/// written back on a fresh server-initiated uni stream. Dissociate streams are ignored.
+fn start_uot_udp_server(port: u16, echo_port: u16) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let endpoint = Endpoint::server(server_config(), addr).unwrap();
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(conn) = incoming.await else {
+                continue;
+            };
+            let expected_uuid = uuid::Uuid::parse_str(UUID_STR).unwrap();
+            let mut expected_token = [0u8; 32];
+            if conn
+                .export_keying_material(
+                    &mut expected_token,
+                    expected_uuid.as_bytes(),
+                    PASSWORD.as_bytes(),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            // Authenticate on the first uni stream.
+            let auth_conn = conn.clone();
+            let mut auth = tokio::spawn(async move {
+                let Ok(mut recv) = auth_conn.accept_uni().await else {
+                    return false;
+                };
+                let mut header = [0u8; 2];
+                if recv.read_exact(&mut header).await.is_err() {
+                    return false;
+                }
+                let mut body = [0u8; 48];
+                if recv.read_exact(&mut body).await.is_err() {
+                    return false;
+                }
+                header == [0x05, 0x00]
+                    && body[..16] == expected_uuid.as_bytes()[..]
+                    && body[16..] == expected_token[..]
+            });
+            if !(&mut auth).await.unwrap_or(false) {
+                continue;
+            }
+            let data_conn = conn.clone();
+            tokio::spawn(async move {
+                let mut sessions: HashMap<u16, Arc<UdpSocket>> = HashMap::new();
+                loop {
+                    // Each UDP packet / dissociate arrives on a client-initiated uni stream.
+                    let mut recv = match data_conn.accept_uni().await {
+                        Ok(recv) => recv,
+                        Err(_) => break,
+                    };
+                    let bytes = match recv.read_to_end(64 * 1024).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => continue,
+                    };
+                    if bytes.len() < 4 || bytes[0] != 0x05 {
+                        continue;
+                    }
+                    if bytes[1] == 0x03 {
+                        continue; // Dissociate
+                    }
+                    if bytes[1] != 0x02 || bytes.len() < 12 {
+                        continue;
+                    }
+                    let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
+                    let packet_id = u16::from_be_bytes([bytes[4], bytes[5]]);
+                    let frag_total = bytes[6];
+                    let frag_id = bytes[7];
+                    let size = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
+                    if frag_total != 1 || frag_id != 0 {
+                        continue;
+                    }
+                    let Some((host, port, consumed)) = parse_addr_cursor(&bytes[10..]) else {
+                        continue;
+                    };
+                    let payload = &bytes[10 + consumed..];
+                    if payload.len() != size {
+                        continue;
+                    }
+                    let socket = match sessions.entry(assoc_id) {
+                        Entry::Occupied(e) => Arc::clone(e.get()),
+                        Entry::Vacant(e) => {
+                            let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                            // Per-association forwarder: relay replies as server-initiated uni streams.
+                            let forward = Arc::clone(&s);
+                            let oc = data_conn.clone();
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 4096];
+                                let mut reply_id = packet_id.wrapping_add(1);
+                                loop {
+                                    let Ok((n, from)) = forward.recv_from(&mut buf).await else {
+                                        break;
+                                    };
+                                    let mut out = Vec::with_capacity(12 + 32 + n);
+                                    out.push(0x05);
+                                    out.push(0x02);
+                                    out.extend_from_slice(&assoc_id.to_be_bytes());
+                                    out.extend_from_slice(&reply_id.to_be_bytes());
+                                    reply_id = reply_id.wrapping_add(1);
+                                    out.push(1); // frag total
+                                    out.push(0); // frag id
+                                    out.extend_from_slice(&(n as u16).to_be_bytes());
+                                    out.extend_from_slice(&encode_addr_bytes(from));
+                                    out.extend_from_slice(&buf[..n]);
+                                    if let Ok(mut send) = oc.open_uni().await {
+                                        let _ = send.write_all(&out).await;
+                                        let _ = send.finish();
+                                    }
+                                }
+                            });
+                            e.insert(s.clone());
+                            s
+                        }
+                    };
+                    // Forward to the configured upstream echo target (ignore packet's own target).
+                    let _ = (host, port);
+                    let _ = socket.send_to(payload, ("127.0.0.1", echo_port)).await;
+                }
+            });
+        }
+    })
+}
+
+fn config_uot(socks_port: u16, tuic_port: u16) -> String {
+    config(socks_port, tuic_port)
+        .replace("udp_relay_mode = \"native\"", "udp_relay_mode = \"quic\"")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tuic_uot_udp_relay_through_real_server() {
+    let tuic_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    // Upstream UDP echo server the TUIC server forwards packets to.
+    let (echo_port, echo_task) = udp_echo().await;
+    let server = start_uot_udp_server(tuic_port, echo_port);
+
+    let cfg = Config::parse_str(&config_uot(socks_port, tuic_port)).expect("config parses");
+    cfg.validate().expect("config validates");
+    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+
+    let result = tokio::task::spawn_blocking(move || socks_udp_roundtrip(socks_port, echo_port))
+        .await
+        .expect("blocking task");
+    assert_eq!(
+        result.as_ref().ok().map(|s| s.as_str()),
+        Some("ping-echo"),
+        "tuic UoT udp relay roundtrip failed: {result:?}"
     );
 
     runtime.shutdown();
