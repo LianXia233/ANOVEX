@@ -8,7 +8,7 @@ pub mod group;
 pub mod outbound;
 pub mod router;
 
-pub use dns_detour::OutboundConnector;
+pub use dns_detour::{OutboundConnector, OutboundDatagramConnector};
 pub use group::{LoadBalanceGroup, SelectorGroup, UrlTestGroup};
 pub use outbound::{GroupInfo, Outbound, OutboundError, OutboundKind, OutboundTarget};
 pub use router::{RouteContext, RouteDecision, RouteError, Router, RouterBuilder};

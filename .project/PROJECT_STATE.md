@@ -11,7 +11,7 @@
 - 当前分支：master（跟踪 origin/master，本地领先多个原子提交）
 - 最新提交：ba5a48f feat(dns) experimental.cache_file 缓存持久化；前序 2624d3c v2ray StatsService gRPC API、0427dd0 TUIC UoT、1572901 ShadowTLS v3、97bd5f3 Clash API + WebUI；里程碑 24d655d 仓库/源码重命名为 ANOVEX；本会话待提交 feat(dns) dns.client_subnet EDNS Client Subnet
 - 当前编译状态：`cargo build --workspace` 通过
-- 当前测试状态：`cargo test --workspace` 全部通过（241 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC(native+UoT)/ShadowTLS/进程匹配/Clash API+WebUI+连接追踪/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道) e2e）；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 均通过
+- 当前测试状态：`cargo test --workspace` 全部通过（246 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC(native+UoT)/ShadowTLS/进程匹配/Clash API+WebUI+连接追踪/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道) e2e）；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 均通过
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer trait + DirectDialer（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖（ANOVEX_ 前缀）、校验（约 900 行语义校验）、热加载 diff、sing-box JSON→TOML 转换（anovex-option）

@@ -785,40 +785,58 @@ fn build_exchange(
     _counters: Arc<Counters>,
     outbound_registry: &OutboundRegistry,
 ) -> Result<Arc<dyn Exchange>, BuildError> {
-    // TCP and DoT upstreams can be tunnelled through a proxy outbound via StreamConnector.
-    // UDP/quic/h3 need a datagram-capable proxy session (UOT) and HTTPS needs a proxied HTTP
-    // client; both are tracked separately, so reject them explicitly instead of silently
-    // ignoring `detour`.
+    // TCP/DoT upstreams tunnel through a proxy outbound via StreamConnector; UDP tunnels via
+    // the outbound's UDP session through DatagramConnector. quic/h3 need a QUIC datagram proxy
+    // and HTTPS needs a proxied HTTP client, neither of which exists yet, so reject those
+    // explicitly instead of silently ignoring `detour`.
     let detour = server.detour.as_deref();
-    if detour.is_some() && !matches!(kind, "tcp" | "tls") {
+    if detour.is_some() && !matches!(kind, "tcp" | "tls" | "udp") {
         return Err(BuildError::Unsupported(format!(
-            "dns server `{}`: detour is only supported for tcp/tls transports today (got `{kind}`)",
+            "dns server `{}`: detour is only supported for tcp/tls/udp transports today (got `{kind}`)",
             server.tag
         )));
     }
-    let connector: Arc<dyn anovex_common::dial::StreamConnector> = if let Some(tag) = detour {
-        let outbound = outbound_registry.read().get(tag).cloned().ok_or_else(|| {
-            BuildError::Config(format!(
-                "dns server `{}` detour `{tag}` references an unknown outbound",
-                server.tag
-            ))
-        })?;
-        Arc::new(anovex_route::OutboundConnector::new(outbound))
-    } else {
-        DirectDialer::new("dns-direct", timeout)
-    };
+    let detour_outbound: Option<Arc<dyn anovex_route::Outbound>> = detour
+        .map(|tag| {
+            outbound_registry.read().get(tag).cloned().ok_or_else(|| {
+                BuildError::Config(format!(
+                    "dns server `{}` detour `{tag}` references an unknown outbound",
+                    server.tag
+                ))
+            })
+        })
+        .transpose()?;
+    let connector: Arc<dyn anovex_common::dial::StreamConnector> =
+        if let Some(outbound) = &detour_outbound {
+            Arc::new(anovex_route::OutboundConnector::new(outbound.clone()))
+        } else {
+            DirectDialer::new("dns-direct", timeout)
+        };
     let dialer = DirectDialer::new("dns-direct", timeout);
     match kind {
         "udp" => {
             let (host, port) = server_addr(server, 53)?;
             let addr = parse_host_addr(&host, port);
-            Ok(Arc::new(UdpTransport::new(
-                server.tag.clone(),
-                addr,
-                dialer,
-                timeout,
-                None,
-            )))
+            if let Some(outbound) = &detour_outbound {
+                let udp_connector: Arc<dyn anovex_dns::client::udp::DatagramConnector> = Arc::new(
+                    anovex_route::OutboundDatagramConnector::new(outbound.clone()),
+                );
+                Ok(Arc::new(UdpTransport::with_connector(
+                    server.tag.clone(),
+                    addr,
+                    udp_connector,
+                    timeout,
+                    None,
+                )))
+            } else {
+                Ok(Arc::new(UdpTransport::new(
+                    server.tag.clone(),
+                    addr,
+                    dialer,
+                    timeout,
+                    None,
+                )))
+            }
         }
         "tcp" => {
             let (host, port) = server_addr(server, 53)?;

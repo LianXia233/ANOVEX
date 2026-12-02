@@ -116,7 +116,7 @@ async fn tcp_dns_query_tunnels_through_detour_outbound() {
 }
 
 #[tokio::test]
-async fn detour_rejects_unknown_outbound_and_udp_transport() {
+async fn detour_rejects_unknown_outbound() {
     let bad_ref = config(free_port(), 53, "missing-outbound");
     // Unknown detour references are rejected at config validation time.
     assert!(
@@ -124,12 +124,11 @@ async fn detour_rejects_unknown_outbound_and_udp_transport() {
         "unknown detour outbound must be rejected"
     );
 
+    // UDP detour is now supported (see udp_detour_e2e.rs); an unreachable upstream with a valid
+    // detour still builds successfully — a query simply times out, which is a different path.
     let udp_detour = config(free_port(), 53, "direct").replace("type = \"tcp\"", "type = \"udp\"");
-    // udp + detour is rejected at build time (Unsupported), surfaced as a runtime build error.
     assert!(
-        Runtime::start(&Config::parse_str(&udp_detour).unwrap())
-            .await
-            .is_err(),
-        "udp detour must be rejected"
+        Config::parse_str(&udp_detour).is_ok(),
+        "udp detour config must now be accepted"
     );
 }
