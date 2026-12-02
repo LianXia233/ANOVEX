@@ -5,6 +5,7 @@
 //! are meaningful only to other cores (e.g. switching between mihomo/sing-box binaries) are
 //! reported honestly rather than faked with success responses.
 
+pub mod system;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -32,10 +34,13 @@ pub struct ClashState {
     pub connections: Arc<ConnectionTracker>,
     pub router: Arc<Router>,
     pub dns: Option<Arc<DnsEngine>>,
-    pub secret: String,
+    /// Rotatable shared secret. `.check()` keeps the API open when the secret is empty.
+    pub auth: Arc<system::AuthManager>,
+    /// Mutable system-management state (ACL, profiles, mixin, config snapshot).
+    pub system: Arc<system::SystemState>,
     pub started: Instant,
     pub started_at: SystemTime,
-    pub mode: String,
+    pub mode: Arc<RwLock<String>>,
     /// Inbound listen ports advertised to the dashboard.
     pub mixed_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -50,18 +55,17 @@ impl ClashState {
     }
 
     fn authorized_rest(&self, headers: &HeaderMap) -> bool {
-        if self.secret.is_empty() {
-            return true;
-        }
-        headers
+        let token = headers
             .get("x-flclash-secret")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|t| t == self.secret)
-            || headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .is_some_and(|t| t == self.secret)
+            .or_else(|| {
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+            })
+            .unwrap_or("");
+        self.auth.check(token)
     }
 }
 
@@ -186,7 +190,8 @@ fn status_snapshot(state: &ClashState) -> Value {
         "running": true,
         "version": VERSION,
         "uptime": state.uptime(),
-        "mode": state.mode,
+        "mode": state.mode.read().clone(),
+        "authGeneration": state.auth.generation(),
         "traffic": traffic_snapshot(state),
         "memory": memory_snapshot(),
         "stats": {
@@ -266,6 +271,8 @@ async fn connections(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
                 "network": v.metadata.network,
                 "process": v.metadata.process_path,
                 "duration": 0,
+                "closed": v.closed,
+                "aclAction": system::acl_action_for(&s, v),
             })
         })
         .collect();
@@ -378,7 +385,7 @@ async fn config(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Respons
         return deny();
     }
     Json(json!({
-        "mode": s.mode,
+        "mode": s.mode.read().clone(),
         "mixedPort": s.mixed_port,
         "socksPort": s.socks_port,
         "httpPort": s.http_port,
@@ -521,6 +528,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/dns/flush", post(dns_flush))
         .route("/dns/queries", get(dns_queries))
         .route("/ws", get(ws::websocket))
+        .merge(system::router())
         .fallback(not_implemented)
         .with_state(state)
 }

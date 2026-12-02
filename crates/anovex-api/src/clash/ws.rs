@@ -44,7 +44,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
             .as_nanos()
     );
 
-    let auth_required = !state.secret.is_empty();
+    let auth_required = state.auth.is_required();
     let hello = json!({
         "type": "hello",
         "data": {
@@ -100,7 +100,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
                     "hello" => { /* already greeted; idempotent */ }
                     "auth" => {
                         let secret = frame.get("secret").and_then(|v| v.as_str()).unwrap_or("");
-                        if secret == state.secret {
+                        if state.auth.check(secret) {
                             authenticated = true;
                             let _ = send_json(&mut socket, &json!({"type":"authenticated"})).await;
                         } else {

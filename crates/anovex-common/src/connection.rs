@@ -88,6 +88,9 @@ pub struct ConnectionView {
     pub chains: Vec<String>,
     pub rule: String,
     pub rule_payload: String,
+    /// True once a cooperative close was requested (via Clash API or an ACL rule), even if the
+    /// tunnel task has not yet completed its async deregistration.
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -225,6 +228,7 @@ impl TrackedConnection {
                 m.rule.clone()
             },
             rule_payload: String::new(),
+            closed: self.is_closed(),
         }
     }
 }
