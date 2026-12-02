@@ -224,3 +224,11 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：`anovex-runtime/tests/reverse_mapping_e2e.rs` +2（真 UDP 上游：reverse_mapping=true 时 resolve 后 reverse_lookup(IP)=domain；false 时不记录）；reverse.rs +3 单测。
 - 全量闭环：`cargo test --workspace`（224 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → Clash DNS query 端点 DisableReverseMapping 语义。
+
+## 2026-12-03 dns.disable_expire 缓存永不过期
+- 背景：`dns.disable_expire` 仅存在配置层（dns.rs:44），数据面缺失。sing-box 参考副本仅 option/dns.go 字段定义；按语义实现：缓存条目不因 TTL 过期被淘汰，TTL 不递减，仅 LRU/手动清除移除。
+- `anovex-dns/cache.rs`：DnsCache 加 `disable_expire: bool` 字段；保留 `new`（默认 false），新增 `with_disable_expire(cap,ttl_min,ttl_max,flag)` + `disable_expire()` getter；get() 跳过过期检查且不递减 TTL；get_optimistic() fresh 恒 true 且 TTL 不减；purge_expired() 直接返回 0；snapshot() 在 disable_expire 时用完整 ttl（缓存文件恢复后也不过期）。
+- 接入：build.rs 全局缓存与组缓存均改用 `DnsCache::with_disable_expire(..., opts.disable_expire)`。
+- 测试：cache.rs +1 单测（短 TTL 条目 sleep 后普通缓存淘汰、disable_expire 缓存保留原 TTL 且不 purge）；`disable_expire_e2e.rs` +1（真 UDP 上游，验证 flag 从 config 传到 cache、缓存命中仍工作）。
+- 全量闭环：`cargo test --workspace`（226 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → client_subnet(EDNS)。

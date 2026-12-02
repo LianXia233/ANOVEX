@@ -58,6 +58,9 @@ pub struct DnsCache {
     evictions: AtomicU64,
     expired: AtomicU64,
     capacity: usize,
+    /// When true, cached entries never expire: TTLs stay at their original value and entries
+    /// are only removed by LRU pressure or an explicit clear (`dns.disable_expire`).
+    disable_expire: bool,
 }
 
 impl DnsCache {
@@ -74,7 +77,35 @@ impl DnsCache {
             evictions: AtomicU64::new(0),
             expired: AtomicU64::new(0),
             capacity,
+            disable_expire: false,
         })
+    }
+
+    /// Constructs a cache with an explicit `disable_expire` policy (`dns.disable_expire`).
+    pub fn with_disable_expire(
+        capacity: usize,
+        ttl_min: u32,
+        ttl_max: u32,
+        disable_expire: bool,
+    ) -> Arc<Self> {
+        let capacity = capacity.max(1);
+        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
+        Arc::new(Self {
+            inner: Mutex::new(LruCache::new(cap)),
+            ttl_min: ttl_min.min(ttl_max),
+            ttl_max,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
+            capacity,
+            disable_expire,
+        })
+    }
+
+    pub fn disable_expire(&self) -> bool {
+        self.disable_expire
     }
 
     pub fn capacity(&self) -> usize {
@@ -93,10 +124,11 @@ impl DnsCache {
     pub fn get(&self, key: &CacheKey) -> Option<Message> {
         let mut guard = self.inner.lock();
         let now = Instant::now();
-        let expired = match guard.peek(key) {
-            Some(entry) => entry.inserted.elapsed() >= entry.ttl,
-            None => false,
-        };
+        let expired = !self.disable_expire
+            && match guard.peek(key) {
+                Some(entry) => entry.inserted.elapsed() >= entry.ttl,
+                None => false,
+            };
         if expired {
             guard.pop(key);
             self.expired.fetch_add(1, Ordering::Relaxed);
@@ -104,16 +136,18 @@ impl DnsCache {
             return None;
         }
         let entry = guard.get(key)?.clone();
-        let elapsed = now.duration_since(entry.inserted).as_secs() as u32;
         let mut message = entry.message;
-        let remaining = (entry.ttl.as_secs() as u32).saturating_sub(elapsed);
-        for record in message
-            .answers
-            .iter_mut()
-            .chain(message.authorities.iter_mut())
-            .chain(message.additionals.iter_mut())
-        {
-            record.ttl = record.ttl.min(remaining);
+        if !self.disable_expire {
+            let elapsed = now.duration_since(entry.inserted).as_secs() as u32;
+            let remaining = (entry.ttl.as_secs() as u32).saturating_sub(elapsed);
+            for record in message
+                .answers
+                .iter_mut()
+                .chain(message.authorities.iter_mut())
+                .chain(message.additionals.iter_mut())
+            {
+                record.ttl = record.ttl.min(remaining);
+            }
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(message)
@@ -126,7 +160,7 @@ impl DnsCache {
         let now = Instant::now();
         let entry = guard.peek(key)?.clone();
         let age = now.duration_since(entry.inserted);
-        let fresh = age < entry.ttl;
+        let fresh = self.disable_expire || age < entry.ttl;
         if !fresh && age >= entry.ttl + window {
             guard.pop(key);
             self.expired.fetch_add(1, Ordering::Relaxed);
@@ -140,7 +174,9 @@ impl DnsCache {
             .chain(message.authorities.iter_mut())
             .chain(message.additionals.iter_mut())
         {
-            record.ttl = if fresh {
+            record.ttl = if self.disable_expire {
+                record.ttl
+            } else if fresh {
                 (entry.ttl.as_secs() as u32)
                     .saturating_sub(age.as_secs() as u32)
                     .min(record.ttl)
@@ -209,6 +245,9 @@ impl DnsCache {
     }
 
     pub fn purge_expired(&self) -> usize {
+        if self.disable_expire {
+            return 0;
+        }
         let mut guard = self.inner.lock();
         let now = Instant::now();
         let expired: Vec<CacheKey> = guard
@@ -254,10 +293,14 @@ impl DnsCache {
             .iter()
             .filter_map(|(key, entry)| {
                 let age = now.duration_since(entry.inserted);
-                if age >= entry.ttl {
+                if !self.disable_expire && age >= entry.ttl {
                     return None;
                 }
-                let remaining = entry.ttl - age;
+                let remaining = if self.disable_expire {
+                    entry.ttl
+                } else {
+                    entry.ttl - age
+                };
                 Some(CacheFileEntry {
                     key: key.clone(),
                     message: entry.message.clone(),
@@ -372,6 +415,27 @@ mod tests {
             rdata: RData::A(Ipv4Addr::new(1, 2, 3, 4)),
         });
         m
+    }
+
+    #[test]
+    fn disable_expire_keeps_entries_and_full_ttl() {
+        // ttl_min=2 forces a 2s cache TTL (response TTL 2). After sleeping past it, a normal
+        // cache drops the entry while a disable_expire cache keeps it with the original TTL.
+        let normal = DnsCache::new(8, 2, 10);
+        let frozen = DnsCache::with_disable_expire(8, 2, 10, true);
+        let key = CacheKey {
+            name: Name::parse("frozen.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+        };
+        normal.insert(key.clone(), response(2));
+        frozen.insert(key.clone(), response(2));
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(normal.get(&key).is_none(), "normal cache expires the entry");
+        let hit = frozen.get(&key).expect("disable_expire never expires");
+        assert_eq!(hit.answers[0].ttl, 2, "TTL is not decremented");
+        assert_eq!(frozen.purge_expired(), 0, "nothing is purged");
+        assert!(frozen.disable_expire());
     }
 
     #[test]

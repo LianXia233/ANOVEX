@@ -524,7 +524,7 @@ fn build_dns(
             )));
         }
         let capacity = group.cache_capacity.unwrap_or(1024).max(1) as usize;
-        let cache = DnsCache::new(capacity, 10, 3600);
+        let cache = DnsCache::with_disable_expire(capacity, 10, 3600, opts.disable_expire);
         let strategy = group
             .strategy
             .as_deref()
@@ -561,7 +561,12 @@ fn build_dns(
         None
     } else {
         let capacity = opts.cache_capacity.unwrap_or(4096) as usize;
-        Some(DnsCache::new(capacity, 10, 3600))
+        Some(DnsCache::with_disable_expire(
+            capacity,
+            10,
+            3600,
+            opts.disable_expire,
+        ))
     };
     let engine = DnsEngine::new(DnsEngineConfig {
         router: Arc::new(router),

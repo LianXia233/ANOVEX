@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- `dns.disable_expire`：缓存条目永不过期，TTL 保持原始值不递减，仅由 LRU 压力或手动清除移除（`DnsCache::with_disable_expire`；get/get_optimistic/purge_expired/快照均遵守）。全局与组缓存接线，单测 + E2E 验证配置驱动。
 - `dns.reverse_mapping` 反向映射：DNS 解析时为 A/AAAA 记录建立 `IP → domain` 的 TTL 有界映射（`anovex-dns/reverse.rs`），DnsEngine 缓存命中与上游响应均记录；`reverse_lookup()` API；Clash `/connections` 与 WS 快照在目标无域名时用反查补全 host。真 UDP 上游 E2E 验证开关语义。
 - HTTP/2 CONNECT 传输（`transport/http2`）：anovex-protocol 新增 `http2.rs`（client 以 authority-form CONNECT 建流、server 校验并桥接原始字节流，无 gRPC 帧）；trojan/vless 入站与出站 `with_http2` + ALPN h2；build.rs `http_transport` 分发与 validate 放开 http2；真实 TLS h2 隧道 e2e。
 - DNS detour（`dns.servers[].detour`）：TCP/DoT DNS 查询经指定出站代理中转。anovex-common 新增 `StreamConnector`/`BoxedStream` 抽象（`DirectDialer` 与 anovex-route `OutboundConnector` 实现），DNS `StreamTransport` 走 connector，build 顺序调整为出站先于 DNS；registry 查找 + detour 校验；真 TCP DNS 上游经 direct 出站 e2e，未知出站/udp detour 拒绝。udp/quic/h3/https detour 仍显式拒绝（需 UOT/proxied HTTP）。
