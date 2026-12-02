@@ -50,3 +50,10 @@
 - 原因：协议价值在于互通；自洽变体只是“能跑通自己的测试”。
 - 影响：与标准 WireGuard 对端可互通；cookie 抗 DoS 仅单向实现。
 - 允许变更：是，若需完整 cookie 生成可补齐。
+
+## D-0009 提交身份固定为 LianXia233，覆盖沙箱注入的 committer（2026-12-03）
+- 背景：Trae 沙箱通过环境变量注入 `GIT_COMMITTER_NAME="trae-solo-agent [origin=mobile]"` / `GIT_COMMITTER_EMAIL=solo-agent@trae.ai`，导致 commit 的 committer 字段带 AI 工具署名（Author 字段不受影响）；用户明确要求推送身份只能是其本人。
+- 方案：每次 `git commit` 显式加 `GIT_COMMITTER_NAME=LianXia233 GIT_COMMITTER_EMAIL=49828512+LianXia233@users.noreply.github.com`；仓库 `.git/config` 已持久化 user.name/user.email（对 Author 与未注入环境时的 committer 生效）；提交信息与仓库内容禁止出现 trae-solo-agent 或任何 AI 署名。
+- 原因：git 区分 author/committer，环境变量优先级高于 git config，必须逐次覆盖。
+- 影响：若漏覆盖已推送，用 `git commit --amend --no-edit`（带正确 committer 环境变量）+ `git push --force-with-lease` 重写（仅限刚推送的自身提交）。
+- 允许变更：否（用户硬性要求）。

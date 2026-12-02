@@ -17,6 +17,7 @@
 - 禁止以 Go sing-box / Clash / Xray / 其它内核为运行后端，禁止 shell 调外部代理或 dig/nslookup 充当 DNS 引擎
 - 禁止空模块占位、TODO 冒充实现、虚假测试、静默忽略不支持配置
 - 不覆盖用户未提交修改；不擅自 push / 打 Release
+- 推送身份只允许 LianXia233：沙箱会注入 `GIT_COMMITTER_NAME=trae-solo-agent [origin=mobile]` / `GIT_COMMITTER_EMAIL=solo-agent@trae.ai` 环境变量，**每次 git commit 必须显式覆盖为 `GIT_COMMITTER_NAME=LianXia233 GIT_COMMITTER_EMAIL=49828512+LianXia233@users.noreply.github.com`**；提交信息与任何仓库内容中不得出现 trae-solo-agent / AI 工具署名
 - 环境：云主机 vm，每次 Bash 需 `export PATH=$HOME/.cargo/bin:$PATH`
 - 参考仓库只读副本：`/tmp/sing-box-ref`
 

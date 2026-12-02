@@ -282,4 +282,5 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
   3. rustc/clippy 升级到 1.92 后新 lint `nonminimal_bool` 报 `anovex-probe/src/task.rs` `!self.port.is_some()`，改为 `is_none()`；沙箱缺 iptables/nft 导致 takeover 测试 NoBackend，`apt-get install iptables` 后 5 项全过（CI ubuntu-latest 自带，无需改测试）。
 - 验证：`cargo build --workspace` 通过、`cargo fmt --all --check` 通过、`cargo test --workspace` 全绿、`cargo clippy --workspace --all-targets -- -D warnings` 通过、`anovex check examples/config.toml` 输出 configuration OK。
 - 推送前脱敏：沙箱无 gitleaks，采用等效人工文本模式扫描（API key/token/私钥/Authorization/ghp_/AKIA 等模式）覆盖全部待推送差异与新文件，无真实凭据；LICENSE 为 gnu.org 官方公开 GPL-3.0 文本。
+- 身份修正与长期化：首推发现 committer 字段为沙箱注入的 `trae-solo-agent [origin=mobile]`（Author 仍为用户），已 amend 重写为 LianXia233 并 force-with-lease 推送；规则固化进 AGENTS.md 硬约束与 DECISIONS.md D-0009——此后每次 commit 显式 `GIT_COMMITTER_NAME/EMAIL=LianXia233`。
 - 下一步：入站 shadowtls v3（镜像出站 v3 状态机）→ 入站 ssh（russh server）→ urltest through-tunnel → 接口/网络类型匹配数据源。
