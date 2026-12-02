@@ -13,8 +13,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::socks::listen_addr;
 use super::{open_tcp, Inbound, InboundContext, InboundError};
+use rbx_common::addr::SocksAddr;
+use rbx_route::outbound::OutboundUdp;
+
 use crate::vmess::{
-    encode_response_header, parse_header_len, parse_request, CMD_TCP, SEC_AES128_GCM,
+    encode_response_header, parse_header_len, parse_request, CMD_TCP, CMD_UDP, SEC_AES128_GCM,
 };
 
 pub struct VmessInbound {
@@ -137,9 +140,9 @@ impl VmessInbound {
                 "vmess header length mismatch".into(),
             ));
         }
-        if header.command != CMD_TCP {
+        if header.command != CMD_TCP && header.command != CMD_UDP {
             return Err(InboundError::Unsupported(format!(
-                "vmess command {} is not implemented (TCP only)",
+                "vmess command {} is not implemented",
                 header.command
             )));
         }
@@ -150,11 +153,18 @@ impl VmessInbound {
             )));
         }
 
-        let mut remote = open_tcp(&ctx, &header.target, peer, "tcp").await?;
+        // Send the response header before any payload (both TCP and UDP modes).
         let response = encode_response_header(&header.response_v, &header.key, &header.iv);
         stream.write_all(&response).await?;
         stream.flush().await?;
 
+        if header.command == CMD_UDP {
+            return self
+                .handle_udp(stream, ctx, peer, header.target, header.key, header.iv)
+                .await;
+        }
+
+        let mut remote = open_tcp(&ctx, &header.target, peer, "tcp").await?;
         // `stream` is TLS or plain; re-split so both directions run the chunk codec.
         let (read_half, write_half) = tokio::io::split(stream);
         let key = resp_key(&header.key);
@@ -163,6 +173,66 @@ impl VmessInbound {
         let writer = crate::vmess::SplitChunkWriter::new(write_half, key, iv);
         let mut vmess = crate::vmess::VmessStreamGeneric::new(reader, writer);
         tokio::io::copy_bidirectional(&mut vmess, &mut remote).await?;
+        Ok(())
+    }
+
+    /// VMess UDP binds one AEAD chunk stream to one destination. Each chunk read from the client
+    /// is one datagram; replies from the UDP session are written back as chunks.
+    async fn handle_udp(
+        &self,
+        stream: Box<dyn rbx_route::outbound::OutboundStream>,
+        ctx: Arc<InboundContext>,
+        peer: SocketAddr,
+        target: SocksAddr,
+        key: [u8; 16],
+        iv: [u8; 16],
+    ) -> Result<(), InboundError> {
+        let session: Arc<Box<dyn OutboundUdp>> =
+            match super::open_udp_session(&ctx, &target, peer).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    tracing::debug!(error = %e, "vmess udp outbound has no UDP support");
+                    return Ok(());
+                }
+            };
+
+        // Wrap the AEAD chunk codec around the stream: client datagrams are read as chunks, and
+        // UDP replies are written back as chunks. Note the reader decrypts with the request key
+        // while the writer encrypts with the derived response key (same as TCP mode).
+        let (read_half, write_half) = tokio::io::split(stream);
+        let mut reader = crate::vmess::SplitChunkReader::new(read_half, key, iv);
+        let mut writer =
+            crate::vmess::SplitChunkWriter::new(write_half, resp_key(&key), resp_iv(&iv));
+
+        let reader_session = Arc::clone(&session);
+        let reply_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader_session.recv_from(&mut buf).await {
+                    Ok((n, _)) if n > 0 => {
+                        if writer.write_all(&buf[..n]).await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Err(e) = session.send_to(&buf[..n], &target).await {
+                        tracing::debug!(target = %target, error = %e, "vmess udp send failed");
+                    }
+                }
+            }
+        }
+        reply_task.abort();
         Ok(())
     }
 }

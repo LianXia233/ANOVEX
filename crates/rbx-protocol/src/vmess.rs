@@ -5,6 +5,7 @@
 //! transport (Opt S) without metadata masking/padding/auth-length, `alter_id = 0`. Anything else
 //! (legacy MD5 auth, alter_id > 0, other ciphers) is rejected explicitly at config validation.
 
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,7 +23,9 @@ use md5::Md5;
 use rbx_common::addr::SocksAddr;
 use rbx_common::dial::{Dialer, DirectDialer};
 use rbx_dns::tls_client::TlsClientOptions;
-use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget};
+use rbx_route::outbound::{
+    Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -707,71 +710,227 @@ impl Outbound for VmessOutbound {
             (Some(addr), None) => SocksAddr::Ip(addr.ip(), target.port),
             (None, None) => return Err(OutboundError::Invalid("vmess needs a destination".into())),
         };
-        let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
-            .await
-            .map_err(|_| {
-                OutboundError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "vmess dial timeout",
-                ))
-            })?
-            .map_err(OutboundError::Io)?;
+        self.connect_chunk_stream(CMD_TCP, &socks_target).await
+    }
 
-        let header = RequestHeader {
-            iv: rand::random(),
-            key: rand::random(),
-            response_v: rand::random(),
-            option: OPT_STANDARD,
-            security: SEC_AES128_GCM,
-            command: CMD_TCP,
-            target: socks_target,
-        };
-        let envelope = encode_request(&self.uuid, &header)
-            .map_err(|e| OutboundError::Invalid(format!("vmess header: {e}")))?;
-
-        if self.tls {
-            let name = self
-                .server_name
-                .clone()
-                .unwrap_or_else(|| self.server.host_string());
-            let config = rbx_dns::tls_client::client_config(&TlsClientOptions {
-                alpn: self.alpn.clone(),
+    async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        Ok(Box::new(VmessUdpSession {
+            outbound: VmessUdpParams {
+                server: self.server.clone(),
+                uuid: self.uuid,
+                server_name: self.server_name.clone(),
                 insecure: self.insecure,
-                ..Default::default()
-            })
-            .map_err(|e| OutboundError::Invalid(format!("vmess TLS setup: {e}")))?;
-            let connector = tokio_rustls::TlsConnector::from(config);
-            let server_name = rbx_dns::tls_client::server_name(&name)
-                .map_err(|e| OutboundError::Invalid(format!("vmess SNI: {e}")))?;
-            let mut tls = connector
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| OutboundError::Io(io::Error::other(format!("vmess TLS: {e}"))))?;
-            tls.write_all(&envelope).await.map_err(OutboundError::Io)?;
-            tls.flush().await.map_err(OutboundError::Io)?;
-            read_response_header(&mut tls, &header.key, &header.iv)
-                .await
-                .map_err(OutboundError::Io)?;
-            let (read_half, write_half) = tokio::io::split(tls);
-            let reader =
-                SplitChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
-            let writer = SplitChunkWriter::new(write_half, header.key, header.iv);
-            return Ok(Box::new(VmessStreamGeneric { reader, writer }));
-        }
+                tls: self.tls,
+                alpn: self.alpn.clone(),
+                timeout: self.timeout,
+            },
+            streams: tokio::sync::Mutex::new(HashMap::new()),
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+        }))
+    }
+}
 
-        let mut stream = stream;
-        stream
+impl VmessOutbound {
+    /// Opens a VMess connection with the given command and returns its AEAD chunk stream.
+    async fn connect_chunk_stream(
+        &self,
+        command: u8,
+        socks_target: &SocksAddr,
+    ) -> Result<Box<dyn OutboundStream>, OutboundError> {
+        vmess_chunk_stream(
+            &self.dialer,
+            &self.server,
+            self.uuid,
+            self.server_name.as_deref(),
+            self.insecure,
+            self.tls,
+            &self.alpn,
+            self.timeout,
+            command,
+            socks_target,
+        )
+        .await
+    }
+}
+
+/// Free helper building a VMess AEAD chunk stream from explicit parameters (shared by the TCP
+/// outbound and the UDP session which must open one stream per destination).
+#[allow(clippy::too_many_arguments)]
+async fn vmess_chunk_stream(
+    dialer: &Arc<dyn Dialer>,
+    server: &SocksAddr,
+    uuid: [u8; 16],
+    server_name: Option<&str>,
+    insecure: bool,
+    tls: bool,
+    alpn: &[String],
+    timeout: Duration,
+    command: u8,
+    socks_target: &SocksAddr,
+) -> Result<Box<dyn OutboundStream>, OutboundError> {
+    let stream = tokio::time::timeout(timeout, dialer.dial_tcp(server))
+        .await
+        .map_err(|_| {
+            OutboundError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "vmess dial timeout",
+            ))
+        })?
+        .map_err(OutboundError::Io)?;
+
+    let header = RequestHeader {
+        iv: rand::random(),
+        key: rand::random(),
+        response_v: rand::random(),
+        option: OPT_STANDARD,
+        security: SEC_AES128_GCM,
+        command,
+        target: socks_target.clone(),
+    };
+    let envelope = encode_request(&uuid, &header)
+        .map_err(|e| OutboundError::Invalid(format!("vmess header: {e}")))?;
+
+    if tls {
+        let name = server_name
+            .map(str::to_string)
+            .unwrap_or_else(|| server.host_string());
+        let config = rbx_dns::tls_client::client_config(&TlsClientOptions {
+            alpn: alpn.to_vec(),
+            insecure,
+            ..Default::default()
+        })
+        .map_err(|e| OutboundError::Invalid(format!("vmess TLS setup: {e}")))?;
+        let connector = tokio_rustls::TlsConnector::from(config);
+        let server_name = rbx_dns::tls_client::server_name(&name)
+            .map_err(|e| OutboundError::Invalid(format!("vmess SNI: {e}")))?;
+        let mut tls_stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| OutboundError::Io(io::Error::other(format!("vmess TLS: {e}"))))?;
+        tls_stream
             .write_all(&envelope)
             .await
             .map_err(OutboundError::Io)?;
-        stream.flush().await.map_err(OutboundError::Io)?;
-        read_response_header(&mut stream, &header.key, &header.iv)
+        tls_stream.flush().await.map_err(OutboundError::Io)?;
+        read_response_header(&mut tls_stream, &header.key, &header.iv)
             .await
             .map_err(OutboundError::Io)?;
-        let (read_half, write_half) = stream.into_split();
-        let reader = ChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
-        let writer = ChunkWriter::new(write_half, header.key, header.iv);
-        Ok(Box::new(VmessStream::new(reader, writer)))
+        let (read_half, write_half) = tokio::io::split(tls_stream);
+        let reader = SplitChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
+        let writer = SplitChunkWriter::new(write_half, header.key, header.iv);
+        return Ok(Box::new(VmessStreamGeneric { reader, writer }));
+    }
+
+    let mut stream = stream;
+    stream
+        .write_all(&envelope)
+        .await
+        .map_err(OutboundError::Io)?;
+    stream.flush().await.map_err(OutboundError::Io)?;
+    read_response_header(&mut stream, &header.key, &header.iv)
+        .await
+        .map_err(OutboundError::Io)?;
+    let (read_half, write_half) = stream.into_split();
+    let reader = ChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
+    let writer = ChunkWriter::new(write_half, header.key, header.iv);
+    Ok(Box::new(VmessStream::new(reader, writer)))
+}
+
+/// Parameters needed to open a fresh VMess UDP chunk stream per destination.
+struct VmessUdpParams {
+    server: SocksAddr,
+    uuid: [u8; 16],
+    server_name: Option<String>,
+    insecure: bool,
+    tls: bool,
+    alpn: Vec<String>,
+    timeout: Duration,
+}
+
+/// A VMess UDP session. VMess binds one AEAD chunk stream per destination (the destination is in
+/// the handshake header), so this session lazily opens a stream per target. A dedicated reader
+/// task per stream pushes decoded datagrams into a shared channel tagged with its target, avoiding
+/// cross-stream read races.
+type VmessUdpStream = Arc<tokio::sync::Mutex<Box<dyn OutboundStream>>>;
+type VmessUdpDatagram = (usize, SocksAddr, Vec<u8>);
+
+struct VmessUdpSession {
+    outbound: VmessUdpParams,
+    streams: tokio::sync::Mutex<HashMap<SocksAddr, VmessUdpStream>>,
+    tx: tokio::sync::mpsc::Sender<VmessUdpDatagram>,
+    rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<VmessUdpDatagram>>,
+}
+
+#[async_trait]
+impl OutboundUdp for VmessUdpSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let (stream, need_reader) = {
+            let mut map = self.streams.lock().await;
+            if let Some(existing) = map.get(target) {
+                (Arc::clone(existing), false)
+            } else {
+                let p = &self.outbound;
+                let dialer: Arc<dyn Dialer> = DirectDialer::new("vmess-udp", p.timeout);
+                let stream = vmess_chunk_stream(
+                    &dialer,
+                    &p.server,
+                    p.uuid,
+                    p.server_name.as_deref(),
+                    p.insecure,
+                    p.tls,
+                    &p.alpn,
+                    p.timeout,
+                    CMD_UDP,
+                    target,
+                )
+                .await?;
+                let stream = Arc::new(tokio::sync::Mutex::new(stream));
+                map.insert(target.clone(), Arc::clone(&stream));
+                (stream, true)
+            }
+        };
+        if need_reader {
+            let reader_stream = Arc::clone(&stream);
+            let reader_target = target.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let mut s = reader_stream.lock().await;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx
+                                .send((n, reader_target.clone(), buf[..n].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let mut s = stream.lock().await;
+        s.write_all(data).await.map_err(OutboundError::Io)?;
+        s.flush().await.map_err(OutboundError::Io)?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let (n, target, payload) = self
+            .rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| OutboundError::Invalid("vmess udp channel closed".into()))?;
+        let take = buf.len().min(n.min(payload.len()));
+        buf[..take].copy_from_slice(&payload[..take]);
+        Ok((take, target))
     }
 }
 
