@@ -11,7 +11,7 @@
 - 原生异步探针引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段耗时、并发限流、优先级队列、单飞合并、P50/P95/丢包/抖动
 - CLI：`anovex run|check|convert|probe`；`examples/config.toml` 可直接启动
 
-> 已实现并端到端验证：Shadowsocks/VMess/VLESS/Trojan/Naive/AnyTLS/Hysteria2/TUIC v5（native datagram + UoT 单向流）/ShadowTLS v3 出站，tcp/ws/httpupgrade/http/grpc/http2 传输，DoQ/DoH3 DNS 传输，DNS 接管、Recovery Engine、REST API、Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，连接级观测与强关）、v2ray StatsService gRPC API、`experimental.cache_file` 缓存持久化、DNS 组级 strategy/detour、reverse_mapping、SRS/GeoIP/GeoSite 规则数据。仍在开发中：TUN/redirect/tproxy 数据面、quic 代理传输、ssh/tor/wireguard/REALITY/uTLS。规则集已对齐 sing-box 全部格式（source/binary SRS）。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
+> 已实现并端到端验证：Shadowsocks/VMess/VLESS/Trojan/Naive/AnyTLS/Hysteria2/TUIC v5（native datagram + UoT 单向流）/ShadowTLS v3/SSH 出站，tcp/ws/httpupgrade/http/grpc/http2/quic（v2rayquic）传输，DoQ/DoH3 DNS 传输，DNS 接管、Recovery Engine、REST API、Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，连接级观测与强关）、v2ray StatsService gRPC API、`experimental.cache_file` 缓存持久化、DNS 组级 strategy、DNS detour（tcp/tls/udp/https）、reverse_mapping、disable_expire、client_subnet、SRS/GeoIP/GeoSite 规则数据，以及 DNS 缓存/规则匹配/探针调度性能基准。客观受限（sing-box 有基准但需外部进程/内核能力或缺失等价依赖栈）：TUN/redirect/tproxy 数据面、wireguard（需 userspace TCP/IP 栈）、tor（需外部 Tor 进程）、REALITY/uTLS（需 TLS 指纹栈）；hysteria v1 已被上游移除。详见 `docs/ARCHITECTURE.md` 第 5 节。规则集已对齐 sing-box 全部格式（source/binary SRS）。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
 
 ## 构建
 
@@ -27,7 +27,7 @@ cargo test --workspace
 - `crates/anovex-match` 域名/IP/端口匹配与规则集
 - `crates/anovex-dns` DNS 引擎
 - `.project/` 跨会话研发状态（每次会话必须读写）
-- `docs/` 参考分析、功能矩阵、协议矩阵
+- `docs/` 架构说明（`ARCHITECTURE.md`）、参考分析、功能矩阵、协议矩阵
 
 ## 许可证
 

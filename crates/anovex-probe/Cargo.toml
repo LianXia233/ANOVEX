@@ -27,3 +27,10 @@ libc.workspace = true
 url.workspace = true
 socket2.workspace = true
 parking_lot.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "probe_sched"
+harness = false

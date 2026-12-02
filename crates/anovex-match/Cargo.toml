@@ -19,4 +19,9 @@ tokio.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "rule_match"
+harness = false

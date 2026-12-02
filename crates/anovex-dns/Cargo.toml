@@ -35,3 +35,10 @@ quinn.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 http.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "dns_cache"
+harness = false

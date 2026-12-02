@@ -68,7 +68,7 @@
 | tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；`udp_relay_mode=quic`（UoT）每包走单向流、按 ASSOC_ID 分流；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；udp_over_stream/zero_rtt 显式拒绝 |
 | shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
 | ssh（出站） | protocol/ssh | anovex-protocol/ssh.rs | IMPLEMENTED | TESTED（真 SSH server + SOCKS→ssh-out→direct-tcpip→origin e2e） | russh 0.65；password/private-key 认证、host key 固定、client_version；direct-tcpip channel 复用；UDP 显式不支持（对齐 sing-box） |
-| hysteria / tor / wireguard | protocol/* | — | PLANNED | — | tor/wireguard/hysteria(v1) 未实现 |
+| hysteria / tor / wireguard | protocol/* | — | NOT_SUPPORTED | — | hysteria2 已实现；hysteria v1 已被 sing-box 上游移除（非当前基准）；tor 需外部 Tor 进程、wireguard 需 userspace TCP/IP 栈（sing-tun+gVisor），沙箱无法真实 e2e，详见 docs/ARCHITECTURE.md 第 5 节 |
 
 ## 路由/代理组
 

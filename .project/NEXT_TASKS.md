@@ -49,5 +49,5 @@
 - [x] API：v2ray StatsService gRPC API（`experimental.v2ray_api`，GetStats/QueryStats/ListStats，手写 protobuf over h2，按 inbound/outbound tag 统计真实流量，reset 语义，e2e）—— 已实现并 e2e
 - [ ] API：鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）
 - [ ] PLAT：TUN / redirect / tproxy 数据面
-- [ ] 文档补全：docs/* 架构图与协议兼容性说明
-- [ ] benches：DNS 缓存、规则匹配、探针并发调度
+- [x] 文档补全：docs/ARCHITECTURE.md（Mermaid 模块分层/连接流/DNS detour 流/协议矩阵/客观受限项/性能基准命令），README 同步，FEATURE_MATRIX hysteria v1 上游弃用说明
+- [x] benches：criterion 三基准（anovex-dns/benches/dns_cache.rs 插入/热查/乐观过期/LRU/disable_expire；anovex-match/benches/rule_match.rs 大域名集/正则/规则集；anovex-probe/benches/probe_sched.rs 报告聚合 P50/P95/抖动/调度辅助），cargo bench 实测通过
