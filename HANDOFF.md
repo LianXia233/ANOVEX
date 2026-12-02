@@ -33,6 +33,7 @@
 ### 3.2 DNS
 - 报文编解码、压缩名、EDNS0、截断。
 - LRU 缓存 + 负缓存 + TTL 钳制 + `get_optimistic` 过期窗后台刷新 + 单飞合并。
+- `experimental.cache_file` 持久化：统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush（snapshot/restore 保留剩余 TTL 并钳制）。
 - hosts、fakeip 池、DNS 分流组（`[[dns.groups]]` 并发择优 + 组独立缓存）。
 - 上游传输：UDP、TCP、DoT、DoH（客户端）。
 - 服务端：UDP、TCP、**DoT**（`[dns.tls]`）、**DoH**（`dns.doh_listen_port`，RFC 8484 GET/POST）。
@@ -56,7 +57,7 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（203 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC e2e）。
+- `cargo test --workspace`：**全部通过**（209 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化 e2e）。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram + UoT 单向流，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
 
@@ -75,9 +76,9 @@
 ### 4.2 DNS
 - DoQ（DNS over QUIC，RFC 9250）已实现：ALPN `doq`、2 字节长度前缀、每查询一条双向 stream、连接复用与失效重建；`type = "quic"` 已接入配置/校验/构建/DNS 引擎，经真实 quinn server e2e 验证。
 - DoH3（DNS over HTTP/3，RFC 9250）已实现：ALPN `h3`、quinn + h3/h3-quinn、HTTP/3 POST（`application/dns-message`，路径默认 `/dns-query`）、连接复用（SendRequest clone + 后台 driver 持续 poll）与失效重建；`type = "h3"`（或 `h3://host:port/path`）已接入配置/校验/构建/DNS 引擎，经真实 h3 server e2e 验证（含连接复用第二次查询）。
-- DNS 组无组级 strategy/detour；组缓存不落盘、未与预热联动。
+- DNS 组无组级 strategy/detour；组缓存未与预热联动（全局 DNS 缓存与 FakeIP 已由 `experimental.cache_file` 持久化）。
 - 审计仅内存环，无应答体快照，未接入 API 全量暴露。
-- fakeip 与缓存无持久化；`dns.reverse_mapping` 仅配置层。
+- `dns.reverse_mapping` 仅配置层。
 - `udp + detour` 构建期返回 Unsupported（折衷，记录在 DEBT/BLOCKERS）。
 
 ### 4.3 规则/平台/API
@@ -120,7 +121,7 @@ cargo fmt --all --check
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → ~~DoH3~~ **已实现并 e2e 验证** → ~~hysteria2~~ **已实现并 e2e 验证** → ~~tuic v5~~ **已实现并 e2e 验证（TCP+UDP）**。
 7. ~~shadowtls v3~~ **已实现并 e2e 验证**；ssh / tor / wireguard / REALITY / uTLS（需协议规范与相应 crypto）。
-8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**；~~v2ray StatsService gRPC API~~ **已实现并 e2e 验证**。
+8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**；~~v2ray StatsService gRPC API~~ **已实现并 e2e 验证**；~~experimental.cache_file 缓存持久化~~ **已实现并 e2e 验证**。
 
 ## 8. 提交历史（里程碑）
 

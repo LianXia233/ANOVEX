@@ -1,17 +1,19 @@
 //! DNS cache with TTL clamping, negative caching, LRU eviction and hit statistics.
 
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use crate::message::Message;
 use crate::name::Name;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
     pub name: Name,
     pub qtype: u16,
@@ -241,6 +243,115 @@ impl DnsCache {
             stats.hits as f64 / total as f64
         }
     }
+
+    /// Serializes every live entry into a versioned snapshot. For each record the remaining
+    /// TTL (not the absolute insertion time) is stored, so a restart resumes expiry from where
+    /// it left off instead of artificially refreshing every record.
+    pub fn snapshot(&self) -> CacheFileState {
+        let now = Instant::now();
+        let guard = self.inner.lock();
+        let entries = guard
+            .iter()
+            .filter_map(|(key, entry)| {
+                let age = now.duration_since(entry.inserted);
+                if age >= entry.ttl {
+                    return None;
+                }
+                let remaining = entry.ttl - age;
+                Some(CacheFileEntry {
+                    key: key.clone(),
+                    message: entry.message.clone(),
+                    remaining_secs: remaining.as_secs(),
+                })
+            })
+            .collect();
+        CacheFileState {
+            version: CACHE_FILE_VERSION,
+            entries,
+        }
+    }
+
+    /// Restores entries from a snapshot. Expired records are dropped and each record's TTL is
+    /// clamped to the configured bounds, so a cache file produced with different TTL settings
+    /// cannot smuggle in out-of-policy values.
+    pub fn restore(&self, state: CacheFileState) -> usize {
+        if state.version != CACHE_FILE_VERSION {
+            return 0;
+        }
+        let mut restored = 0usize;
+        let mut guard = self.inner.lock();
+        for item in state.entries {
+            if item.remaining_secs == 0 {
+                continue;
+            }
+            let ttl_secs = (item.remaining_secs as u32).clamp(self.ttl_min, self.ttl_max);
+            if ttl_secs == 0 {
+                continue;
+            }
+            guard.put(
+                item.key,
+                CacheEntry {
+                    message: item.message,
+                    inserted: Instant::now(),
+                    ttl: Duration::from_secs(ttl_secs as u64),
+                },
+            );
+            restored += 1;
+        }
+        restored
+    }
+
+    /// Writes the current cache to `path` as JSON, atomically via a temporary file so a crash
+    /// during flush can never leave a truncated cache behind.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let state = self.snapshot();
+        let json = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
+        write_atomic(path, &json)
+    }
+
+    /// Loads a cache file written by [`DnsCache::save`]. A missing or malformed file is treated
+    /// as an empty cache rather than a startup failure.
+    pub fn load(&self, path: &Path) -> std::io::Result<usize> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let state: CacheFileState =
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        Ok(self.restore(state))
+    }
+}
+
+const CACHE_FILE_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CacheFileState {
+    pub version: u32,
+    pub entries: Vec<CacheFileEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CacheFileEntry {
+    pub key: CacheKey,
+    pub message: Message,
+    pub remaining_secs: u64,
+}
+
+/// Writes `data` to `path` via a sibling temporary file followed by an atomic rename.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +418,87 @@ mod tests {
         let key = CacheKey::from_query(&query).unwrap();
         cache.insert(key.clone(), m);
         assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_records_and_clamps_ttl() {
+        let cache = DnsCache::new(8, 10, 3600);
+        let key = CacheKey {
+            name: Name::parse("persist.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+        };
+        cache.insert(key.clone(), response(600));
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+
+        let fresh = DnsCache::new(8, 10, 3600);
+        assert_eq!(fresh.restore(snapshot), 1);
+        let hit = fresh.get(&key).expect("restored entry is live");
+        // Remaining TTL is stored at whole-second precision, so a freshly restored record
+        // reports a TTL of 599..=600 depending on sub-second elapsed time.
+        assert!((599..=600).contains(&hit.answers[0].ttl));
+        assert_eq!(
+            hit.answer_ips()[0],
+            "1.2.3.4".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn restore_rejects_wrong_version_and_zero_ttl() {
+        let cache = DnsCache::new(8, 1, 100);
+        let key = CacheKey {
+            name: Name::parse("zero.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+        };
+        let bad = CacheFileState {
+            version: CACHE_FILE_VERSION + 1,
+            entries: Vec::new(),
+        };
+        assert_eq!(cache.restore(bad), 0);
+
+        let zero = CacheFileState {
+            version: CACHE_FILE_VERSION,
+            entries: vec![CacheFileEntry {
+                key,
+                message: response(60),
+                remaining_secs: 0,
+            }],
+        };
+        assert_eq!(cache.restore(zero), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn save_load_roundtrip_via_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "anovex-cache-test-{}-{}",
+            std::process::id(),
+            cache_save_load_counter()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+
+        let key = CacheKey {
+            name: Name::parse("file.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+        };
+        let cache = DnsCache::new(8, 1, 100);
+        cache.insert(key.clone(), response(300));
+        cache.save(&path).unwrap();
+        let _ = cache_save_load_counter();
+
+        let fresh = DnsCache::new(8, 1, 100);
+        assert_eq!(fresh.load(&path).unwrap(), 1);
+        assert!(fresh.get(&key).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    static SAVE_LOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+    fn cache_save_load_counter() -> u64 {
+        SAVE_LOAD_COUNTER.fetch_add(1, Ordering::Relaxed)
     }
 }
 

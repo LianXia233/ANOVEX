@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::stats::{Counters, CountersSnapshot};
+use anovex_dns::cache_file::{CacheFile, CacheFileSettings};
 use anovex_dns::engine::DnsEngine;
 use anovex_option::Config;
 use anovex_probe::ProbeEngine;
@@ -44,6 +45,38 @@ impl Runtime {
         let built = build::build(config, Arc::new(Counters::default())).await?;
         let shutdown = CancellationToken::new();
         let mut tasks = Vec::new();
+
+        // Unified cache file (experimental.cache_file): restore DNS/FakeIP state before any
+        // listener accepts queries, then keep it flushed in the background and once more on
+        // graceful shutdown.
+        let cache_file = {
+            let cf = &config.experimental.cache_file;
+            if cf.enabled {
+                let path = cf.path.clone().ok_or_else(|| {
+                    BuildError::Config(
+                        "experimental.cache_file.path is required when enabled".into(),
+                    )
+                })?;
+                Some(Arc::new(CacheFile::new(CacheFileSettings {
+                    path,
+                    cache_id: cf.cache_id.clone(),
+                    store_dns: cf.store_dns,
+                    store_fakeip: cf.store_fakeip,
+                })))
+            } else {
+                None
+            }
+        };
+        if let Some(cf) = &cache_file {
+            let dns_cache = built.dns.as_ref().and_then(|e| e.cache());
+            let fakeip = built.dns.as_ref().and_then(|e| e.router().fakeip());
+            let (dns_count, fakeip_count) = cf.load_into(dns_cache, fakeip);
+            tracing::info!(
+                dns = dns_count,
+                fakeip = fakeip_count,
+                "cache file restored"
+            );
+        }
 
         let recovery = build::recovery(config, &built)?;
 
@@ -237,6 +270,39 @@ impl Runtime {
 
         if let Some(group) = &built.urltest_refresh {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
+        }
+
+        if let Some(cf) = cache_file {
+            let token = shutdown.clone();
+            let dns_engine = built.dns.clone();
+            let interval = config
+                .experimental
+                .cache_file
+                .flush_interval
+                .map(|v| v.get())
+                .unwrap_or_else(|| Duration::from_secs(300));
+            tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let dns_cache = dns_engine.as_ref().and_then(|e| e.cache());
+                            let fakeip = dns_engine.as_ref().and_then(|e| e.router().fakeip());
+                            if let Err(e) = cf.flush(dns_cache, fakeip) {
+                                tracing::warn!(error = %e, "cache file flush failed");
+                            }
+                        }
+                    }
+                }
+                // Final flush on shutdown so the freshest entries survive a restart.
+                let dns_cache = dns_engine.as_ref().and_then(|e| e.cache());
+                let fakeip = dns_engine.as_ref().and_then(|e| e.router().fakeip());
+                if let Err(e) = cf.flush(dns_cache, fakeip) {
+                    tracing::warn!(error = %e, "final cache file flush failed");
+                }
+            }));
         }
 
         tracing::info!(

@@ -18,7 +18,8 @@
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 | 备注 |
 |---|---|---|---|---|---|
 | 报文编解码 | dns/message | anovex-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、扩展 rcode |
-| DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp |
+| DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp + stale-while-revalidate |
+| 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs + fakeip.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
 | UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |
 | DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED(单元) | |

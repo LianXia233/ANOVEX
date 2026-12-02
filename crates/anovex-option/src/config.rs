@@ -92,13 +92,39 @@ impl Default for ApiOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheFileOptions {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Opaque cache identifier. When the on-disk cache was written with a different id it is
+    /// discarded on load, so changing routing rules can invalidate stale entries.
+    #[serde(default)]
+    pub cache_id: Option<String>,
+    /// Persist the FakeIP allocation table across restarts.
+    #[serde(default)]
+    pub store_fakeip: bool,
+    /// Persist the DNS response cache across restarts.
+    #[serde(default)]
+    pub store_dns: bool,
+    /// Interval between background flushes. `None` falls back to the default (5 minutes).
+    #[serde(default)]
+    pub flush_interval: Option<DurationValue>,
+}
+
+impl Default for CacheFileOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: None,
+            cache_id: None,
+            store_fakeip: false,
+            store_dns: true,
+            flush_interval: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

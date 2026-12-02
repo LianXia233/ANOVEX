@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod cache;
+pub mod cache_file;
 pub mod client;
 pub mod doh;
 pub mod engine;

@@ -173,3 +173,15 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 全量闭环：`cargo test --workspace`（203 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 修复：单测 decode_name_and_reset 中字符串长度写成 5 但值为 "^inbound"(8)，导致解出 field14/wire5，改正为 b"^inbound".len()。
 - 下一步：TUN 数据面 → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。
+
+## 2026-12-03 experimental.cache_file 缓存持久化
+- 参考：sing-box `option/experimental.go`（CacheFileOptions{enabled,path,cache_id,store_fakeip,store_dns,flush_interval}）+ `box.go`（needCacheFile 时注册 adapter.CacheFile）。ANOVEX 用现有 serde_json 自实现统一缓存文件，不引入新依赖。
+- option：`CacheFileOptions` 从 {enabled,path} 扩展为 {enabled,path,cache_id,store_fakeip,store_dns,flush_interval}，提供 Default（store_dns=true，其余 false/None）。flush_interval 用 DurationValue（"5m"/秒数）。
+- `anovex-dns::cache`：`CacheKey` 加 Serialize/Deserialize；DnsCache 新增 snapshot()/restore(CacheFileState)/save(path)/load(path)。快照按剩余 TTL（非绝对插入时间）序列化，restore 时按 ttl_min/ttl_max 钳制、丢弃零 TTL 与版本不符；save 走临时文件 + rename 原子落盘。CacheFileState/CacheFileEntry 为 pub（避免 private_interfaces 警告）。
+- `anovex-dns::fakeip`：抽出 restore_state，新增 restore_value(&Value) 支持从统一容器恢复 FakeIP 表（原 load(path) 保留）。
+- `anovex-dns::cache_file`（新增）：CacheFile{CacheFileSettings{path,cache_id,store_dns,store_fakeip}}，统一版本化 JSON 文档 {version,cache_id,dns,fakeip}；load_into(dns,fakeip) 校验 version+cache_id（不符返回 0，绝不启动失败）；flush(dns,fakeip) 原子写。
+- 接入：runtime start 在任何监听前 restore（dns from engine.cache()，fakeip from engine.router().fakeip()），spawn 后台 ticker（默认 300s，MissedTickBehavior::Delay）周期 flush，shutdown 取消时最终 flush 一次。
+- 测试：`cache.rs` +3（snapshot/restore 往返+TTL 钳制、版本/零 TTL 拒绝、save/load 临时文件往返），`cache_file.rs` +2（DNS 往返含 cache_id 校验、FakeIP 往返），`anovex-runtime/tests/cache_file_e2e.rs` +1（真实 runtime：注入条目→关闭触发最终 flush→文件含条目→同 cache_id 重启恢复→不同 cache_id 丢弃）。
+- 全量闭环：`cargo test --workspace`（209 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 修复：clippy len_zero（>=1 改 !is_empty）；snapshot 单测 TTL 因秒级精度差 1（600→599），断言改为 599..=600；private_interfaces 警告（CacheFileState/Entry 改 pub）；restore 单测 IpAddr 类型推断（显式标注）。
+- 下一步：TUN 数据面 → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。

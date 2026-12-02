@@ -150,6 +150,24 @@ impl FakeIpPool {
     pub fn load(&self, path: &Path) -> std::io::Result<()> {
         let bytes = std::fs::read(path)?;
         let state: FakeIpState = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        self.restore_state(state);
+        Ok(())
+    }
+
+    /// Restores the allocation table from a `serde_json::Value` produced by [`Self::snapshot`].
+    /// Used by the unified cache file, which stores FakeIP and DNS state in a single document.
+    pub fn restore_value(&self, value: &serde_json::Value) -> std::io::Result<usize> {
+        if value.is_null() {
+            return Ok(0);
+        }
+        let state: FakeIpState =
+            serde_json::from_value(value.clone()).map_err(std::io::Error::other)?;
+        let count = state.entries.len();
+        self.restore_state(state);
+        Ok(count)
+    }
+
+    fn restore_state(&self, state: FakeIpState) {
         let mut forward = self.forward.lock();
         let mut reverse = self.reverse.lock();
         for (domain, ip) in state.entries {
@@ -159,7 +177,6 @@ impl FakeIpPool {
             }
         }
         self.next.store(state.next, Ordering::Relaxed);
-        Ok(())
     }
 }
 

@@ -7,6 +7,7 @@
 
 ## P1 - High
 - [x] DNS-016 分流组（`[[dns.groups]]`，组内并发择优 + 独立缓存）
+- [x] DNS-024 `experimental.cache_file` 缓存持久化（统一 JSON 容器：DNS 响应缓存 + FakeIP 分配表 + cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 与 TTL 钳制；重启恢复与 cache_id 失效 e2e）
 - [ ] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（连续采样，RTT 与 HTTP 延迟严格分离）
 - [ ] PROBE-003 HTTP 下载/上传吞吐测试
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
