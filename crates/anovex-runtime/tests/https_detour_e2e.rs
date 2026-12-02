@@ -159,13 +159,11 @@ async fn https_detour_rejects_unknown_outbound() {
 }
 
 #[tokio::test]
-async fn detour_still_rejects_quic_and_h3() {
-    for transport in ["quic", "h3"] {
-        let cfg = config(free_port(), 853, transport, "direct");
-        let result = Runtime::start(&Config::parse_str(&cfg).unwrap()).await;
-        assert!(
-            result.is_err(),
-            "detour for `{transport}` transport must be rejected"
-        );
-    }
+async fn detour_rejects_local_transport() {
+    let cfg = config(free_port(), 53, "local", "direct");
+    let result = Runtime::start(&Config::parse_str(&cfg).unwrap()).await;
+    assert!(
+        result.is_err(),
+        "detour for `local` transport must be rejected"
+    );
 }

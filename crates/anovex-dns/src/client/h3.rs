@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 
 use anovex_common::addr::SocksAddr;
 
+use super::quic_detour::detour_quic_endpoint;
+use super::udp::DatagramConnector;
 use super::{verify_response, DnsError, Exchange};
 use crate::message::Message;
 use crate::tls_client::{self, TlsClientOptions};
@@ -41,6 +43,7 @@ pub struct H3Transport {
     url: String,
     timeout: Duration,
     client_config: ClientConfig,
+    connector: Option<Arc<dyn DatagramConnector>>,
     endpoint: Mutex<Option<Endpoint>>,
     session: Mutex<Option<H3Session>>,
 }
@@ -66,6 +69,52 @@ impl H3Transport {
         insecure: bool,
         extra_ca_pem: Option<String>,
     ) -> Result<Self, DnsError> {
+        Self::build(
+            tag,
+            server,
+            server_name,
+            path,
+            timeout,
+            insecure,
+            extra_ca_pem,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_connector(
+        tag: impl Into<String>,
+        server: SocksAddr,
+        server_name: impl Into<String>,
+        path: Option<&str>,
+        timeout: Duration,
+        insecure: bool,
+        extra_ca_pem: Option<String>,
+        connector: Arc<dyn DatagramConnector>,
+    ) -> Result<Self, DnsError> {
+        Self::build(
+            tag,
+            server,
+            server_name,
+            path,
+            timeout,
+            insecure,
+            extra_ca_pem,
+            Some(connector),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        tag: impl Into<String>,
+        server: SocksAddr,
+        server_name: impl Into<String>,
+        path: Option<&str>,
+        timeout: Duration,
+        insecure: bool,
+        extra_ca_pem: Option<String>,
+        connector: Option<Arc<dyn DatagramConnector>>,
+    ) -> Result<Self, DnsError> {
         let rustls_config = tls_client::client_config(&TlsClientOptions {
             alpn: vec![H3_ALPN.to_string()],
             insecure,
@@ -89,6 +138,7 @@ impl H3Transport {
             url,
             timeout,
             client_config,
+            connector,
             endpoint: Mutex::new(None),
             session: Mutex::new(None),
         })
@@ -131,8 +181,11 @@ impl H3Transport {
         if let Some(session) = guard.as_ref() {
             return Ok(session.sender.clone());
         }
-        let endpoint = self.endpoint().await?;
-        let addr = self.resolve_server().await?;
+        let (endpoint, addr) = if let Some(connector) = &self.connector {
+            detour_quic_endpoint(connector, &self.server, self.client_config.clone()).await?
+        } else {
+            (self.endpoint().await?, self.resolve_server().await?)
+        };
         let connecting = endpoint
             .connect(addr, &self.server_name)
             .map_err(|e| DnsError::Io(format!("DoH3 connect to {addr}: {e}")))?;

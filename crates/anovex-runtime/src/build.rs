@@ -858,13 +858,13 @@ fn build_exchange(
     _counters: Arc<Counters>,
     outbound_registry: &OutboundRegistry,
 ) -> Result<Arc<dyn Exchange>, BuildError> {
-    // TCP/DoT/DoH upstreams tunnel through a proxy outbound via StreamConnector; UDP tunnels via
-    // the outbound's UDP session through DatagramConnector. quic/h3 need a QUIC datagram proxy,
-    // which does not exist yet, so reject those explicitly instead of silently ignoring `detour`.
+    // TCP/DoT/DoH upstreams tunnel through a proxy outbound via StreamConnector; UDP/DoQ/DoH3
+    // tunnel via the outbound's UDP session through DatagramConnector (QUIC runs on top of an
+    // abstract AsyncUdpSocket backed by DatagramSocket).
     let detour = server.detour.as_deref();
-    if detour.is_some() && !matches!(kind, "tcp" | "tls" | "udp" | "https") {
+    if detour.is_some() && !matches!(kind, "tcp" | "tls" | "udp" | "https" | "quic" | "h3") {
         return Err(BuildError::Unsupported(format!(
-            "dns server `{}`: detour is only supported for tcp/tls/udp/https transports today (got `{kind}`)",
+            "dns server `{}`: detour is only supported for tcp/tls/udp/https/quic/h3 transports (got `{kind}`)",
             server.tag
         )));
     }
@@ -994,17 +994,35 @@ fn build_exchange(
                 .and_then(|v| v.as_str())
                 .unwrap_or(&host)
                 .to_string();
-            Ok(Arc::new(
-                QuicTransport::new(
-                    server.tag.clone(),
-                    parse_host_addr(&host, port),
-                    server_name,
-                    timeout,
-                    insecure,
-                    None,
-                )
-                .map_err(|e| BuildError::Dns(e.to_string()))?,
-            ))
+            if let Some(outbound) = &detour_outbound {
+                let udp_connector: Arc<dyn anovex_dns::client::udp::DatagramConnector> = Arc::new(
+                    anovex_route::OutboundDatagramConnector::new(outbound.clone()),
+                );
+                Ok(Arc::new(
+                    QuicTransport::with_connector(
+                        server.tag.clone(),
+                        parse_host_addr(&host, port),
+                        server_name,
+                        timeout,
+                        insecure,
+                        None,
+                        udp_connector,
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            } else {
+                Ok(Arc::new(
+                    QuicTransport::new(
+                        server.tag.clone(),
+                        parse_host_addr(&host, port),
+                        server_name,
+                        timeout,
+                        insecure,
+                        None,
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            }
         }
         "h3" => {
             let (host, port) = server_addr(server, 443)?;
@@ -1024,18 +1042,37 @@ fn build_exchange(
                 Some(s) if s.starts_with("h3://") => server.upstream_path(),
                 _ => server.path.clone(),
             };
-            Ok(Arc::new(
-                H3Transport::new(
-                    server.tag.clone(),
-                    parse_host_addr(&host, port),
-                    server_name,
-                    path.as_deref(),
-                    timeout,
-                    insecure,
-                    None,
-                )
-                .map_err(|e| BuildError::Dns(e.to_string()))?,
-            ))
+            if let Some(outbound) = &detour_outbound {
+                let udp_connector: Arc<dyn anovex_dns::client::udp::DatagramConnector> = Arc::new(
+                    anovex_route::OutboundDatagramConnector::new(outbound.clone()),
+                );
+                Ok(Arc::new(
+                    H3Transport::with_connector(
+                        server.tag.clone(),
+                        parse_host_addr(&host, port),
+                        server_name,
+                        path.as_deref(),
+                        timeout,
+                        insecure,
+                        None,
+                        udp_connector,
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            } else {
+                Ok(Arc::new(
+                    H3Transport::new(
+                        server.tag.clone(),
+                        parse_host_addr(&host, port),
+                        server_name,
+                        path.as_deref(),
+                        timeout,
+                        insecure,
+                        None,
+                    )
+                    .map_err(|e| BuildError::Dns(e.to_string()))?,
+                ))
+            }
         }
         "local" | "dhcp" | "mdns" => Err(BuildError::Unsupported(format!(
             "dns transport `{kind}` is platform specific and not implemented yet (server `{})",

@@ -182,3 +182,52 @@ final = "direct"
     runtime.wait().await;
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh3_dns_server_resolves_through_detour() {
+    let port = free_port();
+    let server = start_doh3_server(port);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let text = format!(
+        r#"
+[dns]
+final = "doh3-detour"
+
+[[dns.servers]]
+tag = "doh3-detour"
+type = "h3"
+server = "127.0.0.1"
+server_port = {port}
+path = "/dns-query"
+detour = "direct"
+
+[dns.servers.tls]
+enabled = true
+server_name = "trojan.test"
+insecure = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#
+    );
+    let cfg = Config::parse_str(&text).expect("config parses");
+    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+    let engine = runtime.dns_engine().expect("dns engine built");
+
+    let ips = tokio::time::timeout(
+        Duration::from_secs(4),
+        engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
+    )
+    .await
+    .expect("resolve does not time out")
+    .expect("resolve succeeds");
+    assert!(ips.contains(&"127.0.0.1".parse().unwrap()));
+
+    runtime.shutdown();
+    runtime.wait().await;
+    server.abort();
+}

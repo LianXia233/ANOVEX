@@ -127,14 +127,10 @@ async fn udp_detour_rejects_unknown_outbound() {
 
 #[tokio::test]
 async fn detour_still_rejects_unsupported_transports() {
-    // quic/h3 have no proxied transport yet; detour must not be silently ignored.
-    // (https detour is covered by https_detour_e2e.rs.)
-    for transport in ["quic", "h3"] {
-        let cfg = config(free_port(), 853, transport, "direct");
-        let result = Runtime::start(&Config::parse_str(&cfg).unwrap()).await;
-        assert!(
-            result.is_err(),
-            "detour for `{transport}` transport must be rejected"
-        );
-    }
+    let cfg = config(free_port(), 53, "local", "direct");
+    let result = Runtime::start(&Config::parse_str(&cfg).unwrap()).await;
+    assert!(
+        result.is_err(),
+        "detour for `local` transport must be rejected"
+    );
 }

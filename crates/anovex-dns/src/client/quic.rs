@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 
 use anovex_common::addr::SocksAddr;
 
+use super::quic_detour::detour_quic_endpoint;
+use super::udp::DatagramConnector;
 use super::{verify_response, DnsError, Exchange};
 use crate::message::Message;
 use crate::tls_client::{self, TlsClientOptions};
@@ -27,6 +29,7 @@ pub struct QuicTransport {
     server_name: String,
     timeout: Duration,
     client_config: ClientConfig,
+    connector: Option<Arc<dyn DatagramConnector>>,
     endpoint: Mutex<Option<Endpoint>>,
     connection: Mutex<Option<Connection>>,
 }
@@ -50,6 +53,46 @@ impl QuicTransport {
         insecure: bool,
         extra_ca_pem: Option<String>,
     ) -> Result<Self, DnsError> {
+        Self::build(
+            tag,
+            server,
+            server_name,
+            timeout,
+            insecure,
+            extra_ca_pem,
+            None,
+        )
+    }
+
+    pub fn with_connector(
+        tag: impl Into<String>,
+        server: SocksAddr,
+        server_name: impl Into<String>,
+        timeout: Duration,
+        insecure: bool,
+        extra_ca_pem: Option<String>,
+        connector: Arc<dyn DatagramConnector>,
+    ) -> Result<Self, DnsError> {
+        Self::build(
+            tag,
+            server,
+            server_name,
+            timeout,
+            insecure,
+            extra_ca_pem,
+            Some(connector),
+        )
+    }
+
+    fn build(
+        tag: impl Into<String>,
+        server: SocksAddr,
+        server_name: impl Into<String>,
+        timeout: Duration,
+        insecure: bool,
+        extra_ca_pem: Option<String>,
+        connector: Option<Arc<dyn DatagramConnector>>,
+    ) -> Result<Self, DnsError> {
         let rustls_config = tls_client::client_config(&TlsClientOptions {
             alpn: vec![DOQ_ALPN.to_string()],
             insecure,
@@ -67,6 +110,7 @@ impl QuicTransport {
             server_name: server_name.into(),
             timeout,
             client_config,
+            connector,
             endpoint: Mutex::new(None),
             connection: Mutex::new(None),
         })
@@ -110,8 +154,11 @@ impl QuicTransport {
                 }
             }
         }
-        let endpoint = self.endpoint().await?;
-        let addr = self.resolve_server().await?;
+        let (endpoint, addr) = if let Some(connector) = &self.connector {
+            detour_quic_endpoint(connector, &self.server, self.client_config.clone()).await?
+        } else {
+            (self.endpoint().await?, self.resolve_server().await?)
+        };
         let connecting = endpoint
             .connect(addr, &self.server_name)
             .map_err(|e| DnsError::Io(format!("DoQ connect to {addr}: {e}")))?;
