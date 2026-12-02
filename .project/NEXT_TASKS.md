@@ -41,7 +41,8 @@
 - [x] 代理传输：`http2`（h2 裸流 CONNECT）—— 已实现（anovex-protocol/http2.rs：h2 CONNECT authority-form + 原始字节桥接；trojan/vless 入出站 with_http2；build.rs/validate 接线；真实 TLS h2 e2e 验证）
 - [x] 代理传输：`quic`（v2rayquic）—— 已实现（anovex-protocol/quic.rs：纯 QUIC 双向流，UDP endpoint + TLS1.3 默认 ALPN h3，QuicClient 连接复用+open_bi，QuicStream AsyncRead/Write；spawn_quic_listener 服务端 accept_bi；trojan/vless 入出站 with_quic；build.rs/validate 全接线），真实 QUIC server + VLESS/Trojan over QUIC 全链路 e2e 验证
 - [x] 协议：shadowtls v3（ClientHello session_id HMAC 握手 + ServerHello server_random 提取 + SHA256 KDF/XOR + HMAC-SHA1 链记录层；真实 ShadowTLS v3 server e2e；option/validate/build 全接线）—— 已实现并 e2e
-- [ ] 协议：ssh / tor / wireguard / REALITY / uTLS
+- [x] 协议：ssh 出站 —— 已实现（anovex-protocol/ssh.rs：russh 0.65，password/private-key 认证、host key 固定校验、client_version；direct-tcpip channel 复用；UDP 显式不支持对齐 sing-box；build/option/validate 全接线，真 SSH server e2e）
+- [ ] 协议：tor / wireguard / REALITY / uTLS
 - [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）
 - [x] API：v2ray StatsService gRPC API（`experimental.v2ray_api`，GetStats/QueryStats/ListStats，手写 protobuf over h2，按 inbound/outbound tag 统计真实流量，reset 语义，e2e）—— 已实现并 e2e
 - [ ] API：鉴权刷新、系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin，ANOVEX 核心无对应语义，当前显式 501）

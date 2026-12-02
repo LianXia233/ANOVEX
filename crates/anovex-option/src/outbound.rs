@@ -31,6 +31,7 @@ impl Outbound {
             OutboundKind::ShadowTls(_) => "shadowtls",
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
+            OutboundKind::Ssh(_) => "ssh",
             OutboundKind::Selector(_) => "selector",
             OutboundKind::UrlTest(_) => "urltest",
             OutboundKind::Fallback(_) => "fallback",
@@ -64,6 +65,7 @@ pub enum OutboundKind {
     ShadowTls(ShadowTlsOutboundOptions),
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
+    Ssh(SshOutboundOptions),
     Selector(GroupOutboundOptions),
     UrlTest(UrlTestOutboundOptions),
     Fallback(GroupOutboundOptions),
@@ -349,6 +351,38 @@ pub struct TrojanOutboundOptions {
     pub connect_timeout: Option<DurationValue>,
 }
 
+/// SSH outbound options (sing-box `option.SSHOutboundOptions`). TCP is carried over SSH
+/// `direct-tcpip` channels with a multiplexed connection; UDP is not supported by the reference.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    /// Login user. Defaults to `root` when empty (matching sing-box).
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Inline private key lines (PEM/OpenSSH). Alternative to `private_key_path`.
+    #[serde(default)]
+    pub private_key: Vec<String>,
+    #[serde(default)]
+    pub private_key_path: Option<String>,
+    #[serde(default)]
+    pub private_key_passphrase: Option<String>,
+    /// Pinned host public keys (`authorized_keys` format). Empty accepts any host key.
+    #[serde(default)]
+    pub host_key: Vec<String>,
+    /// Custom SSH client version string; a randomized OpenSSH-like default is used when empty.
+    #[serde(default)]
+    pub client_version: Option<String>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupOutboundOptions {
@@ -426,6 +460,7 @@ impl Outbound {
             "shadowtls" => OutboundKind::ShadowTls(typed(&context, opts)?),
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
+            "ssh" => OutboundKind::Ssh(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
             "urltest" => OutboundKind::UrlTest(typed(&context, opts)?),
             "fallback" => OutboundKind::Fallback(typed(&context, opts)?),
@@ -435,8 +470,8 @@ impl Outbound {
                     context,
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
-                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, anytls, \
-                         naive, hysteria2, tuic, shadowtls, selector, urltest, fallback, \
+                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, ssh, \
+                         anytls, naive, hysteria2, tuic, shadowtls, selector, urltest, fallback, \
                          loadbalance)"
                     ),
                 ))

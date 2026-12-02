@@ -1245,6 +1245,21 @@ fn build_route(
                     timeout,
                 ))
             }
+            OutboundKind::Ssh(opts) => {
+                let port = opts.server_port.unwrap_or(22);
+                let timeout = opts
+                    .connect_timeout
+                    .map(|d| d.get())
+                    .unwrap_or_else(|| Duration::from_secs(10));
+                let ssh = anovex_protocol::ssh::SshOutbound::new(
+                    outbound.tag.clone(),
+                    parse_host_addr(&opts.server, port),
+                    opts,
+                    timeout,
+                )
+                .map_err(BuildError::Config)?;
+                Arc::new(ssh)
+            }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)
             | OutboundKind::Fallback(_)

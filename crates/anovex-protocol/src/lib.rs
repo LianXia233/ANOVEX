@@ -15,6 +15,7 @@ pub mod outbound_clients;
 pub mod quic;
 pub mod shadow;
 pub mod shadowtls;
+pub mod ssh;
 pub mod tls_server;
 pub mod transport;
 pub mod trojan;

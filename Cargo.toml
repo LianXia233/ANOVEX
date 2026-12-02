@@ -76,6 +76,7 @@ rustls-pki-types = "1"
 flate2 = "1"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 
 [profile.release]
 opt-level = 3

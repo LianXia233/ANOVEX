@@ -654,6 +654,32 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::Ssh(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    let has_password = o.password.as_deref().is_some_and(|p| !p.is_empty());
+                    let has_key = !o.private_key.is_empty() || o.private_key_path.is_some();
+                    if !has_password && !has_key {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "ssh requires `password` or `private_key`/`private_key_path`",
+                        ));
+                    }
+                    if o.private_key_path.is_some()
+                        && !std::path::Path::new(o.private_key_path.as_deref().unwrap()).exists()
+                    {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].private_key_path", outbound.tag),
+                            "ssh private key file does not exist",
+                        ));
+                    }
+                    if !o.private_key.is_empty() && o.private_key_path.is_some() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "ssh: `private_key` and `private_key_path` are mutually exclusive",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Selector(o) | OutboundKind::Fallback(o) => {
                     validate_group(&o.outbounds, &outbound.tag, &tags)?;
                     if let Some(default) = &o.default {
@@ -1067,6 +1093,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::ShadowTls(o) => o.detour.as_deref(),
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
+        OutboundKind::Ssh(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
         OutboundKind::UrlTest(o) => o.detour.as_deref(),
         OutboundKind::LoadBalance(o) => o.detour.as_deref(),

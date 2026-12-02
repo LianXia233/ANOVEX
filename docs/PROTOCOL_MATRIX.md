@@ -27,7 +27,8 @@
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP 0x401/UDP datagram | IMPLEMENTED / TESTED |
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram + UoT 单向流（udp_relay_mode=quic） | IMPLEMENTED / TESTED |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | IMPLEMENTED / TESTED |
-| 出站 | wireguard (endpoint) / tor / ssh | 部分 | 无 | PLANNED |
+| 出站 | ssh | 是 | russh direct-tcpip channel 复用（password/private-key 认证、host key 固定、client_version），UDP 不支持 | IMPLEMENTED / TESTED（真 SSH server e2e） |
+| 出站 | wireguard (endpoint) / tor | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 | 配置类型 | HTTP/2 CONNECT 原始字节隧道（trojan/vless） | IMPLEMENTED / TESTED |
 | 传输 | quic (v2rayquic) | 配置类型 | 纯 QUIC 双向流（UDP endpoint + TLS1.3 默认 ALPN h3，连接复用；trojan/vless 入出站） | IMPLEMENTED / TESTED（真 QUIC server + VLESS/Trojan over QUIC e2e） |
