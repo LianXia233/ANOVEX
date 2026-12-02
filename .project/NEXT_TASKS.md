@@ -24,7 +24,7 @@
 - [ ] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 缓存策略
 - [x] MATCH-001 规则集 SRS(binary) 格式解析 —— 已实现（magic/zlib/varbin/succinct trie/IPSet），启动装配进 RuleSetTable，e2e 验证路由生效
 - [x] MATCH-002a legacy geosite.dat / geoip.dat（v2ray protobuf → IpMatcher/DomainMatcher，规则 geoip/geosite/source_geoip 字段，e2e）
-- [ ] MATCH-002b MRS（sing-box 容器格式，zstd + succinct domain trie / address set）
+- [x] MATCH-002b ~~MRS~~ 已撤销：核实 sing-box 权威源码（`constant/rule.go`）仅定义 `source`/`binary` 两种规则集格式，**MRS 不存在于参考项目**，属早期文档误记。ANOVEX 已完整实现 source(JSON)+binary(SRS)，对齐参考项目全部格式；不实现伪需求。
 - [x] MATCH-003 进程/用户匹配器数据源（Linux `/proc` socket inode → pid → comm/exe/uid）—— 已实现并 e2e
 - [x] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
 

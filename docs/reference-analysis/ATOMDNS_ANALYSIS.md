@@ -41,7 +41,7 @@
 | ECS（EDNS Client Subnet） | 报文层支持 EDNS，未按客户端注入 ECS | P2 |
 | 按客户端分流 | 规则上下文有 `source`（IP），未做客户端→组映射 | P2 |
 | 专属分流组（组绑定上游+独立缓存） | 规则只指定单 server | P1：路由目标扩为 `Group(tag)` |
-| 规则订阅多格式（SRS / MRS / geosite dat / Clash YAML） | 仅文本规则集（`srs` 类型未解析） | P1：SRS 二进制 + geosite dat |
+| 规则订阅多格式（SRS / geosite dat / Clash YAML） | 已实现 SRS 二进制 + legacy geosite/geoip dat（source JSON 文本规则集亦支持） | 已完成 SRS + geosite dat；MRS 非 sing-box 格式，不列入 |
 | 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL） | 无 | P2：`anovex-dns` 学习表 + 查询前置判断 |
 | AdGuard / Hosts / DDNS / 重定向插件语义 | Hosts 已有；其余无 | P2，按 `sequence` 语义逐项实现 |
 | WebUI（插件配置、日志、排名） | 无 UI；`anovex-api` 为空壳 | 长期：先 REST/WS，其后可选最小 UI |

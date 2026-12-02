@@ -2,11 +2,11 @@
 
 - 当前阶段：Phase 3-6 后段（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC 全栈/进程/SRS 规则集已成型）
 - 阶段目标：在已有 DNS 引擎、网络测试引擎与多协议数据面之上，补齐规则集生态，并向 Clash API / TUN 数据面推进
-- 当前任务：MATCH-002b（MRS）→ Clash API → TUN 数据面 → tuic udp_relay_mode=quic（UoT）
+- 当前任务：Clash API → TUN 数据面 → tuic udp_relay_mode=quic（UoT）（MRS 已核实为伪需求并撤销：sing-box 权威源码无此格式）
 - 任务负责人：Agent（MainAgent 直接执行）
-- 当前任务状态：DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5 出站已完成并通过集成/e2e 测试；MRS 与后续模块未开始
+- 当前任务状态：DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5 出站已完成并通过集成/e2e 测试；MRS 经核实为不存在的参考格式（sing-box 仅 source/binary），已从任务列表撤销；后续模块未开始
 - 已完成内容：DNS 引擎全链路（含 DoQ）；探针引擎；socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls 出站；路由与代理组；传输 tcp/ws/httpupgrade/http/grpc；UDP（SS/VLESS/Trojan/VMess UoT）；runtime 装配与优雅退出；CLI；Recovery 引擎真实接线；Linux DNS 接管（事务+回滚+CLI）；REST API；SRS 二进制规则集（启动装配+e2e）
-- 尚未完成内容：tuic udp_relay_mode=quic（UoT）、h2 裸流/quic 代理传输、shadowtls/ssh/tor/wireguard/REALITY、MRS、Clash API/v2ray API、TUN/redirect/tproxy 数据面、DNS 组 strategy/detour 与持久化
+- 尚未完成内容：tuic udp_relay_mode=quic（UoT）、h2 裸流/quic 代理传输、shadowtls/ssh/tor/wireguard/REALITY、Clash API/v2ray API、TUN/redirect/tproxy 数据面、DNS 组 strategy/detour 与持久化（MRS 非参考项目格式，不列入）
 - 遇到的问题：`udp + detour` 需要代理侧 UDP 支持（UOT），当前在构建期显式报错而非静默直连；平台数据面动作因 TUN 缺失诚实失败
 - 验收标准：`cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 通过；各模块 e2e 真实验证
-- 下一步操作：实现 MATCH-002b（MRS 规则集，zstd + succinct domain trie / address set），按依赖优先级推进
+- 下一步操作：推进 Clash API 兼容层与连接级观测（MRS 已核实撤销），按依赖优先级推进

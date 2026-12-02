@@ -6,7 +6,7 @@
 - DNS 参考项目：https://github.com/jasonxtt/atomdns
 - 技术栈：Rust stable 1.93 / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / 自研 DNS 报文层
 - 当前阶段：Phase 3-6 后段（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC 全栈（DoQ/DoH3/Hysteria2/TUIC）/进程/SRS 规则集已成型）
-- 总体完成度：约 86%（按功能矩阵加权：配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5 出站已实现并 e2e；剩余 h2 裸流/quic 代理传输、MRS、Clash API、TUN 数据面）
+- 总体完成度：约 86%（按功能矩阵加权：配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5 出站已实现并 e2e；规则集已对齐 sing-box 全部格式 source/binary，MRS 经核实为伪需求撤销；剩余 h2 裸流/quic 代理传输、Clash API、TUN 数据面）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master（跟踪 origin/master，本地领先多个原子提交）
 - 最新提交：feat(protocol) TUIC v5 出站（QUIC + TLS exporter 认证 + TCP bi stream + UDP datagram + e2e）；前序 feat(protocol) Hysteria2、feat(match) GeoIP/GeoSite、feat(dns) DoH3；里程碑 24d655d 仓库/源码重命名为 ANOVEX
@@ -18,8 +18,8 @@
   - 域名/IP/端口/进程/用户匹配器、规则编译、规则集（inline/local/remote + 缓存）、SRS 二进制规则集（magic SRS + zlib + varbin + domain succinct trie + IPSet）、legacy GeoIP/GeoSite 数据库（protobuf wire 解析 → IpMatcher/DomainMatcher）（anovex-match）
   - DNS 报文编解码（含压缩指针、EDNS、负缓存 TTL）、LRU 缓存、UDP/TCP/DoT/DoH/DoQ(QUIC)/DoH3(HTTP/3) 客户端、hosts、fakeip、DNS 路由、DNS 引擎（缓存合并单飞、故障切换、健康冷却）、UDP/TCP/DoT/DoH 服务端（anovex-dns）
   - Linux /proc socket inode → pid → comm/exe/uid 只读反查（route.find_process）（anovex-platform）
-- 当前主要缺陷：无 h2 裸流与 quic 代理传输；tuic udp_relay_mode=quic（UoT stream）未实现（native datagram 已实现）；MRS 未实现（SRS 与 legacy geosite.dat/geoip.dat 已实现）；接口/网络类型匹配器缺数据源；无 Clash API/v2ray API；无 TUN/redirect/tproxy 数据面；DNS 组无 strategy/detour、缓存不落盘、reverse_mapping 仅配置层
+- 当前主要缺陷：无 h2 裸流与 quic 代理传输；tuic udp_relay_mode=quic（UoT stream）未实现（native datagram 已实现）；接口/网络类型匹配器缺数据源；无 Clash API/v2ray API；无 TUN/redirect/tproxy 数据面；DNS 组无 strategy/detour、缓存不落盘、reverse_mapping 仅配置层（规则集格式已对齐 sing-box source/binary；MRS 经核实不存在于参考项目，撤销，非缺陷）
 - 当前主要风险：协议矩阵体量大（Reality/uTLS 需协议规范与 crypto）与平台接管需要 root/网络命名空间，云主机上只能做受限集成测试
 - 已实现的数据面：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站，direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic 出站，路由规则→出站，selector/urltest/loadbalance/fallback 组；UDP（SS/VLESS/Trojan/VMess UoT + OutboundUdp + Hysteria2 datagram + TUIC native datagram）；传输 tcp/ws/httpupgrade/http/grpc；恢复动作真实接线；DoQ/DoH3 DNS；CLI run/check/convert/probe/takeover
 - 最近更新日期：2026-12-02
-- 下一步开发方向：MRS 规则集；Clash API 兼容层与连接级观测；TUN 数据面；tuic udp_relay_mode=quic（UoT）
+- 下一步开发方向：Clash API 兼容层与连接级观测；TUN 数据面；tuic udp_relay_mode=quic（UoT）

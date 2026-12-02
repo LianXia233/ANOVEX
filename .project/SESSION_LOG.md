@@ -115,7 +115,7 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 全量闭环：`cargo test --workspace`（56 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 
 ### 下一步
-tuic → MRS → Clash API → TUN 数据面。
+tuic → Clash API → TUN 数据面（注：后续核实 MRS 不存在于 sing-box 参考项目，已撤销）。
 
 ## 2026-12-02 TUIC v5 出站（QUIC 代理协议）
 - 参考：sing-box `protocol/tuic/{outbound,inbound}.go` + sing-quic/tuic（client.go/packet.go/address.go）+ TUIC v5 SPEC（`tuic-protocol/tuic`）。确认认证 token = TLS exporter(32B, label=UUID_bytes, context=password)；命令头 `[VER=0x05][TYPE][OPT]`；ADDR type 0x00 FQDN(len) / 0x01 IPv4 / 0x02 IPv6 + 2B port。恢复只读参考副本 `/tmp/sing-box-ref`（sparse checkout）。
@@ -126,4 +126,10 @@ tuic → MRS → Clash API → TUN 数据面。
 - 全量闭环：`cargo test --workspace`（57 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 
 ### 下一步
-MRS → Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。
+Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤销：sing-box 权威源码 `constant/rule.go` 仅定义 source/binary 两种格式，无 MRS；ANOVEX 已完整对齐，不实现伪需求。
+
+## 2026-12-02 核实并撤销 MRS 伪需求（文档纠偏）
+- 起因：NEXT_TASKS/FEATURE_MATRIX/HANDOFF 等长期把 MRS（"sing-box 容器格式，zstd + succinct trie"）列为待实现缺口。按 AGENTS.md「以源码为准修正文档」原则核实。
+- 核实证据：恢复 sing-box 只读副本（`21ce047e`，2026-12-01），`git ls-tree -r HEAD | grep -i mrs` 无结果、无 zstd 依赖；权威常量 `constant/rule.go` 仅 `RuleSetFormatSource="source"` / `RuleSetFormatBinary="binary"`；`option/rule_set.go` 的 format enum 亦为 `source,binary`。即 sing-box 当前版本根本不存在 MRS 规则集格式。
+- 结论：MRS 属早期基于错误信息的文档误记。ANOVEX 已完整实现 source(JSON)+binary(SRS) 两种格式，已对齐参考项目全部规则集格式。不应凭空实现一个参考项目不存在的格式（违反「只参考 sing-box」「不支持显式报错」「不伪装功能」硬约束）。
+- 行动：系统性修正 NEXT_TASKS/CURRENT_PHASE/PROJECT_STATE/SESSION_LOG/README/HANDOFF/FEATURE_MATRIX/ATOMDNS_ANALYSIS 中所有 MRS 描述，标记为已撤销（非缺陷）。MATCH-002b 由 pending 改为 completed(撤销)。下一优先级调整为 Clash API 兼容层。
