@@ -548,6 +548,41 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     .map_err(|e| BuildError::Config(e.to_string()))?,
                 )
             }
+            InboundKind::Tuic(opts) => {
+                let tls = opts
+                    .tls
+                    .as_ref()
+                    .filter(|t| t.enabled)
+                    .ok_or_else(|| BuildError::Config("tuic inbound requires TLS".into()))?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let mut users = Vec::with_capacity(opts.users.len());
+                for u in &opts.users {
+                    let parsed = anovex_protocol::vless::parse_uuid(&u.uuid)
+                        .map_err(|e| BuildError::Config(format!("tuic user uuid: {e}")))?;
+                    users.push((parsed, u.password.clone()));
+                }
+                let auth_timeout = opts
+                    .auth_timeout
+                    .map(|d| d.0)
+                    .unwrap_or(Duration::from_secs(10));
+                Arc::new(
+                    anovex_protocol::inbound::tuic::TuicInbound::new(
+                        inbound.tag.clone(),
+                        opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                        opts.listen_port.unwrap_or(0),
+                        users,
+                        opts.congestion_control.clone(),
+                        auth_timeout,
+                        &cert_pem,
+                        &key_pem,
+                        alpn,
+                    )
+                    .map_err(|e| BuildError::Config(e.to_string()))?,
+                )
+            }
             InboundKind::Tun(opts) => {
                 let name = opts
                     .interface_name

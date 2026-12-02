@@ -27,6 +27,7 @@ pub enum InboundKind {
     Naive(NaiveInboundOptions),
     AnyTls(AnyTlsInboundOptions),
     Hysteria2(Hysteria2InboundOptions),
+    Tuic(TuicInboundOptions),
     Tun(TunInboundOptions),
 }
 
@@ -113,6 +114,37 @@ pub struct Hysteria2InboundOptions {
     pub ignore_client_bandwidth: bool,
     #[serde(default)]
     pub obfs: Option<String>,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuicUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub uuid: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuicInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub users: Vec<TuicUser>,
+    #[serde(default)]
+    pub congestion_control: Option<String>,
+    #[serde(default)]
+    pub auth_timeout: Option<DurationValue>,
+    #[serde(default)]
+    pub zero_rtt_handshake: Option<bool>,
+    #[serde(default)]
+    pub heartbeat: Option<DurationValue>,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
 }
@@ -353,13 +385,14 @@ impl Inbound {
             "naive" => InboundKind::Naive(typed(&kind, opts)?),
             "anytls" => InboundKind::AnyTls(typed(&kind, opts)?),
             "hysteria2" => InboundKind::Hysteria2(typed(&kind, opts)?),
+            "tuic" => InboundKind::Tuic(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tuic, tun)"
                     ),
                 ))
             }
@@ -406,6 +439,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Hysteria2(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Tuic(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

@@ -322,6 +322,65 @@ impl Config {
                         &inbound.tag,
                     )?;
                 }
+                InboundKind::Tuic(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.users.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "tuic inbound requires at least one user",
+                        ));
+                    }
+                    for (idx, user) in o.users.iter().enumerate() {
+                        if uuid::Uuid::parse_str(&user.uuid).is_err() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users[{idx}].uuid", inbound.tag),
+                                format!("invalid UUID `{}`", user.uuid),
+                            ));
+                        }
+                        if user.password.is_empty() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users[{idx}].password", inbound.tag),
+                                "tuic user requires a non-empty password",
+                            ));
+                        }
+                    }
+                    if o.zero_rtt_handshake == Some(true) {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].zero_rtt_handshake", inbound.tag),
+                            "tuic zero_rtt_handshake is not implemented",
+                        ));
+                    }
+                    if let Some(cc) = o.congestion_control.as_deref() {
+                        if !matches!(cc, "cubic" | "new_reno" | "bbr") {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].congestion_control", inbound.tag),
+                                "tuic congestion_control must be `cubic`, `new_reno` or `bbr`",
+                            ));
+                        }
+                    }
+                    match &o.tls {
+                        Some(tls) if tls.enabled => {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "tuic inbound requires TLS (set tls.enabled = true)",
+                            ))
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "udp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Trojan(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if o.password.is_empty() {

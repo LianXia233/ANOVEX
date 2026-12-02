@@ -42,18 +42,18 @@ use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex};
 
-const TUIC_ALPN: &str = "tuic-v5";
-const VERSION: u8 = 0x05;
-const CMD_AUTHENTICATE: u8 = 0x00;
-const CMD_CONNECT: u8 = 0x01;
-const CMD_PACKET: u8 = 0x02;
-const CMD_DISSOCIATE: u8 = 0x03;
-const CMD_HEARTBEAT: u8 = 0x04;
+pub(crate) const TUIC_ALPN: &str = "tuic-v5";
+pub(crate) const VERSION: u8 = 0x05;
+pub(crate) const CMD_AUTHENTICATE: u8 = 0x00;
+pub(crate) const CMD_CONNECT: u8 = 0x01;
+pub(crate) const CMD_PACKET: u8 = 0x02;
+pub(crate) const CMD_DISSOCIATE: u8 = 0x03;
+pub(crate) const CMD_HEARTBEAT: u8 = 0x04;
 
-const ATTR_NONE: u8 = 0xff;
-const ATTR_FQDN: u8 = 0x00;
-const ATTR_IPV4: u8 = 0x01;
-const ATTR_IPV6: u8 = 0x02;
+pub(crate) const ATTR_NONE: u8 = 0xff;
+pub(crate) const ATTR_FQDN: u8 = 0x00;
+pub(crate) const ATTR_IPV4: u8 = 0x01;
+pub(crate) const ATTR_IPV6: u8 = 0x02;
 
 const MAX_FQDN_LEN: usize = 255;
 
@@ -151,9 +151,9 @@ fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
 // QUIC bidirectional stream exposed as AsyncRead + AsyncWrite
 // ---------------------------------------------------------------------------
 
-struct TuicStream {
-    recv: RecvStream,
-    send: SendStream,
+pub(crate) struct TuicStream {
+    pub(crate) recv: RecvStream,
+    pub(crate) send: SendStream,
 }
 
 impl AsyncRead for TuicStream {
@@ -542,7 +542,7 @@ impl Outbound for TuicOutbound {
 // ---------------------------------------------------------------------------
 
 /// A partially reassembled TUIC UDP packet, keyed by packet id.
-struct Fragment {
+pub(crate) struct Fragment {
     total: u8,
     parts: Vec<Option<Vec<u8>>>,
     source: Option<SocksAddr>,
@@ -568,7 +568,7 @@ impl Drop for TuicUdpSession {
 }
 
 /// Builds a native UDP relay datagram header + payload for a given association/packet id.
-fn build_packet_bytes(
+pub(crate) fn build_packet_bytes(
     assoc_id: u16,
     packet_id: u16,
     data: &[u8],
@@ -590,7 +590,7 @@ fn build_packet_bytes(
 }
 
 /// Parses a received UDP relay datagram. `fragments` holds multi-fragment reassembly state.
-fn parse_packet_bytes(
+pub(crate) fn parse_packet_bytes(
     datagram: &[u8],
     assoc_id: u16,
     fragments: &mut HashMap<u16, Fragment>,

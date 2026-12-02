@@ -818,3 +818,197 @@ async fn tuic_uot_udp_relay_through_real_server() {
     echo_task.abort();
     server.abort();
 }
+
+fn inbound_loopback_config(
+    socks_port: u16,
+    tuic_port: u16,
+    udp_relay_mode: &str,
+    outbound_password: &str,
+) -> String {
+    let cert_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cert.pem").replace('\\', "/");
+    let key_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/key.pem").replace('\\', "/");
+    format!(
+        r#"
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = {socks_port}
+
+[[inbounds]]
+tag = "tuic-in"
+type = "tuic"
+listen = "127.0.0.1"
+listen_port = {tuic_port}
+
+[[inbounds.users]]
+name = "alice"
+uuid = "{UUID_STR}"
+password = "{PASSWORD}"
+
+[inbounds.tls]
+enabled = true
+certificate_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "tuic-out"
+type = "tuic"
+server = "127.0.0.1"
+server_port = {tuic_port}
+uuid = "{UUID_STR}"
+password = "{outbound_password}"
+udp_relay_mode = "{udp_relay_mode}"
+congestion_control = "cubic"
+heartbeat = "2s"
+
+[outbounds.tls]
+enabled = true
+server_name = "trojan.test"
+insecure = true
+
+[[route.rules]]
+inbound = ["socks-in"]
+outbound = "tuic-out"
+
+[route]
+final = "direct"
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tuic_inbound_tcp_and_native_udp_e2e() {
+    let (origin_port, origin_task) = origin().await;
+    let (echo_port, echo_task) = udp_echo().await;
+    let tuic_port = free_udp_port();
+    let socks_port = free_tcp_port();
+
+    let cfg = Config::parse_str(&inbound_loopback_config(
+        socks_port, tuic_port, "native", PASSWORD,
+    ))
+    .expect("valid config");
+    let runtime = Runtime::start(&cfg).await.expect("start runtime");
+
+    let tcp_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut stream =
+            StdStream::connect(format!("127.0.0.1:{socks_port}")).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        stream.write_all(&[5, 1, 0]).map_err(|e| e.to_string())?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).map_err(|e| e.to_string())?;
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&origin_port.to_be_bytes());
+        stream.write_all(&req).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 10];
+        stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+        if head[1] != 0 {
+            return Err(format!("socks connect failed: {head:?}"));
+        }
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&body).into_owned();
+        if !text.contains("tuic-ok!!!") {
+            return Err(format!("origin body missing: {text}"));
+        }
+        Ok(text)
+    })
+    .await
+    .expect("blocking task");
+    assert!(tcp_res.is_ok(), "tuic inbound TCP failed: {tcp_res:?}");
+
+    let udp_res = tokio::task::spawn_blocking(move || socks_udp_roundtrip(socks_port, echo_port))
+        .await
+        .expect("blocking udp task");
+    assert_eq!(
+        udp_res.as_ref().ok().map(|s| s.as_str()),
+        Some("ping-echo"),
+        "tuic inbound native UDP failed: {udp_res:?}"
+    );
+
+    runtime.shutdown();
+    runtime.wait().await;
+    origin_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tuic_inbound_uot_udp_e2e() {
+    let (echo_port, echo_task) = udp_echo().await;
+    let tuic_port = free_udp_port();
+    let socks_port = free_tcp_port();
+
+    let cfg = Config::parse_str(&inbound_loopback_config(
+        socks_port, tuic_port, "quic", PASSWORD,
+    ))
+    .expect("valid config");
+    let runtime = Runtime::start(&cfg).await.expect("start runtime");
+
+    let udp_res = tokio::task::spawn_blocking(move || socks_udp_roundtrip(socks_port, echo_port))
+        .await
+        .expect("blocking uot task");
+    assert_eq!(
+        udp_res.as_ref().ok().map(|s| s.as_str()),
+        Some("ping-echo"),
+        "tuic inbound UoT UDP failed: {udp_res:?}"
+    );
+
+    runtime.shutdown();
+    runtime.wait().await;
+    echo_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tuic_inbound_rejects_wrong_password() {
+    let (origin_port, origin_task) = origin().await;
+    let tuic_port = free_udp_port();
+    let socks_port = free_tcp_port();
+
+    let cfg = Config::parse_str(&inbound_loopback_config(
+        socks_port,
+        tuic_port,
+        "native",
+        "wrong-secret",
+    ))
+    .expect("valid config");
+    let runtime = Runtime::start(&cfg).await.expect("start runtime");
+
+    let ok = tokio::task::spawn_blocking(move || -> bool {
+        let Ok(mut stream) = StdStream::connect(format!("127.0.0.1:{socks_port}")) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(4))).ok();
+        let _ = stream.write_all(&[5, 1, 0]);
+        let mut reply = [0u8; 2];
+        if stream.read_exact(&mut reply).is_err() {
+            return false;
+        }
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&origin_port.to_be_bytes());
+        let _ = stream.write_all(&req);
+        let mut head = [0u8; 10];
+        if stream.read_exact(&mut head).is_err() || head[1] != 0 {
+            return false;
+        }
+        let _ = stream.write_all(b"GET / HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n");
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).is_ok()
+            && String::from_utf8_lossy(&body).contains("tuic-ok!!!")
+    })
+    .await
+    .unwrap();
+    assert!(!ok, "wrong password must fail tuic auth");
+
+    runtime.shutdown();
+    runtime.wait().await;
+    origin_task.abort();
+}
