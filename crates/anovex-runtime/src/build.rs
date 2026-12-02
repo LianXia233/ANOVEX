@@ -518,6 +518,36 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     Duration::from_secs(10),
                 ))
             }
+            InboundKind::Hysteria2(opts) => {
+                let tls =
+                    opts.tls.as_ref().filter(|t| t.enabled).ok_or_else(|| {
+                        BuildError::Config("hysteria2 inbound requires TLS".into())
+                    })?;
+                let cert_pem =
+                    read_pem(tls.certificate_path.as_deref(), tls.certificate.as_deref())?;
+                let key_pem = read_pem(tls.key_path.as_deref(), tls.key.as_deref())?;
+                let alpn = tls.alpn.clone().unwrap_or_default();
+                let passwords = opts.users.iter().map(|u| u.password.clone()).collect();
+                let down_mbps = if opts.ignore_client_bandwidth {
+                    0
+                } else {
+                    opts.down_mbps.unwrap_or(0)
+                };
+                Arc::new(
+                    anovex_protocol::inbound::hysteria2::Hysteria2Inbound::new(
+                        inbound.tag.clone(),
+                        opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                        opts.listen_port.unwrap_or(0),
+                        passwords,
+                        down_mbps,
+                        &cert_pem,
+                        &key_pem,
+                        alpn,
+                        Duration::from_secs(10),
+                    )
+                    .map_err(|e| BuildError::Config(e.to_string()))?,
+                )
+            }
             InboundKind::Tun(opts) => {
                 let name = opts
                     .interface_name

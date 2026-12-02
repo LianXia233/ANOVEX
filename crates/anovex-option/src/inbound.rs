@@ -26,6 +26,7 @@ pub enum InboundKind {
     Vmess(VmessInboundOptions),
     Naive(NaiveInboundOptions),
     AnyTls(AnyTlsInboundOptions),
+    Hysteria2(Hysteria2InboundOptions),
     Tun(TunInboundOptions),
 }
 
@@ -83,6 +84,35 @@ pub struct AnyTlsInboundOptions {
     pub listen_port: Option<u16>,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub tls: Option<crate::tls::InboundTlsOptions>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2User {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hysteria2InboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub users: Vec<Hysteria2User>,
+    #[serde(default)]
+    pub up_mbps: Option<u32>,
+    #[serde(default)]
+    pub down_mbps: Option<u32>,
+    #[serde(default)]
+    pub ignore_client_bandwidth: bool,
+    #[serde(default)]
+    pub obfs: Option<String>,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
 }
@@ -322,13 +352,14 @@ impl Inbound {
             "vmess" => InboundKind::Vmess(typed(&kind, opts)?),
             "naive" => InboundKind::Naive(typed(&kind, opts)?),
             "anytls" => InboundKind::AnyTls(typed(&kind, opts)?),
+            "hysteria2" => InboundKind::Hysteria2(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tun)"
                     ),
                 ))
             }
@@ -371,6 +402,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::AnyTls(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Hysteria2(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

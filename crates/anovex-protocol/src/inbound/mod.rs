@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub mod anytls;
 pub mod direct;
 pub mod http;
+pub mod hysteria2;
 pub mod mixed;
 pub mod naive;
 pub mod shadow;

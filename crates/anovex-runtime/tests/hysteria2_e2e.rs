@@ -372,3 +372,234 @@ final = "direct"
         "hysteria2 without TLS rejected"
     );
 }
+
+#[tokio::test]
+async fn hysteria2_inbound_tcp_and_udp_e2e() {
+    let (origin_port, origin_task) = origin().await;
+    let udp_origin = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_origin_port = udp_origin.local_addr().unwrap().port();
+    let udp_origin_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, src)) = udp_origin.recv_from(&mut buf).await {
+            let mut reply = b"hy2-udp:".to_vec();
+            reply.extend_from_slice(&buf[..n]);
+            let _ = udp_origin.send_to(&reply, src).await;
+        }
+    });
+
+    let hy2_port = free_udp_port();
+    let socks_port = free_tcp_port();
+
+    let cert_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cert.pem").replace('\\', "/");
+    let key_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/key.pem").replace('\\', "/");
+
+    let toml = format!(
+        r#"
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = {socks_port}
+
+[[inbounds]]
+tag = "hy2-in"
+type = "hysteria2"
+listen = "127.0.0.1"
+listen_port = {hy2_port}
+
+[[inbounds.users]]
+name = "alice"
+password = "{PASSWORD}"
+
+[inbounds.tls]
+enabled = true
+certificate_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "hy2-out"
+type = "hysteria2"
+server = "127.0.0.1"
+server_port = {hy2_port}
+password = "{PASSWORD}"
+
+[outbounds.tls]
+enabled = true
+server_name = "trojan.test"
+insecure = true
+
+[[route.rules]]
+inbound = ["socks-in"]
+outbound = "hy2-out"
+
+[route]
+final = "direct"
+"#
+    );
+
+    let cfg = Config::parse_str(&toml).expect("valid config");
+    let runtime = Runtime::start(&cfg).await.expect("start runtime");
+
+    // 1. TCP tunnel: SOCKS -> hy2-out -> hy2-in -> direct -> TCP origin
+    let tcp_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut stream =
+            StdStream::connect(format!("127.0.0.1:{socks_port}")).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+        stream.write_all(&[5, 1, 0]).map_err(|e| e.to_string())?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).map_err(|e| e.to_string())?;
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&origin_port.to_be_bytes());
+        stream.write_all(&req).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 10];
+        stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+        if head[1] != 0 {
+            return Err(format!("socks connect failed: {head:?}"));
+        }
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&body).into_owned();
+        if !text.contains("hysteria2-ok") {
+            return Err(format!("origin body missing: {text}"));
+        }
+        Ok(text)
+    })
+    .await
+    .expect("blocking task");
+    assert!(tcp_res.is_ok(), "hy2 inbound TCP failed: {tcp_res:?}");
+
+    // 2. UDP tunnel: SOCKS UDP associate -> hy2-out -> hy2-in -> direct -> UDP origin
+    let udp_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let mut ctrl =
+            StdStream::connect(format!("127.0.0.1:{socks_port}")).map_err(|e| e.to_string())?;
+        ctrl.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        ctrl.write_all(&[5, 1, 0]).map_err(|e| e.to_string())?;
+        let mut method = [0u8; 2];
+        ctrl.read_exact(&mut method).map_err(|e| e.to_string())?;
+        // UDP ASSOCIATE 0.0.0.0:0
+        ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .map_err(|e| e.to_string())?;
+        let mut resp = [0u8; 10];
+        ctrl.read_exact(&mut resp).map_err(|e| e.to_string())?;
+        if resp[1] != 0 {
+            return Err(format!("socks udp associate failed: {resp:?}"));
+        }
+        let relay_port = u16::from_be_bytes([resp[8], resp[9]]);
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let mut pkt = vec![0u8, 0, 0, 1, 127, 0, 0, 1];
+        pkt.extend_from_slice(&udp_origin_port.to_be_bytes());
+        pkt.extend_from_slice(b"ping-hy2");
+        sock.send_to(&pkt, format!("127.0.0.1:{relay_port}"))
+            .map_err(|e| e.to_string())?;
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
+        if n <= 10 {
+            return Err("short socks udp reply".into());
+        }
+        Ok(buf[10..n].to_vec())
+    })
+    .await
+    .expect("blocking udp task");
+    assert_eq!(udp_res.as_deref(), Ok(b"hy2-udp:ping-hy2".as_slice()));
+
+    runtime.shutdown();
+    runtime.wait().await;
+    origin_task.abort();
+    udp_origin_task.abort();
+}
+
+#[tokio::test]
+async fn hysteria2_inbound_rejects_wrong_password() {
+    let (origin_port, origin_task) = origin().await;
+    let hy2_port = free_udp_port();
+    let socks_port = free_tcp_port();
+    let cert_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cert.pem").replace('\\', "/");
+    let key_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/key.pem").replace('\\', "/");
+
+    let toml = format!(
+        r#"
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = {socks_port}
+
+[[inbounds]]
+tag = "hy2-in"
+type = "hysteria2"
+listen = "127.0.0.1"
+listen_port = {hy2_port}
+
+[[inbounds.users]]
+password = "{PASSWORD}"
+
+[inbounds.tls]
+enabled = true
+certificate_path = "{cert_path}"
+key_path = "{key_path}"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "hy2-out"
+type = "hysteria2"
+server = "127.0.0.1"
+server_port = {hy2_port}
+password = "wrong-password"
+
+[outbounds.tls]
+enabled = true
+server_name = "trojan.test"
+insecure = true
+
+[[route.rules]]
+inbound = ["socks-in"]
+outbound = "hy2-out"
+
+[route]
+final = "direct"
+"#
+    );
+
+    let cfg = Config::parse_str(&toml).expect("valid config");
+    let runtime = Runtime::start(&cfg).await.expect("start runtime");
+
+    let res = tokio::task::spawn_blocking(move || -> bool {
+        let Ok(mut stream) = StdStream::connect(format!("127.0.0.1:{socks_port}")) else {
+            return false;
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let _ = stream.write_all(&[5, 1, 0]);
+        let mut reply = [0u8; 2];
+        if stream.read_exact(&mut reply).is_err() {
+            return false;
+        }
+        let mut req = vec![5u8, 1, 0, 1];
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(&origin_port.to_be_bytes());
+        let _ = stream.write_all(&req);
+        let mut head = [0u8; 10];
+        stream.read_exact(&mut head).is_ok() && head[1] == 0
+    })
+    .await
+    .unwrap();
+    assert!(!res, "wrong password must fail hysteria2 auth");
+
+    runtime.shutdown();
+    runtime.wait().await;
+    origin_task.abort();
+}

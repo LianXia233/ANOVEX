@@ -285,6 +285,43 @@ impl Config {
                         &inbound.tag,
                     )?;
                 }
+                InboundKind::Hysteria2(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    if o.users.is_empty() || o.users.iter().any(|u| u.password.is_empty()) {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "hysteria2 inbound requires at least one user with a non-empty password",
+                        ));
+                    }
+                    if o.obfs.as_deref().is_some_and(|s| !s.is_empty()) {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].obfs", inbound.tag),
+                            "hysteria2 obfs (salamander) is not implemented",
+                        ));
+                    }
+                    match &o.tls {
+                        Some(tls) if tls.enabled => {
+                            require_inbound_certificate(
+                                tls.certificate_path.as_deref(),
+                                tls.key_path.as_deref(),
+                                &inbound.tag,
+                            )?;
+                        }
+                        _ => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "hysteria2 inbound requires TLS (set tls.enabled = true)",
+                            ))
+                        }
+                    }
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "udp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Trojan(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if o.password.is_empty() {

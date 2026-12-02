@@ -35,19 +35,19 @@ use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
-const HYSTERIA_ALPN: &str = "hysteria";
-const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
-const AUTH_STATUS: u16 = 233;
-const MAX_ADDR_LEN: u64 = 2048;
+pub(crate) const HYSTERIA_ALPN: &str = "hysteria";
+pub(crate) const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
+pub(crate) const AUTH_STATUS: u16 = 233;
+pub(crate) const MAX_ADDR_LEN: u64 = 2048;
 const MAX_MESSAGE_LEN: u64 = 2048;
-const MAX_PADDING_LEN: u64 = 4096;
-const BYTES_PER_MBPS: u64 = 125_000;
+pub(crate) const MAX_PADDING_LEN: u64 = 4096;
+pub(crate) const BYTES_PER_MBPS: u64 = 125_000;
 
 // ---------------------------------------------------------------------------
 // QUIC varint (RFC 9000 §16) helpers
 // ---------------------------------------------------------------------------
 
-fn put_varint(buf: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_varint(buf: &mut Vec<u8>, v: u64) {
     if v < (1 << 6) {
         buf.push(v as u8);
     } else if v < (1 << 14) {
@@ -59,7 +59,7 @@ fn put_varint(buf: &mut Vec<u8>, v: u64) {
     }
 }
 
-async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
+pub(crate) async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
     let mut first = [0u8; 1];
     r.read_exact(&mut first).await?;
     let b = first[0];
@@ -90,7 +90,7 @@ async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
     }
 }
 
-fn take_varint(buf: &mut &[u8]) -> io::Result<u64> {
+pub(crate) fn take_varint(buf: &mut &[u8]) -> io::Result<u64> {
     let b = *buf
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "varint prefix"))?;
@@ -119,7 +119,7 @@ fn take_varint(buf: &mut &[u8]) -> io::Result<u64> {
     }
 }
 
-fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
+pub(crate) fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
     if buf.len() < n {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short varint"));
     }
@@ -128,7 +128,7 @@ fn take_bytes<'a>(buf: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
     Ok(head)
 }
 
-fn random_padding(len: usize) -> String {
+pub(crate) fn random_padding(len: usize) -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut bytes = vec![0u8; len];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -142,9 +142,9 @@ fn random_padding(len: usize) -> String {
 // A QUIC bidirectional stream exposed as a single AsyncRead+AsyncWrite object
 // ---------------------------------------------------------------------------
 
-struct HysteriaStream {
-    recv: RecvStream,
-    send: SendStream,
+pub(crate) struct HysteriaStream {
+    pub(crate) recv: RecvStream,
+    pub(crate) send: SendStream,
 }
 
 impl AsyncRead for HysteriaStream {
@@ -525,7 +525,7 @@ struct Hysteria2UdpSession {
     packet_id: AtomicU16,
 }
 
-fn parse_udp_addr(s: &str) -> Result<SocksAddr, OutboundError> {
+pub(crate) fn parse_udp_addr(s: &str) -> Result<SocksAddr, OutboundError> {
     if let Ok(addr) = s.parse::<SocketAddr>() {
         return Ok(SocksAddr::new_ip(addr.ip(), addr.port()));
     }
