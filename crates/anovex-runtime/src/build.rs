@@ -569,6 +569,7 @@ fn build_dns(
         timeout,
         retries: 2,
         counters,
+        reverse_mapping: opts.reverse_mapping,
     });
 
     let dns_server = match opts.listen_port {

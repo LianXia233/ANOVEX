@@ -7,6 +7,7 @@
 
 ## P1 - High
 - [x] DNS-016 分流组（`[[dns.groups]]`，组内并发择优 + 独立缓存）
+- [x] DNS-027 `dns.reverse_mapping` 反向映射（anovex-dns/reverse.rs TTL 有界 IP→domain 表；DnsEngine 缓存命中/上游响应记录；`reverse_lookup()` API；Clash /connections + WS 快照 host 补全；真 UDP 上游 E2E）
 - [x] DNS-026 DNS detour（`dns.servers[].detour`：anovex-common 新增 StreamConnector/BoxedStream 抽象，DirectDialer 与 anovex-route OutboundConnector 实现；DNS TCP/DoT transport 改走 connector；build 顺序调整为出站先于 DNS；真 TCP DNS 上游经 direct 出站 e2e，未知出站/udp detour 拒绝校验）
 - [x] DNS-025 DNS 组级 strategy（`[[dns.groups]].strategy`：prefer_ipv4/prefer_ipv6 排序答案，ipv4_only/ipv6_only 过滤地址族并回退其它成员；未指定时回退全局 dns.strategy；e2e 真 UDP 上游验证）
 - [x] DNS-024 `experimental.cache_file` 缓存持久化（统一 JSON 容器：DNS 响应缓存 + FakeIP 分配表 + cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 与 TTL 钳制；重启恢复与 cache_id 失效 e2e）

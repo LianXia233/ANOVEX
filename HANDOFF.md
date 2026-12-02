@@ -57,7 +57,7 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（219 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour/http2 传输 e2e）。
+- `cargo test --workspace`：**全部通过**（224 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour/http2 传输/reverse_mapping e2e）。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram + UoT 单向流，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
 
@@ -78,7 +78,7 @@
 - DoH3（DNS over HTTP/3，RFC 9250）已实现：ALPN `h3`、quinn + h3/h3-quinn、HTTP/3 POST（`application/dns-message`，路径默认 `/dns-query`）、连接复用（SendRequest clone + 后台 driver 持续 poll）与失效重建；`type = "h3"`（或 `h3://host:port/path`）已接入配置/校验/构建/DNS 引擎，经真实 h3 server e2e 验证（含连接复用第二次查询）。
 - DNS 组级 strategy 已实现（`[[dns.groups]].strategy`，prefer_* 排序答案 / *_only 过滤地址族并回退其它成员，e2e）；DNS detour 已实现（`dns.servers[].detour`，tcp/tls 经 anovex-common `StreamConnector` + anovex-route `OutboundConnector` 走出站，调整 build 顺序先建出站，e2e；udp/quic/h3/https detour 仍显式拒绝）；组缓存未与预热联动。
 - 审计仅内存环，无应答体快照，未接入 API 全量暴露。
-- `dns.reverse_mapping` 仅配置层。
+- `dns.reverse_mapping` 已实现数据面：DNS 解析时记录 IP→domain（TTL），`engine.reverse_lookup()` 查询，Clash `/connections` 与 WS 快照在 host 为空时用它补全域名。
 - `udp + detour` 构建期返回 Unsupported（折衷，记录在 DEBT/BLOCKERS）。
 
 ### 4.3 规则/平台/API

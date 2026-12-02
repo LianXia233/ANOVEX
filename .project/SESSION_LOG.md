@@ -215,3 +215,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：http2.rs +1 单测（path 规范化）；`anovex-runtime/tests/http2_e2e.rs` +2（真 TLS h2：SOCKS→trojan-out(http2)→trojan-in(http2)→direct→origin 流量回环；config 解析校验）。
 - 全量闭环：`cargo test --workspace`（219 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → quic 代理传输 → DNS detour 的 UDP/HTTPS 扩展。
+
+## 2026-12-03 dns.reverse_mapping 反向映射
+- 背景：`dns.reverse_mapping` 仅存在配置层（dns.rs:48），数据面完全缺失。sing-box 参考副本仅 option/dns.go 与 clashapi/dns.go（Clash DNS query 端点 DisableReverseMapping）有痕迹；按 sing-box DNS 语义实现：解析 A/AAAA 时记录 IP→domain，供连接显示/路由反查。
+- `anovex-dns/reverse.rs`（新增）：ReverseMapping（RwLock<HashMap<IpAddr, ReverseEntry{domain,expires}>>，capacity 上限 + 过期 purge 而非驱逐活跃项）；insert(domain,ips,ttl)/lookup(ip)/purge_expired/clear；enabled 开关。3 单测。
+- 接入：DnsEngineConfig 加 `reverse_mapping: bool`；DnsEngine 加 `reverse: Arc<ReverseMapping>` 字段；query() 两个成功返回点（缓存命中 217、dispatch 成功）调 record_reverse（用 min_answer_ttl）；新增 `reverse_lookup()`/`reverse()` API；build.rs 传 opts.reverse_mapping。
+- Clash 接线：anovex-api/clash/mod.rs 新增 `resolved_host(state,view)`——host 非空直接用，否则 destination_ip 经 engine.reverse_lookup 补全；`/connections` REST 与 ws.rs 快照两处调用。
+- 测试：`anovex-runtime/tests/reverse_mapping_e2e.rs` +2（真 UDP 上游：reverse_mapping=true 时 resolve 后 reverse_lookup(IP)=domain；false 时不记录）；reverse.rs +3 单测。
+- 全量闭环：`cargo test --workspace`（224 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → Clash DNS query 端点 DisableReverseMapping 语义。

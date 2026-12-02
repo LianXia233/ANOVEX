@@ -21,6 +21,7 @@
 | DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp + stale-while-revalidate |
 | DNS detour | dns.servers[].detour | anovex-common/dial.rs + anovex-route/dns_detour.rs + build.rs | IMPLEMENTED | TESTED（真 TCP DNS 上游经出站 e2e） | tcp/tls 经 StreamConnector+OutboundConnector；udp/quic/h3/https 显式拒绝 |
 | DNS 组级 strategy | dns.groups.strategy | anovex-dns/group.rs | IMPLEMENTED | TESTED（真 UDP 双栈上游 e2e） | prefer_* 排序答案，*_only 过滤地址族并回退其它成员；未指定回退全局 strategy |
+| DNS reverse_mapping | dns.reverse_mapping | anovex-dns/reverse.rs + engine.rs | IMPLEMENTED | TESTED（真 UDP 上游 E2E） | TTL 有界 IP→domain 表；DnsEngine 记录；Clash 连接 host 补全 |
 | 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs + fakeip.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
 | UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED(单元) | 未做真实上游集成 |

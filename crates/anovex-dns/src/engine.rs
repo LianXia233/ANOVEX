@@ -29,6 +29,8 @@ pub struct DnsEngineConfig {
     pub timeout: Duration,
     pub retries: usize,
     pub counters: Arc<Counters>,
+    /// Records `A`/`AAAA` answers as `IP → domain` mappings when enabled (`dns.reverse_mapping`).
+    pub reverse_mapping: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -50,6 +52,7 @@ impl Health {
 pub struct DnsEngine {
     config: DnsEngineConfig,
     audit: Arc<crate::audit::AuditLog>,
+    reverse: Arc<crate::reverse::ReverseMapping>,
     optimistic_window: Duration,
     inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
     health: Mutex<HashMap<String, Health>>,
@@ -62,6 +65,10 @@ impl DnsEngine {
     pub fn new(config: DnsEngineConfig) -> Arc<Self> {
         Arc::new(Self {
             audit: crate::audit::AuditLog::new(4096),
+            reverse: Arc::new(crate::reverse::ReverseMapping::new(
+                config.reverse_mapping,
+                4096,
+            )),
             optimistic_window: Duration::from_secs(300),
             config,
             inflight: Mutex::new(HashMap::new()),
@@ -121,6 +128,29 @@ impl DnsEngine {
 
     pub fn cache(&self) -> Option<&Arc<DnsCache>> {
         self.config.cache.as_ref()
+    }
+
+    /// The IP → domain reverse map (enabled by `dns.reverse_mapping`).
+    pub fn reverse(&self) -> &Arc<crate::reverse::ReverseMapping> {
+        &self.reverse
+    }
+
+    /// Looks up a domain for `ip` from the reverse map, if enabled and a live entry exists.
+    pub fn reverse_lookup(&self, ip: std::net::IpAddr) -> Option<String> {
+        self.reverse.lookup(ip)
+    }
+
+    /// Records the A/AAAA answers of a response as `IP → domain` mappings.
+    fn record_reverse(&self, domain: &str, response: &Message) {
+        if !self.reverse.is_enabled() {
+            return;
+        }
+        let ips = response.answer_ips();
+        if ips.is_empty() {
+            return;
+        }
+        let ttl = Duration::from_secs(response.min_answer_ttl() as u64);
+        self.reverse.insert(domain, &ips, ttl);
     }
 
     pub fn cache_stats(&self) -> Option<CacheStats> {
@@ -214,6 +244,7 @@ impl DnsEngine {
                         failure: false,
                         at_unix_ms: crate::audit::now_ms_public(),
                     });
+                    self.record_reverse(&question.name.to_string(), &cached);
                     return Ok(cached);
                 }
             }
@@ -234,6 +265,9 @@ impl DnsEngine {
             failure: outcome.is_err(),
             at_unix_ms: crate::audit::now_ms_public(),
         });
+        if let Ok(response) = &outcome {
+            self.record_reverse(&question.name.to_string(), response);
+        }
         outcome
     }
 

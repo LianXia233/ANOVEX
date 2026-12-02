@@ -20,7 +20,7 @@ use axum::response::Response;
 use futures::SinkExt;
 use serde_json::{json, Value};
 
-use super::{proxy_groups, status_snapshot, traffic_snapshot, ClashState};
+use super::{proxy_groups, resolved_host, status_snapshot, traffic_snapshot, ClashState};
 
 fn close_frame(code: u16, reason: &str) -> Message {
     Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -195,7 +195,7 @@ async fn push_topics(
             .map(|v| {
                 json!({
                     "id": v.id,
-                    "host": v.metadata.host,
+                    "host": resolved_host(state, v),
                     "port": v.metadata.destination_port,
                     "rule": v.rule,
                     "chain": v.chains,

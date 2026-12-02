@@ -88,6 +88,29 @@ fn unsupported(feature: &str) -> Response {
 // Snapshot builders
 // ---------------------------------------------------------------------------
 
+/// Resolves the display host for a connection: an explicit domain from the inbound target wins;
+/// otherwise, when `dns.reverse_mapping` is enabled, the destination IP is looked up in the
+/// reverse map so bare-IP connections still show their original domain.
+pub(crate) fn resolved_host(
+    state: &ClashState,
+    view: &anovex_common::connection::ConnectionView,
+) -> String {
+    if !view.metadata.host.is_empty() {
+        return view.metadata.host.clone();
+    }
+    state
+        .dns
+        .as_ref()
+        .and_then(|engine| {
+            view.metadata
+                .destination_ip
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .and_then(|ip| engine.reverse_lookup(ip))
+        })
+        .unwrap_or_default()
+}
+
 fn proxy_groups(state: &ClashState) -> Value {
     let mut groups = Vec::new();
     let mut nodes = Vec::new();
@@ -232,7 +255,7 @@ async fn connections(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
         .map(|v| {
             json!({
                 "id": v.id,
-                "host": v.metadata.host,
+                "host": resolved_host(&s, v),
                 "port": v.metadata.destination_port,
                 "rule": v.rule,
                 "chain": v.chains,
