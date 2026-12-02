@@ -158,6 +158,7 @@ impl Config {
                             )?;
                         }
                     }
+                    validate_transport_vless(o.transport.as_ref(), &inbound.tag)?;
                     register_listener(
                         &mut listeners,
                         o.listen.as_deref(),
@@ -498,7 +499,7 @@ impl Config {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
                     validate_tls(o.tls.as_ref(), &outbound.tag)?;
-                    validate_transport(o.transport.as_ref(), &outbound.tag)?;
+                    validate_transport_vless(o.transport.as_ref(), &outbound.tag)?;
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                     if o.flow
                         .as_deref()
@@ -1160,6 +1161,34 @@ fn validate_tls(tls: Option<&OutboundTlsOptions>, tag: &str) -> Result<(), Confi
     Ok(())
 }
 
+/// VLESS supports the native WebSocket transport in addition to plain TCP. Other protocols
+/// (VMess, Trojan, ...) still go through the strict `validate_transport` and reject WS for now.
+fn validate_transport_vless(
+    transport: Option<&TransportOptions>,
+    tag: &str,
+) -> Result<(), ConfigError> {
+    let Some(transport) = transport else {
+        return Ok(());
+    };
+    let ty = transport.transport_type.as_str();
+    match ty {
+        TRANSPORT_TCP => Ok(()),
+        TRANSPORT_WS => {
+            if transport.path.as_deref().unwrap_or("").is_empty() {
+                return Err(ConfigError::invalid(
+                    format!("outbounds[{tag}].transport"),
+                    "ws transport requires `path`",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(ConfigError::unsupported(
+            format!("outbounds[{tag}].transport"),
+            format!("transport `{other}` is not implemented for vless in this build (tcp, ws)"),
+        )),
+    }
+}
+
 fn validate_transport(transport: Option<&TransportOptions>, tag: &str) -> Result<(), ConfigError> {
     let Some(transport) = transport else {
         return Ok(());
@@ -1185,10 +1214,7 @@ fn validate_transport(transport: Option<&TransportOptions>, tag: &str) -> Result
             ))
         }
     }
-    if (ty == TRANSPORT_WS || ty == TRANSPORT_HTTPUPGRADE)
-        && transport.path.as_deref().unwrap_or("").is_empty()
-        && ty == TRANSPORT_HTTPUPGRADE
-    {
+    if ty == TRANSPORT_HTTPUPGRADE && transport.path.as_deref().unwrap_or("").is_empty() {
         return Err(ConfigError::invalid(
             format!("outbounds[{tag}].transport"),
             "httpupgrade requires `path`",

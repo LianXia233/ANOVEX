@@ -150,6 +150,7 @@ pub struct VlessOutbound {
     alpn: Vec<String>,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
+    ws: Option<crate::transport::WsConfig>,
 }
 
 impl VlessOutbound {
@@ -174,7 +175,14 @@ impl VlessOutbound {
             alpn,
             dialer: DirectDialer::new("vless-out", timeout),
             timeout,
+            ws: None,
         })
+    }
+
+    /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
+    pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.ws = Some(config);
+        self
     }
 }
 
@@ -220,32 +228,73 @@ impl Outbound for VlessOutbound {
         let connector = tokio_rustls::TlsConnector::from(config);
         let server_name = rbx_dns::tls_client::server_name(&name)
             .map_err(|e| OutboundError::Invalid(format!("vless SNI: {e}")))?;
-        let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
+        let tls = connector.connect(server_name, stream).await.map_err(|e| {
             OutboundError::Io(io::Error::other(format!("vless TLS handshake: {e}")))
         })?;
 
-        tls.write_all(&build_request(&self.uuid, CMD_CONNECT, &socks_target))
-            .await
-            .map_err(OutboundError::Io)?;
-        tls.flush().await.map_err(OutboundError::Io)?;
-
-        // Response envelope: version + addons length + addons.
-        let mut response = [0u8; 2];
-        tokio::time::timeout(Duration::from_secs(10), tls.read_exact(&mut response))
-            .await
-            .map_err(|_| OutboundError::Invalid("vless response header timed out".into()))?
-            .map_err(OutboundError::Io)?;
-        if response[0] != 0 {
-            return Err(OutboundError::Invalid("vless version mismatch".into()));
+        match &self.ws {
+            Some(ws) => {
+                let host = ws
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| host_from_server_addr(&self.server));
+                let mut stream =
+                    crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
+                        .await
+                        .map_err(|e| {
+                            OutboundError::Io(io::Error::other(format!("vless WS handshake: {e}")))
+                        })?;
+                exchange_header(&mut stream, &self.uuid, &socks_target).await?;
+                Ok(Box::new(stream))
+            }
+            None => {
+                let mut stream = tls;
+                exchange_header(&mut stream, &self.uuid, &socks_target).await?;
+                Ok(Box::new(stream))
+            }
         }
-        if response[1] > 0 {
-            let mut addons = vec![0u8; response[1] as usize];
-            tls.read_exact(&mut addons)
-                .await
-                .map_err(OutboundError::Io)?;
-        }
-        Ok(Box::new(tls))
     }
+}
+
+fn host_from_server_addr(server: &SocksAddr) -> String {
+    match server {
+        SocksAddr::Domain(domain, _) => domain.clone(),
+        SocksAddr::Ip(ip, _) => ip.to_string(),
+    }
+}
+
+/// Writes the VLESS request and validates the response envelope over an already established
+/// (optionally WS-wrapped) stream.
+async fn exchange_header<S>(
+    stream: &mut S,
+    uuid: &[u8; 16],
+    target: &SocksAddr,
+) -> Result<(), OutboundError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream
+        .write_all(&build_request(uuid, CMD_CONNECT, target))
+        .await
+        .map_err(OutboundError::Io)?;
+    stream.flush().await.map_err(OutboundError::Io)?;
+
+    let mut response = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut response))
+        .await
+        .map_err(|_| OutboundError::Invalid("vless response header timed out".into()))?
+        .map_err(OutboundError::Io)?;
+    if response[0] != 0 {
+        return Err(OutboundError::Invalid("vless version mismatch".into()));
+    }
+    if response[1] > 0 {
+        let mut addons = vec![0u8; response[1] as usize];
+        stream
+            .read_exact(&mut addons)
+            .await
+            .map_err(OutboundError::Io)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

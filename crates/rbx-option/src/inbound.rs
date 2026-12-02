@@ -50,6 +50,8 @@ pub struct VlessInboundOptions {
     pub users: Vec<VlessUser>,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
+    #[serde(default)]
+    pub transport: Option<crate::transport::TransportOptions>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

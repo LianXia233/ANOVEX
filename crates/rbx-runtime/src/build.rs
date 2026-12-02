@@ -35,6 +35,22 @@ use rbx_route::outbound::{Outbound, OutboundRegistry};
 use rbx_route::router::RouterBuilder;
 use rbx_route::Router;
 
+/// Converts typed VLESS transport options into the protocol layer's WebSocket config.
+/// Callers must have validated that the transport type is `ws`.
+fn ws_config(
+    transport: Option<&rbx_option::transport::TransportOptions>,
+) -> Option<rbx_protocol::transport::WsConfig> {
+    let t = transport?;
+    if t.transport_type != rbx_option::transport::TRANSPORT_WS {
+        return None;
+    }
+    Some(rbx_protocol::transport::WsConfig {
+        path: t.path.clone().unwrap_or_else(|| "/".into()),
+        host: t.host.clone(),
+        headers: t.headers.clone().unwrap_or_default(),
+    })
+}
+
 /// Translates the TOML recovery section into a live engine bound to this runtime's components.
 pub fn recovery(
     config: &rbx_option::Config,
@@ -238,14 +254,18 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                     }
                     _ => None,
                 };
-                Arc::new(rbx_protocol::inbound::vless::VlessInbound::new(
+                let inbound = rbx_protocol::inbound::vless::VlessInbound::new(
                     inbound.tag.clone(),
                     opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
                     opts.listen_port.unwrap_or(0),
                     users,
                     acceptor,
                     Duration::from_secs(10),
-                ))
+                );
+                Arc::new(match ws_config(opts.transport.as_ref()) {
+                    Some(ws) => inbound.with_ws(ws),
+                    None => inbound,
+                })
             }
             InboundKind::Vmess(opts) => {
                 let mut users = Vec::with_capacity(opts.users.len());
@@ -750,6 +770,10 @@ fn build_route(
                     opts.flow.as_deref(),
                 )
                 .map_err(BuildError::Unsupported)?;
+                let vless = match ws_config(opts.transport.as_ref()) {
+                    Some(ws) => vless.with_ws(ws),
+                    None => vless,
+                };
                 Arc::new(vless)
             }
             OutboundKind::Vmess(opts) => {

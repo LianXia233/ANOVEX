@@ -23,6 +23,7 @@ pub struct VlessInbound {
     users: HashSet<[u8; 16]>,
     acceptor: Option<TlsAcceptor>,
     handshake_timeout: Duration,
+    ws: Option<crate::transport::WsConfig>,
 }
 
 impl VlessInbound {
@@ -41,7 +42,14 @@ impl VlessInbound {
             users: users.into_iter().collect(),
             acceptor,
             handshake_timeout,
+            ws: None,
         }
+    }
+
+    /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
+    pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.ws = Some(config);
+        self
     }
 }
 
@@ -105,6 +113,13 @@ impl VlessInbound {
             ),
             None => Box::new(stream),
         };
+
+        if let Some(ws) = &self.ws {
+            let upgraded = crate::transport::server_handshake(stream, &ws.path)
+                .await
+                .map_err(|e| InboundError::Protocol(format!("vless WS handshake: {e}")))?;
+            stream = Box::new(upgraded);
+        }
 
         let mut header = vec![0u8; 19];
         tokio::time::timeout(self.handshake_timeout, stream.read_exact(&mut header))
