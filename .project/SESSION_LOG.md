@@ -94,5 +94,11 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 测试：`anovex-match/tests/srs.rs` 5 项单元测试、`anovex-runtime/tests/srs_e2e.rs` 本地 `.srs` 经 `format="binary"` 加载并真实影响 SOCKS 路由，全部通过。
 - 全量闭环：`cargo test --workspace`（约 160 项）/`clippy -D warnings`/`fmt --check` 全绿。
 
+## 2026-12-02 DNS over HTTP/3（DoH3）
+- `anovex-dns::client::h3`：h3 0.0.8 + h3-quinn 0.0.10 + quinn 0.11，ALPN `h3`；HTTP/3 POST `application/dns-message`（路径默认 `/dns-query`，支持 `h3://host:port/path`）；连接复用（SendRequest clone + 后台 task 用 `poll_close` 持续 driver）、失效重建；实现 Exchange trait 的 exchange/tag/kind/reset_pool。
+- build.rs：`h3` 分支从 Unsupported 改为真实构造 H3Transport（server_addr 增加 strip `quic://`/`h3://`）；tls.insecure/server_name 复用 DoQ 约定。
+- 测试：`anovex-runtime/tests/doh3_runtime_e2e.rs` 搭真实 h3 server（quinn + h3::server），验证 `type="h3"` 经 Runtime::start + engine.resolve 完整链路，含连接复用第二次查询，全部通过。
+- 全量闭环：`cargo test --workspace`（54 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+
 ### 下一步
-DoH3（h3 crate + quinn，RFC 9250）→ hysteria2/tuic → MRS/geosite/geoip → Clash API → TUN 数据面。
+hysteria2/tuic → MRS/geosite/geoip → Clash API → TUN 数据面。

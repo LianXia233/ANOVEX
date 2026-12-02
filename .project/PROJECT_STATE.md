@@ -6,20 +6,20 @@
 - DNS 参考项目：https://github.com/jasonxtt/atomdns
 - 技术栈：Rust stable 1.93 / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / 自研 DNS 报文层
 - 当前阶段：Phase 3-6 后段（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC/进程/SRS 规则集已成型）
-- 总体完成度：约 78%（按功能矩阵加权：配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、Linux /proc 进程/用户匹配、SRS 二进制规则集已实现并 e2e；剩余 DoH3、hysteria2/tuic、h2 裸流/quic 代理传输、MRS/geosite/geoip、Clash API、TUN 数据面）
+- 总体完成度：约 80%（按功能矩阵加权：配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集已实现并 e2e；剩余 hysteria2/tuic、h2 裸流/quic 代理传输、MRS/geosite/geoip、Clash API、TUN 数据面）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master（跟踪 origin/master，本地领先多个原子提交）
-- 最新提交：feat(ruleset) 原生 sing-box SRS 二进制规则集（启动装配 + e2e）；之前里程碑 24d655d 仓库/源码重命名为 ANOVEX
+- 最新提交：feat(dns) DNS over HTTP/3（DoH3，h3 + quinn，连接复用 + e2e）；前序 feat(ruleset) SRS 二进制规则集；里程碑 24d655d 仓库/源码重命名为 ANOVEX
 - 当前编译状态：`cargo build --workspace` 通过
 - 当前测试状态：`cargo test --workspace` 全部通过（约 160 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/SRS/进程匹配 e2e）；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 均通过
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer trait + DirectDialer（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖（ANOVEX_ 前缀）、校验（约 900 行语义校验）、热加载 diff、sing-box JSON→TOML 转换（anovex-option）
   - 域名/IP/端口/进程/用户匹配器、规则编译、规则集（inline/local/remote + 缓存）、SRS 二进制规则集（magic SRS + zlib + varbin + domain succinct trie + IPSet）（anovex-match）
-  - DNS 报文编解码（含压缩指针、EDNS、负缓存 TTL）、LRU 缓存、UDP/TCP/DoT/DoH/DoQ(QUIC) 客户端、hosts、fakeip、DNS 路由、DNS 引擎（缓存合并单飞、故障切换、健康冷却）、UDP/TCP/DoT/DoH 服务端（anovex-dns）
+  - DNS 报文编解码（含压缩指针、EDNS、负缓存 TTL）、LRU 缓存、UDP/TCP/DoT/DoH/DoQ(QUIC)/DoH3(HTTP/3) 客户端、hosts、fakeip、DNS 路由、DNS 引擎（缓存合并单飞、故障切换、健康冷却）、UDP/TCP/DoT/DoH 服务端（anovex-dns）
   - Linux /proc socket inode → pid → comm/exe/uid 只读反查（route.find_process）（anovex-platform）
-- 当前主要缺陷：无 DoH3、h2 裸流与 quic 代理传输；MRS/geosite.dat/geoip.dat 未实现；接口/网络类型匹配器缺数据源；无 Clash API/v2ray API；无 TUN/redirect/tproxy 数据面；DNS 组无 strategy/detour、缓存不落盘、reverse_mapping 仅配置层
+- 当前主要缺陷：无 h2 裸流与 quic 代理传输；MRS/geosite.dat/geoip.dat 未实现；接口/网络类型匹配器缺数据源；无 Clash API/v2ray API；无 TUN/redirect/tproxy 数据面；DNS 组无 strategy/detour、缓存不落盘、reverse_mapping 仅配置层
 - 当前主要风险：协议矩阵体量大（hysteria2/tuic/Reality/QUIC 系需协议规范与 crypto）与平台接管需要 root/网络命名空间，云主机上只能做受限集成测试
 - 已实现的数据面：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站，direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls 出站，路由规则→出站，selector/urltest/loadbalance/fallback 组；UDP（SS/VLESS/Trojan/VMess UoT + OutboundUdp）；传输 tcp/ws/httpupgrade/http/grpc；恢复动作真实接线；DoQ DNS；CLI run/check/convert/probe/takeover
 - 最近更新日期：2026-12-02
-- 下一步开发方向：DoH3（h3 crate）；hysteria2/tuic；MRS/geosite/geoip 规则集；Clash API 兼容层与连接级观测；TUN 数据面
+- 下一步开发方向：hysteria2/tuic；MRS/geosite/geoip 规则集；Clash API 兼容层与连接级观测；TUN 数据面

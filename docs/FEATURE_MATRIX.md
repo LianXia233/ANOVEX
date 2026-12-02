@@ -24,7 +24,7 @@
 | DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED(单元) | |
 | DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED(单元) | RFC8484 POST/GET |
 | DoQ (DNS over QUIC) | transport/quic | client/quic.rs | IMPLEMENTED | TESTED（quinn server e2e + runtime 引擎 e2e） | RFC 9250，ALPN doq，2 字节长度前缀，连接复用 |
-| DoH3 | transport/h3 | — | NOT_SUPPORTED | — | 需 h3 栈；校验期显式拒绝 |
+| DoH3 | transport/h3 | client/h3.rs | IMPLEMENTED | TESTED（h3 server e2e + runtime 引擎 e2e，含连接复用） | RFC 9250，ALPN h3，HTTP/3 POST application/dns-message，连接复用+失效重建 |
 | hosts | transport/hosts | hosts.rs | IMPLEMENTED | TESTED | |
 | fakeip | transport/fakeip | fakeip.rs | IMPLEMENTED | TESTED | v4/v6 池 + 持久化 |
 | local(mDNS/DHCP 等) | transport/local,mdns,dhcp | — | NOT_SUPPORTED | — | 平台相关 |

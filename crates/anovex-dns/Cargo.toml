@@ -31,3 +31,6 @@ ipnet.workspace = true
 lru = "0.16"
 rustls-pemfile.workspace = true
 quinn.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true

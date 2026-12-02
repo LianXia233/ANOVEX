@@ -12,8 +12,8 @@
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
 - [x] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站（含 UDP）
 - [x] PROTO-003 VMess / VLESS / Trojan 出站（TLS/WS/httpupgrade/http/grpc + UDP 数据面）
-- [x] DNS-021 DNS over QUIC（DoQ，RFC 9250）—— 已实现并 e2e；**DoH3 仍未实现**
-- [ ] DNS-023 DNS over HTTP/3（DoH3，RFC 9250）
+- [x] DNS-021 DNS over QUIC（DoQ，RFC 9250）—— 已实现并 e2e
+- [x] DNS-023 DNS over HTTP/3（DoH3，RFC 9250）—— 已实现（h3/h3-quinn + quinn，ALPN h3，POST application/dns-message，连接复用+失效重建），真实 h3 server e2e 验证
 - [x] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
 - [x] REC-001 Recovery Engine（失败分类、退避、熔断、冷却、执行+验证、事件历史）
 - [x] REC-002 把 Recovery 引擎接入 runtime：DNS/出站故障上报与动作执行器（SwitchOutbound/SwitchDnsServer/Restart/ResetPool/FlushCache/Reload 真实执行）
@@ -28,7 +28,7 @@
 - [x] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
 
 ## P3 - Low
-- [ ] QUIC 系：hysteria2 / tuic
+- [ ] QUIC 系：hysteria2 / tuic（DoQ / DoH3 DNS 传输已完成）
 - [ ] 代理传输：`http2`（h2 裸流）/ `quic`
 - [ ] 协议：shadowtls / ssh / tor / wireguard / REALITY / uTLS
 - [ ] API：Clash API 兼容层、v2ray API、连接列表、流式事件、鉴权刷新

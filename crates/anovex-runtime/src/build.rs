@@ -8,6 +8,7 @@ use anovex_common::addr::SocksAddr;
 use anovex_common::dial::DirectDialer;
 use anovex_common::stats::Counters;
 use anovex_dns::cache::DnsCache;
+use anovex_dns::client::h3::H3Transport;
 use anovex_dns::client::https::HttpsTransport;
 use anovex_dns::client::quic::QuicTransport;
 use anovex_dns::client::stream::StreamTransport;
@@ -627,7 +628,9 @@ fn server_addr(server: &DnsServerOption, default_port: u16) -> Result<(String, u
         .trim_start_matches("https://")
         .trim_start_matches("tls://")
         .trim_start_matches("tcp://")
-        .trim_start_matches("udp://");
+        .trim_start_matches("udp://")
+        .trim_start_matches("quic://")
+        .trim_start_matches("h3://");
     let without_path = raw.split('/').next().unwrap_or(raw);
     let port = server.server_port.unwrap_or(default_port);
     let (host, embedded_port) = split_host_port(without_path, port)?;
@@ -757,10 +760,37 @@ fn build_exchange(
                 .map_err(|e| BuildError::Dns(e.to_string()))?,
             ))
         }
-        "h3" => Err(BuildError::Unsupported(format!(
-            "dns transport `h3` (DNS over HTTP/3) is not implemented yet (server `{}`)",
-            server.tag
-        ))),
+        "h3" => {
+            let (host, port) = server_addr(server, 443)?;
+            let tls = server.tls.as_ref();
+            let insecure = tls
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let server_name = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&host)
+                .to_string();
+            // An explicit `h3://host:port/path` URL carries its path; otherwise use
+            // the `path` field or the RFC 8484 default.
+            let path = match &server.server {
+                Some(s) if s.starts_with("h3://") => server.upstream_path(),
+                _ => server.path.clone(),
+            };
+            Ok(Arc::new(
+                H3Transport::new(
+                    server.tag.clone(),
+                    parse_host_addr(&host, port),
+                    server_name,
+                    path.as_deref(),
+                    timeout,
+                    insecure,
+                    None,
+                )
+                .map_err(|e| BuildError::Dns(e.to_string()))?,
+            ))
+        }
         "local" | "dhcp" | "mdns" => Err(BuildError::Unsupported(format!(
             "dns transport `{kind}` is platform specific and not implemented yet (server `{})",
             server.tag

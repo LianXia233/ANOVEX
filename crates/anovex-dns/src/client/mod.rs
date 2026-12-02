@@ -1,5 +1,6 @@
-//! DNS transports: UDP, TCP, DoT (TLS), DoH (HTTPS).
+//! DNS transports: UDP, TCP, DoT (TLS), DoH (HTTPS), DoQ (QUIC), DoH3 (HTTP/3).
 
+pub mod h3;
 pub mod https;
 pub mod quic;
 pub mod stream;

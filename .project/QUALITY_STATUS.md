@@ -1,7 +1,7 @@
 # Quality Status
 
 - 编译：`cargo build --workspace` 通过（dev profile）
-- 测试：`cargo test --workspace` 全部通过，约 160 项；含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/SRS/进程匹配等端到端测试
+- 测试：`cargo test --workspace` 全部通过，约 160 项 / 54 组；含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/进程匹配等端到端测试
 - 实际运行：`cargo run -p anovex-cli -- run -c examples/config.toml` 成功启动 DNS 服务端 + 入站并输出 ready；`anovex check`/`convert`/`probe`/`takeover --simulate` 可用
 - Clippy：`cargo clippy --workspace --all-targets -- -D warnings` 通过（严格模式无告警）
 - 格式：`cargo fmt --all --check` 通过
