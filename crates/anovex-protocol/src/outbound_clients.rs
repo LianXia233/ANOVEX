@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::Dialer;
+use anovex_common::dial::{Dialer, DomainResolver};
 use anovex_dns::engine::DnsEngine;
 use anovex_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
 use async_trait::async_trait;
@@ -36,6 +36,18 @@ impl Socks5Outbound {
             username,
             password,
         }
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                "socks-out",
+                Duration::from_secs(10),
+                resolver,
+            );
+        }
+        self
     }
 }
 
@@ -169,6 +181,7 @@ pub struct HttpOutbound {
     tag: String,
     server: SocksAddr,
     dialer: Arc<dyn Dialer>,
+    connect_timeout: Duration,
     username: Option<String>,
     password: Option<String>,
 }
@@ -185,9 +198,22 @@ impl HttpOutbound {
             tag: tag.into(),
             server,
             dialer: anovex_common::dial::DirectDialer::new("http-out", connect_timeout),
+            connect_timeout,
             username,
             password,
         }
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                "http-out",
+                self.connect_timeout,
+                resolver,
+            );
+        }
+        self
     }
 }
 

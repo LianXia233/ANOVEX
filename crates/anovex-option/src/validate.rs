@@ -1032,6 +1032,27 @@ impl Config {
         if let Some(strategy) = &self.dns.strategy {
             validate_strategy(strategy, "dns.strategy")?;
         }
+        for server in &self.dns.proxy_server_nameserver {
+            let kind = server.resolve_type()?;
+            if !matches!(
+                kind.as_str(),
+                "udp" | "tcp" | "tls" | "https" | "quic" | "h3"
+            ) {
+                return Err(ConfigError::unsupported(
+                    format!("dns.proxy_server_nameserver[{}]", server.tag),
+                    format!(
+                        "proxy-server nameserver transport `{kind}` is not usable for node-domain resolution"
+                    ),
+                ));
+            }
+            require_dns_host(server)?;
+            if server.detour.is_some() {
+                return Err(ConfigError::invalid(
+                    format!("dns.proxy_server_nameserver[{}].detour", server.tag),
+                    "proxy-server nameservers always resolve DIRECT; detour would create a resolution loop",
+                ));
+            }
+        }
         if let Some(tls) = &self.dns.tls {
             if tls.enabled {
                 if !self.dns.tcp {

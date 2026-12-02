@@ -18,7 +18,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::Aes128Gcm;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::{Dialer, DirectDialer};
+use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
 use anovex_dns::tls_client::TlsClientOptions;
 use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
@@ -689,6 +689,14 @@ impl VmessOutbound {
             timeout,
         }
     }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = DirectDialer::new_with_resolver("vmess-out", self.timeout, resolver);
+        }
+        self
+    }
 }
 
 #[async_trait]
@@ -723,6 +731,7 @@ impl Outbound for VmessOutbound {
                 insecure: self.insecure,
                 tls: self.tls,
                 alpn: self.alpn.clone(),
+                dialer: Arc::clone(&self.dialer),
                 timeout: self.timeout,
             },
             streams: tokio::sync::Mutex::new(HashMap::new()),
@@ -846,6 +855,7 @@ struct VmessUdpParams {
     insecure: bool,
     tls: bool,
     alpn: Vec<String>,
+    dialer: Arc<dyn Dialer>,
     timeout: Duration,
 }
 
@@ -872,7 +882,7 @@ impl OutboundUdp for VmessUdpSession {
                 (Arc::clone(existing), false)
             } else {
                 let p = &self.outbound;
-                let dialer: Arc<dyn Dialer> = DirectDialer::new("vmess-udp", p.timeout);
+                let dialer: Arc<dyn Dialer> = Arc::clone(&p.dialer);
                 let stream = vmess_chunk_stream(
                     &dialer,
                     &p.server,

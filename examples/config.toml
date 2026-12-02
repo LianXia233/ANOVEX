@@ -25,6 +25,11 @@ address = "https://dns.google/dns-query"
 domain_suffix = ["internal.example"]
 server = "dns-direct"
 
+# 节点域名解析（Mihomo proxy-server-nameserver 语义）：仅用于解析出站节点服务器域名，
+# 与主 DNS 完全隔离，仅直连（禁 detour）杜绝环回；订阅未下发时回退内置国内 DoH。
+# 支持 Mihomo 原生 URL 字符串或 [[dns.proxy_server_nameserver]] 表格形式。
+proxy_server_nameserver = ["https://223.5.5.5/dns-query"]
+
 [[inbounds]]
 tag = "mixed-in"
 type = "mixed"

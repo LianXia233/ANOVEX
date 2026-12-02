@@ -53,6 +53,7 @@
 - [x] benches：criterion 三基准（anovex-dns/benches/dns_cache.rs 插入/热查/乐观过期/LRU/disable_expire；anovex-match/benches/rule_match.rs 大域名集/正则/规则集；anovex-probe/benches/probe_sched.rs 报告聚合 P50/P95/抖动/调度辅助），cargo bench 实测通过
 
 ## P3 - Low（2026-12-03 接手补充）
+- [x] DNS-031 节点域名解析 `dns.proxy_server_nameserver`（Mihomo proxy-server-nameserver 语义）：专用仅直连引擎 + 出站 dialer/resolve_server 注入 + 国内 DoH 回退 + Mihomo URL/表格双格式 + e2e（隔离/仅节点域名/禁 detour/回退）—— 已实现并 e2e
 - [x] PLAT-002 跨平台编译：Linux 专属 TUN/geteuid/ICMP 按 `cfg(target_os="linux")` 隔离，非 Linux 返回显式 Unsupported；CI 新增 `windows-portability`（Windows clippy `-D warnings`）
 - [x] TUN-002 TUN userspace 栈 IPv4/IPv6 UDP：每本地 socket 一条 `OutboundUdp` session，逐包绝对目标；新增 IPv6 TCP/UDP e2e、UDP 校验和单测；smoltcp 开 `proto-ipv6`
 - [x] PROTO-004 WireGuard 标准线格式：BLAKE2s/HMAC-BLAKE2s KDF、148B/92B 报文、MAC1（keyed BLAKE2s-128）、MAC2/cookie reply 消费、零 psk2；独立实现字节级握手向量全匹配

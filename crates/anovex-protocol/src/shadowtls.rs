@@ -20,7 +20,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::{Dialer, DirectDialer};
+use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
 use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget,
 };
@@ -664,6 +664,14 @@ impl ShadowTlsOutbound {
 
     pub fn with_dialer(mut self, dialer: Arc<dyn Dialer>) -> Self {
         self.dialer = dialer;
+        self
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = DirectDialer::new_with_resolver("shadowtls-out", self.timeout, resolver);
+        }
         self
     }
 }

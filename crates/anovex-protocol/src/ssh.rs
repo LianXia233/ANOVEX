@@ -66,6 +66,8 @@ pub struct SshOutbound {
     client_version: Option<String>,
     timeout: Duration,
     session: tokio::sync::Mutex<Option<Arc<SshSession>>>,
+    /// Proxy-server nameserver (`dns.proxy_server_nameserver`); resolves node domains only.
+    resolver: Option<Arc<dyn anovex_common::dial::DomainResolver>>,
 }
 
 impl std::fmt::Debug for SshOutbound {
@@ -136,7 +138,17 @@ impl SshOutbound {
             client_version: opts.client_version.clone().filter(|v| !v.is_empty()),
             timeout,
             session: tokio::sync::Mutex::new(None),
+            resolver: None,
         })
+    }
+
+    /// Scopes node-domain resolution to the proxy-server nameserver (`dns.proxy_server_nameserver`).
+    pub fn with_resolver(
+        mut self,
+        resolver: Option<Arc<dyn anovex_common::dial::DomainResolver>>,
+    ) -> Self {
+        self.resolver = resolver;
+        self
     }
 
     fn ssh_config(&self) -> Arc<SshConfig> {
@@ -158,6 +170,15 @@ impl SshOutbound {
         }
         let host = self.server.host_string();
         let port = self.server.port();
+        if let Some(resolver) = &self.resolver {
+            let addrs = resolver
+                .resolve(&host, port)
+                .await
+                .map_err(|e| OutboundError::Resolve(format!("resolve ssh server `{host}`: {e}")))?;
+            return addrs.into_iter().next().ok_or_else(|| {
+                OutboundError::Resolve(format!("ssh server `{host}` has no address"))
+            });
+        }
         let mut addrs = tokio::net::lookup_host((host.clone(), port))
             .await
             .map_err(|e| OutboundError::Resolve(format!("resolve ssh server `{host}`: {e}")))?;

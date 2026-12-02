@@ -2,6 +2,7 @@
 //! chains without creating a dependency cycle.
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,13 +55,26 @@ pub trait Dialer: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Dedicated async resolver for proxy server domains (`dns.proxy_server_nameserver`,
+/// Mihomo `proxy-server-nameserver` semantics). Implemented over a private DNS engine so
+/// node domains resolve through subscription-delivered DoH/DoT upstreams, never through
+/// the proxy chain (no resolution loop) and never for any other traffic class.
+#[async_trait]
+pub trait DomainResolver: Send + Sync + std::fmt::Debug {
+    /// Resolves a node server domain into socket addresses. Only called for domain
+    /// targets; literal IPs bypass the resolver entirely.
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>>;
+}
+
 /// Direct dialer: real socket connection with timeout, keepalive and address preference.
+/// An optional [`DomainResolver`] scopes domain resolution to node-server traffic only.
 #[derive(Debug, Clone)]
 pub struct DirectDialer {
     tag: String,
     connect_timeout: Duration,
     keepalive: Option<Duration>,
     prefer_ipv6: bool,
+    resolver: Option<Arc<dyn DomainResolver>>,
 }
 
 impl DirectDialer {
@@ -70,6 +84,7 @@ impl DirectDialer {
             connect_timeout,
             keepalive: Some(Duration::from_secs(30)),
             prefer_ipv6: false,
+            resolver: None,
         })
     }
 
@@ -82,12 +97,46 @@ impl DirectDialer {
         self.prefer_ipv6 = prefer;
         self
     }
+
+    /// Attaches the proxy-server resolver. When set, domain targets resolve strictly
+    /// through it (IP literals stay untouched); resolution failures surface as dial
+    /// errors instead of silently leaking the node domain to the system resolver.
+    pub fn with_resolver(mut self, resolver: Arc<dyn DomainResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// `DirectDialer::new` + [`Self::with_resolver`] in one step (`new` returns an `Arc`,
+    /// so the field-level builder cannot be chained onto it).
+    pub fn new_with_resolver(
+        tag: impl Into<String>,
+        connect_timeout: Duration,
+        resolver: Arc<dyn DomainResolver>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tag: tag.into(),
+            connect_timeout,
+            keepalive: Some(Duration::from_secs(30)),
+            prefer_ipv6: false,
+            resolver: Some(resolver),
+        })
+    }
+
+    async fn resolve_addrs(&self, target: &SocksAddr) -> io::Result<Vec<SocketAddr>> {
+        if let Some(addr) = target.as_socket_addr() {
+            return Ok(vec![addr]);
+        }
+        if let (Some(resolver), Some(host)) = (&self.resolver, target.domain()) {
+            return resolver.resolve(host, target.port()).await;
+        }
+        crate::net::resolve_target(target, self.connect_timeout).await
+    }
 }
 
 #[async_trait]
 impl Dialer for DirectDialer {
     async fn dial_tcp(&self, target: &SocksAddr) -> io::Result<TcpStream> {
-        let mut addrs = crate::net::resolve_target(target, self.connect_timeout).await?;
+        let mut addrs = self.resolve_addrs(target).await?;
         crate::net::order_addrs(&mut addrs, self.prefer_ipv6);
         let mut last_err = None;
         for addr in addrs {
@@ -102,7 +151,7 @@ impl Dialer for DirectDialer {
 
     async fn dial_udp(&self, target: &SocksAddr) -> io::Result<UdpSocket> {
         let socket = crate::net::bind_udp(&SocksAddr::unspecified_v4(0), false).await?;
-        let addrs = crate::net::resolve_target(target, self.connect_timeout).await?;
+        let addrs = self.resolve_addrs(target).await?;
         let addr = addrs
             .into_iter()
             .next()

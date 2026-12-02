@@ -15,7 +15,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::{Dialer, DirectDialer};
+use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
 use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
 };
@@ -649,6 +649,14 @@ impl ShadowsocksOutbound {
             dialer: DirectDialer::new("ss-out", Duration::from_secs(10)),
             timeout: Duration::from_secs(10),
         }
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = DirectDialer::new_with_resolver("ss-out", self.timeout, resolver);
+        }
+        self
     }
 }
 

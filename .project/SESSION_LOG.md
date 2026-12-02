@@ -1,5 +1,20 @@
 # Development Session Log
 
+## 2026-12-03 DNS-031 节点域名解析 proxy_server_nameserver（Mihomo 语义）
+- 需求：解析出站节点服务器域名时优先用订阅（Clash/Mihomo 格式）下发的 DoH/DoT 解析器（proxy-server-nameserver）；订阅未下发时回退国内 DoH；各配置实例互相独立；该解析器只解析节点域名、不解析其他流量，且绝不环回。
+- 设计：主 DNS 引擎之外构建一条完全隔离的旁路——
+  - `anovex-option/dns.rs`：`dns.proxy_server_nameserver`（`Vec<DnsServer>`，自定义反序列化同时接受 Mihomo 原生 URL 字符串 `"https://223.5.5.5/dns-query"`/`"tls://8.8.8.8:853"`/裸 IP 与 `[[dns.proxy_server_nameserver]]` 表格）；`dns.proxy_server_nameserver_fallback`（默认 true）；`DEFAULT_PROXY_SERVER_NAMESERVER` 内置国内 DoH 回退（`https://223.5.5.5/dns-query`、`https://120.53.53.53/dns-query`，IP 形式免 bootstrap）。
+  - `anovex-option/validate.rs`：仅允许 udp/tcp/tls/https/quic/h3；detour 一律拒绝（"proxy-server nameservers always resolve DIRECT; detour would create a resolution loop"）。
+  - `anovex-common/dial.rs`：新增 `DomainResolver` trait；`DirectDialer` 增加可选 resolver（`resolve_addrs`：IP 字面量直通、域名严格走 resolver 不回落系统解析、无 resolver 保持系统解析），`new_with_resolver` 构造器。
+  - `anovex-dns/resolver.rs`（新）：`DnsEngineResolver` 把私有 `DnsEngine` 适配为 `DomainResolver`（PreferIpv4，meta.inbound = "proxy-server-nameserver"）。
+  - `anovex-runtime/build.rs`：`build_proxy_server_resolver` 在出站构建**之前**建私有引擎（无规则、独立缓存 512、直连 registry、BuildError 透传），注入 `build_route`；全部代理出站构造点接线——TCP 系（socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/shadowtls/tor/reality）经 dialer 重建（`with_resolver`），QUIC 系（hysteria2/tuic）与 ssh 经 `resolve_server` 优先 resolver，`quic_client`（trojan/vless over quic 传输）注入 `QuicClient::with_resolver`。direct/block 出站、DNS 上游、探针、主引擎均不注入——resolver 只见节点域名。
+  - VMess UDP 会话改为复用出站自身 dialer（原先临时新建 DirectDialer 会绕过 resolver）。
+- 接线不变式：专用引擎查询全部直连（detour 校验拒绝 + 空 outbound registry），无规则不可被 DNS 规则引用，因此不可能环回；多 runtime 实例各自构建私有引擎，天然按配置隔离。
+- E2E（`proxy_server_nameserver_e2e.rs`，6 项）：真实 TLS+h2 DoH 服务端表格形式、Mihomo URL 字符串（udp://）形式——节点 `node.example.test` 仅经专用解析器解析（上游查询日志恰好只含节点域名，origin IP 目标零查询）、隧道流量打通；detour 校验拒绝；非法 scheme 拒绝；fallback=false + 无条目正常启动；回退列表单测。调试中发现并绕开旧 mock 模式缺陷（EDNS OPT 被原始字节补丁放进 answer 区导致 answer_ips 为空），改用 `Message::response_for` 构造应答。
+- 验证：`cargo build --workspace` 通过；`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` 全绿（含新增 6 项）。
+- 文档：README 核心能力、FEATURE_MATRIX 新行、ARCHITECTURE 第 3 节旁路说明、CHANGELOG、examples/config.toml 示例。
+- 下一步：入站 shadowtls v3 → 入站 ssh → urltest through-tunnel。
+
 ## 2026-12-03（接手收尾）
 
 ### 本次目标

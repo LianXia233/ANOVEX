@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::{Dialer, DirectDialer};
+use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
 use anovex_dns::tls_client::TlsClientOptions;
 use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget,
@@ -134,6 +134,14 @@ impl AnyTlsOutbound {
             dialer: DirectDialer::new("anytls-out", timeout),
             timeout,
         }
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = DirectDialer::new_with_resolver("anytls-out", self.timeout, resolver);
+        }
+        self
     }
 }
 

@@ -211,6 +211,8 @@ pub struct TuicOutbound {
     client_config: ClientConfig,
     endpoint: Mutex<Option<Endpoint>>,
     session: Mutex<Option<Arc<TuicSession>>>,
+    /// Proxy-server nameserver (`dns.proxy_server_nameserver`); resolves node domains only.
+    resolver: Option<Arc<dyn anovex_common::dial::DomainResolver>>,
 }
 
 impl std::fmt::Debug for TuicOutbound {
@@ -284,7 +286,17 @@ impl TuicOutbound {
             client_config,
             endpoint: Mutex::new(None),
             session: Mutex::new(None),
+            resolver: None,
         })
+    }
+
+    /// Scopes node-domain resolution to the proxy-server nameserver (`dns.proxy_server_nameserver`).
+    pub fn with_resolver(
+        mut self,
+        resolver: Option<Arc<dyn anovex_common::dial::DomainResolver>>,
+    ) -> Self {
+        self.resolver = resolver;
+        self
     }
 
     async fn endpoint(&self) -> Result<Endpoint, OutboundError> {
@@ -308,6 +320,14 @@ impl TuicOutbound {
         }
         let host = self.server.host_string();
         let port = self.server.port();
+        if let Some(resolver) = &self.resolver {
+            let addrs = resolver.resolve(&host, port).await.map_err(|e| {
+                OutboundError::Resolve(format!("resolve tuic server `{host}`: {e}"))
+            })?;
+            return addrs.into_iter().next().ok_or_else(|| {
+                OutboundError::Resolve(format!("tuic server `{host}` has no address"))
+            });
+        }
         let mut addrs = tokio::net::lookup_host((host.clone(), port))
             .await
             .map_err(|e| OutboundError::Resolve(format!("resolve tuic server `{host}`: {e}")))?;

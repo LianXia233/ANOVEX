@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-03（开发中，未发布）
 ### Added
+- 节点域名解析 `dns.proxy_server_nameserver`（Mihomo `proxy-server-nameserver` 语义）：出站节点服务器域名仅经订阅/配置下发的 DoH/DoT/DoQ/DoH3/UDP/TCP 解析器解析。接受 Mihomo 原生 URL 字符串（`"https://223.5.5.5/dns-query"`、`"tls://8.8.8.8:853"`）与 `[[dns.proxy_server_nameserver]]` 表格双格式，机场订阅下发值可直接粘贴。专用解析引擎仅直连（校验层拒绝 detour，杜绝解析环回）、独立缓存、无规则，注入全部代理出站（TCP 系 dialer + hysteria2/tuic/quic/ssh resolve_server），不参与路由分流与服务端流量，各配置实例互相独立。订阅未下发时回退内置国内 DoH（223.5.5.5 / 120.53.53.53，IP 形式免 bootstrap；`proxy_server_nameserver_fallback = false` 可关闭）。E2E：DoH 表格形式与 URL 字符串形式的节点域名解析、仅节点域名零泄漏、detour 校验拒绝、回退关闭语义、回退列表单测。
 - Hysteria2 入站（`type = "hysteria2"`）：`Hysteria2InboundOptions` / `Hysteria2User`、QUIC + HTTP/3 `POST /auth`（status 233，`hysteria-udp: true`）、TCP `0x401` 隧道与 UDP datagram 中继；runtime 装配及 TCP/UDP/鉴权拒绝 E2E。
 - TUIC v5 入站（`type = "tuic"`）：`TuicInboundOptions` / `TuicUser`、QUIC + TLS keying-material exporter 认证、TCP 双向流 `[05 01 ADDR]`、native QUIC datagram 与 UoT 单向流双模式 UDP 中继（含 Dissociate/Heartbeat）；runtime 装配及 TCP/native UDP/UoT UDP/鉴权拒绝 E2E。
 - DNS detour `quic`/`h3`（`dns.servers[].detour` + `type = "quic" | "h3"`）：`anovex-dns/client/quic_detour.rs` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`，打通 DoQ 与 DoH3 经出站 UDP 会话隧道；至此全部 6 种 DNS 传输（`udp`/`tcp`/`tls`/`https`/`quic`/`h3`）均支持 detour 并通过 E2E。
@@ -56,8 +57,3 @@
 - anovex-option：TOML 配置全量类型化解析 + 语义校验 + 热加载 diff + JSON→TOML 转换
 - anovex-match：域名/IP/端口匹配、规则编译、规则集加载与缓存
 - anovex-dns：DNS 报文编解码、LRU/负缓存、单飞合并、UDP/TCP/DoT/DoH 客户端、hosts、fakeip、路由、引擎、UDP/TCP 服务端
-- 仓库根目录补入标准 GPL-3.0 许可证文本（各 crate 此前已声明 `license = "GPL-3.0-or-later"` 但缺少 LICENSE 文件）。
-
-### Fixed
-- `anovex-probe` 修复 clippy 1.92 新 lint `nonminimal_bool`（`!Option::is_some()` → `is_none()`）。
-- 文档与代码事实全面对齐：HANDOFF/FEATURE_MATRIX/PROJECT_STATE/CURRENT_PHASE/DEBT/QUALITY_STATUS 修正过期描述（入站 hysteria2/tuic 已实现、DNS detour 全 6 种传输、http2/quic 传输、Clash 系统端点真实语义等）；README/HANDOFF 修正 CLI 示例参数与 clap 实际定义一致（`check`/`probe` 位置参数、`convert <INPUT> -o`）。

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
 use anovex_common::connection::ConnectionTracker;
-use anovex_common::dial::DirectDialer;
+use anovex_common::dial::{DirectDialer, DomainResolver};
 use anovex_common::stats::Counters;
 use anovex_dns::cache::DnsCache;
 use anovex_dns::client::h3::H3Transport;
@@ -19,6 +19,7 @@ use anovex_dns::engine::{DnsEngine, DnsEngineConfig};
 use anovex_dns::fakeip::FakeIpPool;
 use anovex_dns::group::GroupExchange;
 use anovex_dns::hosts::Hosts;
+use anovex_dns::resolver::DnsEngineResolver;
 use anovex_dns::router::{compile_dns_rules, DnsRouter, Strategy};
 use anovex_dns::server::{DnsServer, DnsServerConfig};
 use anovex_match::ruleset::{RuleSetLoader, RuleSetTable};
@@ -101,6 +102,7 @@ fn quic_client(
     alpn: Vec<String>,
     insecure: bool,
     timeout: Duration,
+    psn_resolver: Option<Arc<dyn DomainResolver>>,
 ) -> Result<Option<Arc<anovex_protocol::quic::QuicClient>>, BuildError> {
     let Some(t) = transport else {
         return Ok(None);
@@ -119,7 +121,8 @@ fn quic_client(
         timeout,
         &config,
     )
-    .map_err(BuildError::Config)?;
+    .map_err(BuildError::Config)?
+    .with_resolver(psn_resolver);
     Ok(Some(Arc::new(client)))
 }
 
@@ -233,13 +236,24 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     let rule_sets = Arc::new(RuleSetTable::new());
     load_rule_sets(config, &rule_sets).await?;
 
+    // Proxy-server nameserver (Mihomo `proxy-server-nameserver`): a private, direct-only DNS
+    // engine used EXCLUSIVELY for outbound node-server domains. It must exist before outbounds
+    // so their dialers can be scoped to it; it never routes through a proxy (validation
+    // rejects detour there), so node-domain resolution cannot loop.
+    let psn_resolver = build_proxy_server_resolver(&config.dns, counters.clone())?;
+
     // Build order matters for DNS detour: outbounds must exist before the DNS transports that
     // tunnel through them. Probe is built first (it does not need DNS yet), outbounds next, then
     // DNS (which may reference an outbound by tag), and finally the probe gets its DNS engine.
     let probe = build_probe(config, counters.clone())?;
     let mut urltest_refresh = None;
-    let (outbounds, router, outbound_tags, outbound_registry) =
-        build_route(config, rule_sets.clone(), &probe, &mut urltest_refresh)?;
+    let (outbounds, router, outbound_tags, outbound_registry) = build_route(
+        config,
+        rule_sets.clone(),
+        &probe,
+        &mut urltest_refresh,
+        psn_resolver,
+    )?;
     let _ = outbounds;
 
     let (dns, dns_server) = build_dns(
@@ -616,6 +630,57 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
 }
 
 type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
+
+/// Builds the dedicated node-domain resolver (`dns.proxy_server_nameserver`). Configured or
+/// subscription-delivered upstreams win; otherwise the built-in domestic DoH fallback applies
+/// (disable with `proxy_server_nameserver_fallback = false`). The engine is direct-only (no
+/// detour is accepted at validation) with its own cache and no rules, so it resolves nothing
+/// but the node domains it is explicitly asked for and cannot loop through a proxy.
+fn build_proxy_server_resolver(
+    opts: &DnsOptions,
+    counters: Arc<Counters>,
+) -> Result<Option<Arc<dyn DomainResolver>>, BuildError> {
+    let mut servers = opts.proxy_server_nameserver.clone();
+    if servers.is_empty() {
+        if !opts.proxy_server_nameserver_fallback {
+            return Ok(None);
+        }
+        servers = anovex_option::dns::default_proxy_server_nameserver();
+    }
+    let timeout = opts
+        .timeout
+        .map(|v| v.get())
+        .unwrap_or_else(|| Duration::from_secs(5));
+    let empty_registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
+    let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+    for server in &servers {
+        let kind = transport_type(server);
+        let exchange = build_exchange(server, &kind, timeout, counters.clone(), &empty_registry)?;
+        transports.insert(server.tag.clone(), exchange);
+    }
+    let default = servers.first().map(|s| s.tag.clone());
+    let router = DnsRouter::new(
+        Vec::new(),
+        default,
+        transports,
+        None,
+        Arc::new(Hosts::new()),
+        Strategy::PreferIpv4,
+        Arc::new(RuleSetTable::new()),
+    );
+    let engine = DnsEngine::new(DnsEngineConfig {
+        router: Arc::new(router),
+        cache: Some(DnsCache::new(512, 10, 3600)),
+        timeout,
+        retries: 1,
+        counters,
+        reverse_mapping: false,
+        client_subnet: None,
+    });
+    Ok(Some(
+        DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
+    ))
+}
 
 fn build_dns(
     opts: &DnsOptions,
@@ -1119,6 +1184,7 @@ fn build_route(
     rule_sets: Arc<RuleSetTable>,
     probe: &Arc<ProbeEngine>,
     urltest_refresh: &mut Option<Arc<RefreshHandle>>,
+    psn_resolver: Option<Arc<dyn DomainResolver>>,
 ) -> Result<RouteBuild, BuildError> {
     let registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
     let mut simple: Vec<Arc<dyn Outbound>> = Vec::new();
@@ -1136,23 +1202,29 @@ fn build_route(
             OutboundKind::Block => Arc::new(BlockOutbound::new(outbound.tag.clone())),
             OutboundKind::Socks(opts) => {
                 let port = opts.server_port.unwrap_or(1080);
-                Arc::new(Socks5Outbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
-                    None,
-                    opts.username.clone(),
-                    opts.password.clone(),
-                ))
+                Arc::new(
+                    Socks5Outbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, port),
+                        None,
+                        opts.username.clone(),
+                        opts.password.clone(),
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Http(opts) => {
                 let port = opts.server_port.unwrap_or(8080);
-                Arc::new(HttpOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
-                    opts.username.clone(),
-                    opts.password.clone(),
-                    Duration::from_secs(10),
-                ))
+                Arc::new(
+                    HttpOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, port),
+                        opts.username.clone(),
+                        opts.password.clone(),
+                        Duration::from_secs(10),
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Shadowsocks(opts) => {
                 use anovex_protocol::shadow::{ShadowsocksOutbound, SsMethod};
@@ -1163,12 +1235,15 @@ fn build_route(
                     ))
                 })?;
                 let port = opts.server_port.unwrap_or(8388);
-                Arc::new(ShadowsocksOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
-                    &opts.password,
-                    method,
-                ))
+                Arc::new(
+                    ShadowsocksOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, port),
+                        &opts.password,
+                        method,
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Trojan(opts) => {
                 let tls = opts.tls.as_ref();
@@ -1185,6 +1260,7 @@ fn build_route(
                     alpn.clone(),
                     insecure,
                     timeout,
+                    psn_resolver.clone(),
                 )?;
                 let trojan = anovex_protocol::trojan::TrojanOutbound::new(
                     outbound.tag.clone(),
@@ -1194,7 +1270,8 @@ fn build_route(
                     insecure,
                     alpn,
                     timeout,
-                );
+                )
+                .with_resolver(psn_resolver.clone());
                 Arc::new(if let Some(quic) = quic {
                     trojan.with_quic(quic)
                 } else {
@@ -1226,6 +1303,7 @@ fn build_route(
                     alpn.clone(),
                     insecure,
                     timeout,
+                    psn_resolver.clone(),
                 )?;
                 let vless = anovex_protocol::vless::VlessOutbound::new(
                     outbound.tag.clone(),
@@ -1237,7 +1315,8 @@ fn build_route(
                     timeout,
                     opts.flow.as_deref(),
                 )
-                .map_err(BuildError::Unsupported)?;
+                .map_err(BuildError::Unsupported)?
+                .with_resolver(psn_resolver.clone());
                 let vless = if let Some(quic) = quic {
                     vless.with_quic(quic)
                 } else {
@@ -1262,16 +1341,19 @@ fn build_route(
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
-                Arc::new(anovex_protocol::vmess::VmessOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
-                    uuid,
-                    tls_enabled,
-                    server_name,
-                    insecure,
-                    alpn,
-                    Duration::from_secs(10),
-                ))
+                Arc::new(
+                    anovex_protocol::vmess::VmessOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, port),
+                        uuid,
+                        tls_enabled,
+                        server_name,
+                        insecure,
+                        alpn,
+                        Duration::from_secs(10),
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Naive(opts) => {
                 let tls = opts.tls.as_ref();
@@ -1284,16 +1366,19 @@ fn build_route(
                 let server_name = tls.and_then(|t| t.server_name.clone());
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
-                Arc::new(anovex_protocol::naive::NaiveOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
-                    opts.username.clone(),
-                    opts.password.clone(),
-                    server_name,
-                    insecure,
-                    alpn,
-                    Duration::from_secs(10),
-                ))
+                Arc::new(
+                    anovex_protocol::naive::NaiveOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        opts.username.clone(),
+                        opts.password.clone(),
+                        server_name,
+                        insecure,
+                        alpn,
+                        Duration::from_secs(10),
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::AnyTls(opts) => {
                 let tls = opts.tls.as_ref();
@@ -1306,15 +1391,18 @@ fn build_route(
                 let server_name = tls.and_then(|t| t.server_name.clone());
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
-                Arc::new(anovex_protocol::anytls::AnyTlsOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
-                    opts.password.clone(),
-                    server_name,
-                    insecure,
-                    alpn,
-                    Duration::from_secs(10),
-                ))
+                Arc::new(
+                    anovex_protocol::anytls::AnyTlsOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        opts.password.clone(),
+                        server_name,
+                        insecure,
+                        alpn,
+                        Duration::from_secs(10),
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Hysteria2(opts) => {
                 let tls = opts.tls.as_ref();
@@ -1340,7 +1428,8 @@ fn build_route(
                         opts.down_mbps.unwrap_or(0),
                         Duration::from_secs(10),
                     )
-                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?,
+                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
+                    .with_resolver(psn_resolver.clone()),
                 )
             }
             OutboundKind::Tuic(opts) => {
@@ -1381,7 +1470,8 @@ fn build_route(
                         heartbeat,
                         Duration::from_secs(10),
                     )
-                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?,
+                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
+                    .with_resolver(psn_resolver.clone()),
                 )
             }
             OutboundKind::ShadowTls(opts) => {
@@ -1392,14 +1482,17 @@ fn build_route(
                     .or_else(|| tls.and_then(|t| t.server_name.clone()))
                     .unwrap_or_else(|| opts.server.clone());
                 let timeout = Duration::from_secs(10);
-                Arc::new(anovex_protocol::shadowtls::ShadowTlsOutbound::new(
-                    outbound.tag.clone(),
-                    parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
-                    opts.password.clone(),
-                    server_name,
-                    opts.strict_mode,
-                    timeout,
-                ))
+                Arc::new(
+                    anovex_protocol::shadowtls::ShadowTlsOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        opts.password.clone(),
+                        server_name,
+                        opts.strict_mode,
+                        timeout,
+                    )
+                    .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Ssh(opts) => {
                 let port = opts.server_port.unwrap_or(22);
@@ -1413,12 +1506,14 @@ fn build_route(
                     opts,
                     timeout,
                 )
-                .map_err(BuildError::Config)?;
+                .map_err(BuildError::Config)?
+                .with_resolver(psn_resolver.clone());
                 Arc::new(ssh)
             }
-            OutboundKind::Tor(opts) => {
-                Arc::new(anovex_protocol::tor::TorOutbound::new(&outbound.tag, opts))
-            }
+            OutboundKind::Tor(opts) => Arc::new(
+                anovex_protocol::tor::TorOutbound::new(&outbound.tag, opts)
+                    .with_resolver(psn_resolver.clone()),
+            ),
             OutboundKind::WireGuard(opts) => {
                 let proto_opts = anovex_protocol::wireguard::WireGuardOutboundOptions {
                     private_key: opts.private_key.clone(),
@@ -1449,10 +1544,10 @@ fn build_route(
                     detour: opts.detour.clone(),
                     connect_timeout: opts.connect_timeout.map(|d| d.get().as_secs()),
                 };
-                Arc::new(anovex_protocol::reality::RealityOutbound::new(
-                    &outbound.tag,
-                    proto_opts,
-                ))
+                Arc::new(
+                    anovex_protocol::reality::RealityOutbound::new(&outbound.tag, proto_opts)
+                        .with_resolver(psn_resolver.clone()),
+                )
             }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)

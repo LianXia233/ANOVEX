@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
-use anovex_common::dial::Dialer;
+use anovex_common::dial::{Dialer, DomainResolver};
 use anovex_option::outbound::TorOutboundOptions;
 use anovex_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundTarget};
 use async_trait::async_trait;
@@ -28,6 +28,7 @@ pub struct TorOutbound {
     tag: String,
     socks: SocksAddr,
     dialer: Arc<dyn Dialer>,
+    timeout: Duration,
 }
 
 impl TorOutbound {
@@ -42,7 +43,20 @@ impl TorOutbound {
             tag: tag.into(),
             socks: SocksAddr::new_domain(server, port),
             dialer: anovex_common::dial::DirectDialer::new("tor-out", timeout),
+            timeout,
         }
+    }
+
+    /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
+    pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        if let Some(resolver) = resolver {
+            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                "tor-out",
+                self.timeout,
+                resolver,
+            );
+        }
+        self
     }
 }
 

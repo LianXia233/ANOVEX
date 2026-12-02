@@ -78,7 +78,14 @@ sequenceDiagram
 
 ## 3. DNS 查询流与 detour
 
+节点域名解析（`dns.proxy_server_nameserver`，Mihomo `proxy-server-nameserver` 语义）是一条与主
+DNS 引擎完全隔离的旁路：runtime 为其构建一个仅直连（校验层拒绝 detour）、独立缓存、无规则的
+私有引擎，只注入到代理出站的拨号器（TCP 系 dialer 与 hysteria2/tuic/quic/ssh 的 `resolve_server`）。
+它只解析节点服务器域名，不参与路由分流、不服务 DNS 查询流量，因此不存在"解析节点域名需要走代理、
+走代理又需要解析节点域名"的环回。订阅/配置未下发解析器时，回退到内置国内 DoH（IP 形式，免 bootstrap）。
+
 ```mermaid
+sequenceDiagram
 sequenceDiagram
     participant E as DnsEngine
     participant RU as DnsRouter

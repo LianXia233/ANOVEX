@@ -16,6 +16,7 @@ pub mod hosts;
 pub mod message;
 pub mod name;
 pub mod record;
+pub mod resolver;
 pub mod reverse;
 pub mod router;
 pub mod server;

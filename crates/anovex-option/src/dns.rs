@@ -48,6 +48,19 @@ pub struct DnsOptions {
     pub reverse_mapping: bool,
     #[serde(default)]
     pub client_subnet: Option<String>,
+    /// Proxy-server nameserver (Mihomo `proxy-server-nameserver` semantics): upstreams used
+    /// EXCLUSIVELY to resolve outbound proxy server domains. Accepts either Mihomo-style URL
+    /// strings (`"https://223.5.5.5/dns-query"`, `"tls://8.8.8.8:853"`, `"223.5.5.5"`) or full
+    /// `[[dns.proxy_server_nameserver]]` tables (same shape as `dns.servers`, minus `detour`).
+    /// Queries from these upstreams always go DIRECT (detour is rejected at validation), so
+    /// node-domain resolution can never loop through a proxy.
+    #[serde(default, deserialize_with = "deserialize_proxy_server_nameserver")]
+    pub proxy_server_nameserver: Vec<DnsServer>,
+    /// When neither the config nor a subscription delivers proxy-server nameservers, resolve
+    /// node domains through the built-in domestic DoH resolvers. Set `false` to keep the
+    /// legacy system-resolver behaviour instead.
+    #[serde(default = "default_true_dns")]
+    pub proxy_server_nameserver_fallback: bool,
     #[serde(default)]
     pub optimistic: Option<OptimisticOptions>,
     #[serde(default)]
@@ -76,6 +89,95 @@ pub struct DnsOptions {
 
 fn default_true_dns() -> bool {
     true
+}
+
+/// Built-in domestic DoH fallbacks used when no `proxy_server_nameserver` is configured.
+/// IP-form URLs keep the resolvers bootstrap-free (no chicken-and-egg on their own domains).
+pub const DEFAULT_PROXY_SERVER_NAMESERVER: &[&str] = &[
+    "https://223.5.5.5/dns-query",
+    "https://120.53.53.53/dns-query",
+];
+
+/// Builds the fallback resolver list (public well-known domestic DoH endpoints).
+pub fn default_proxy_server_nameserver() -> Vec<DnsServer> {
+    DEFAULT_PROXY_SERVER_NAMESERVER
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, url)| proxy_server_nameserver_from_url(idx, url).ok())
+        .collect()
+}
+
+/// Parses one Mihomo-style nameserver URL into a typed DNS upstream. Only direct-capable
+/// transport types are accepted; the result never carries a `detour`.
+pub fn proxy_server_nameserver_from_url(idx: usize, url: &str) -> Result<DnsServer, ConfigError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(ConfigError::invalid(
+            "dns.proxy_server_nameserver",
+            "empty nameserver entry",
+        ));
+    }
+    let server = DnsServer {
+        tag: format!("psn-{idx}"),
+        server_type: None,
+        server: None,
+        server_port: None,
+        detour: None,
+        bind_interface: None,
+        inet4_bind_address: None,
+        inet6_bind_address: None,
+        strategy: None,
+        timeout: None,
+        path: None,
+        predefined: None,
+        inet4_range: None,
+        inet6_range: None,
+        interface: None,
+        headers: None,
+        method: None,
+        idle_timeout: None,
+        tls: None,
+        address: Some(url.to_string()),
+    };
+    let kind = server.resolve_type()?;
+    match kind.as_str() {
+        "udp" | "tcp" | "tls" | "https" | "quic" | "h3" => Ok(server),
+        other => Err(ConfigError::unsupported(
+            "dns.proxy_server_nameserver",
+            format!(
+                "nameserver `{url}` resolves to transport `{other}`, which is not usable for proxy-server resolution"
+            ),
+        )),
+    }
+}
+
+/// Accepts both Mihomo-style URL strings and full `DnsServer` tables inside the same array.
+fn deserialize_proxy_server_nameserver<'de, D>(deserializer: D) -> Result<Vec<DnsServer>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<toml::Value>::deserialize(deserializer)?;
+    let mut servers = Vec::with_capacity(values.len());
+    for (idx, value) in values.into_iter().enumerate() {
+        let server = match value {
+            toml::Value::String(url) => {
+                proxy_server_nameserver_from_url(idx, &url).map_err(serde::de::Error::custom)?
+            }
+            toml::Value::Table(table) => {
+                let mut server = DnsServer::deserialize(toml::Value::Table(table))
+                    .map_err(serde::de::Error::custom)?;
+                if server.tag.is_empty() {
+                    server.tag = format!("psn-{idx}");
+                }
+                server
+            }
+            other => return Err(serde::de::Error::custom(format!(
+                "dns.proxy_server_nameserver entries must be URL strings or tables, got {other:?}"
+            ))),
+        };
+        servers.push(server);
+    }
+    Ok(servers)
 }
 
 impl DnsOptions {

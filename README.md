@@ -22,6 +22,7 @@
 - **原生 DNS 引擎（`anovex-dns`）**
   - 自研报文编解码（压缩指针、EDNS0、EDNS Client Subnet / RFC 7871、扩展 RCODE）。
   - 支持 **UDP / TCP / DoT / DoH / DoQ / DoH3** 全部 6 种上游传输，且 **全部支持 `dns.servers[].detour` 经任意出站隧道转发**（`quic` / `h3` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`）。
+  - **节点域名解析 `dns.proxy_server_nameserver`**（Mihomo `proxy-server-nameserver` 语义）：订阅/配置下发的 DoH/DoT 解析器专用于解析出站节点服务器域名，仅直连（禁 detour）杜绝环回；未下发时回退内置国内 DoH。
   - 内置 **UDP / TCP / DoT / DoH（RFC 8484 GET/POST）** DNS 服务端。
   - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + FakeIP（v4/v6）+ `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
 - **完整代理协议与传输栈（`anovex-protocol`）**
