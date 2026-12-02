@@ -26,6 +26,7 @@ impl Outbound {
             OutboundKind::Vmess(_) => "vmess",
             OutboundKind::Naive(_) => "naive",
             OutboundKind::AnyTls(_) => "anytls",
+            OutboundKind::Hysteria2(_) => "hysteria2",
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Selector(_) => "selector",
@@ -56,6 +57,7 @@ pub enum OutboundKind {
     Vmess(VmessOutboundOptions),
     Naive(NaiveOutboundOptions),
     AnyTls(AnyTlsOutboundOptions),
+    Hysteria2(Hysteria2OutboundOptions),
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
     Selector(GroupOutboundOptions),
@@ -217,6 +219,30 @@ pub struct AnyTlsOutboundOptions {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Hysteria2OutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    /// Authentication password (sent in the `Hysteria-Auth` header).
+    #[serde(default)]
+    pub password: String,
+    /// Client receive rate ceiling in Mbps; 0 / None means unknown (auto).
+    #[serde(default)]
+    pub up_mbps: Option<u32>,
+    /// Client send rate ceiling in Mbps; 0 / None means unknown (auto).
+    #[serde(default)]
+    pub down_mbps: Option<u32>,
+    /// Optional obfuscation password (salamander). `None` disables obfuscation.
+    #[serde(default)]
+    pub obfs: Option<String>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VlessOutboundOptions {
     pub server: String,
     #[serde(default)]
@@ -331,6 +357,7 @@ impl Outbound {
             "vmess" => OutboundKind::Vmess(typed(&context, opts)?),
             "naive" => OutboundKind::Naive(typed(&context, opts)?),
             "anytls" => OutboundKind::AnyTls(typed(&context, opts)?),
+            "hysteria2" => OutboundKind::Hysteria2(typed(&context, opts)?),
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
@@ -342,8 +369,8 @@ impl Outbound {
                     context,
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
-                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, selector, \
-                         urltest, fallback, loadbalance)"
+                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, anytls, \
+                         naive, hysteria2, selector, urltest, fallback, loadbalance)"
                     ),
                 ))
             }

@@ -29,7 +29,8 @@
 - [x] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
 
 ## P3 - Low
-- [ ] QUIC 系：hysteria2 / tuic（DoQ / DoH3 DNS 传输已完成）
+- [x] QUIC 系：hysteria2（已实现并 e2e：quinn+h3 认证 status 233 + TCP 0x401 + UDP datagram）
+- [ ] QUIC 系：tuic（DoQ / DoH3 DNS 传输已完成；hysteria2 已实现）
 - [ ] 代理传输：`http2`（h2 裸流）/ `quic`
 - [ ] 协议：shadowtls / ssh / tor / wireguard / REALITY / uTLS
 - [ ] API：Clash API 兼容层、v2ray API、连接列表、流式事件、鉴权刷新

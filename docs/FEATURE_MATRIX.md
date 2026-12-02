@@ -58,7 +58,8 @@
 | 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流；quinn 栈已引入（用于 DoQ），代理 quic 传输未实现 |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
+| hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage |
+| hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — | tuic/shadowtls/ssh/tor/wireguard 未实现 |
 
 ## 路由/代理组
 

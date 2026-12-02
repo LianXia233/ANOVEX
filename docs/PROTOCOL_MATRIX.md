@@ -24,6 +24,7 @@
 | 出站 | selector / urltest / fallback / loadbalance | 是 | 手动/延迟/轮询 | IMPLEMENTED（fallback 仅手动） |
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
 | 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
+| 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP 0x401/UDP datagram | IMPLEMENTED / TESTED |
 | 出站 | wireguard (endpoint) / tor / ssh / shadowtls | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 / quic / reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 h2 裸流/quinn/REALITY 栈） |

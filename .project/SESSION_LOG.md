@@ -106,5 +106,13 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 - 测试：`geo.rs` 4 项单测（v4/v6 CIDR、4 种 domain type、畸形 protobuf、查询）+ `anovex-runtime/tests/geo_e2e.rs`（真 protobuf .dat，geosite 域名/geoip IP 命中 block、非命中放行）全部通过。
 - 全量闭环：`cargo test --workspace`（55 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 
+## 2026-12-02 Hysteria2 出站
+- `anovex-protocol::hysteria2`：QUIC（quinn 0.11，ALPN `hysteria`）+ h3 0.0.8 认证（HTTP/3 `POST https://hysteria/auth`，头 `hysteria-auth`/`hysteria-cc-rx`/`hysteria-padding`，成功状态码 233，读 `hysteria-udp`）；手写 QUIC varint（RFC 9000）编解码。
+- TCP：每连接新开 bi stream，发 TCPRequest `[varint 0x401][varint addrLen][addr][varint padLen]`；读 TCPResponse status(0=ok)+msg+padding 后双向转发；`HysteriaStream` 把 quinn RecvStream+SendStream 合成 AsyncRead+AsyncWrite。
+- UDP：QUIC unreliable datagram UDPMessage `[u32 sessionID][u16 packetID][u8 fragID][u8 fragCount][varint addrLen][addr][payload]`，connect_udp_session 实现 OutboundUdp；连接复用 + 失效重建（2 次重试）。
+- 接入：`OutboundKind::Hysteria2` + `Hysteria2OutboundOptions`（server/port/password/up_mbps/down_mbps/obfs/tls/detour），parse/validate（要求 TLS + 非空 password）/build.rs 装配。
+- 测试：`hysteria2.rs` 3 项单测（varint 往返/编码宽度/TCPRequest 布局）+ `anovex-runtime/tests/hysteria2_e2e.rs`（真实 hysteria2 test server：h3 认证 status 233 + 裸 TCPRequest 隧道，SOCKS→hs-out→origin 全链路；另 password/TLS 校验）全部通过。
+- 全量闭环：`cargo test --workspace`（56 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+
 ### 下一步
-hysteria2/tuic → MRS → Clash API → TUN 数据面。
+tuic → MRS → Clash API → TUN 数据面。

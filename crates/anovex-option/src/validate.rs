@@ -496,6 +496,36 @@ impl Config {
                     validate_tls(tls, &outbound.tag)?;
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::Hysteria2(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "hysteria2 requires a non-empty password",
+                        ));
+                    }
+                    let tls = o.tls.as_ref();
+                    if !tls.map(|t| t.enabled).unwrap_or(false) {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].tls", outbound.tag),
+                            "hysteria2 outbound requires TLS (set tls.enabled = true)",
+                        ));
+                    }
+                    validate_tls(tls, &outbound.tag)?;
+                    // Bandwidth values are Mbps; reject overflow beyond what the wire format
+                    // (bytes/sec in Hysteria-CC-RX) can express comfortably.
+                    for (name, value) in [("up_mbps", o.up_mbps), ("down_mbps", o.down_mbps)] {
+                        if let Some(v) = value {
+                            if v > 100_000 {
+                                return Err(ConfigError::invalid(
+                                    format!("outbounds[{}].{name}", outbound.tag),
+                                    "bandwidth must be <= 100000 Mbps",
+                                ));
+                            }
+                        }
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
@@ -952,6 +982,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Vmess(o) => o.detour.as_deref(),
         OutboundKind::Naive(o) => o.detour.as_deref(),
         OutboundKind::AnyTls(o) => o.detour.as_deref(),
+        OutboundKind::Hysteria2(o) => o.detour.as_deref(),
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),

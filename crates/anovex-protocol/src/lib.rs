@@ -6,6 +6,7 @@
 
 pub mod anytls;
 pub mod grpc;
+pub mod hysteria2;
 pub mod inbound;
 pub mod naive;
 pub mod outbound;
