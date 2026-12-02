@@ -15,12 +15,15 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use crate::cache::{CacheKey, DnsCache};
 use crate::client::{DnsError, Exchange};
 use crate::message::Message;
+use crate::record::RecordType;
+use crate::router::Strategy;
 
 pub struct GroupExchange {
     tag: String,
     members: Vec<Arc<dyn Exchange>>,
     cache: Arc<DnsCache>,
     timeout: Duration,
+    strategy: Strategy,
 }
 
 impl std::fmt::Debug for GroupExchange {
@@ -42,11 +45,24 @@ impl GroupExchange {
         cache: Arc<DnsCache>,
         timeout: Duration,
     ) -> Arc<Self> {
+        Self::with_strategy(tag, members, cache, timeout, Strategy::PreferIpv4)
+    }
+
+    /// Constructs a group with an explicit address-family strategy. `prefer_*` reorders answer
+    /// records so the preferred family comes first; `*_only` drops records of the other family.
+    pub fn with_strategy(
+        tag: impl Into<String>,
+        members: Vec<Arc<dyn Exchange>>,
+        cache: Arc<DnsCache>,
+        timeout: Duration,
+        strategy: Strategy,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tag: tag.into(),
             members,
             cache,
             timeout,
+            strategy,
         })
     }
 
@@ -56,6 +72,42 @@ impl GroupExchange {
 
     pub fn members(&self) -> Vec<String> {
         self.members.iter().map(|m| m.tag().to_string()).collect()
+    }
+
+    pub fn strategy(&self) -> Strategy {
+        self.strategy
+    }
+
+    /// Applies the group strategy to a member response. Returns `None` when an `*_only`
+    /// strategy removed every address record, letting the caller try the next member.
+    fn shape(&self, response: &mut Message) -> bool {
+        let had_address = response
+            .answers
+            .iter()
+            .any(|r| matches!(r.rtype, RecordType::A | RecordType::Aaaa));
+        if !had_address {
+            // NXDOMAIN/NODATA/CNAME-only: nothing to filter by address family.
+            return true;
+        }
+        if !self.strategy.allow_ipv4() {
+            response.answers.retain(|r| r.rtype != RecordType::A);
+        }
+        if !self.strategy.allow_ipv6() {
+            response.answers.retain(|r| r.rtype != RecordType::Aaaa);
+        }
+        if self.strategy.prefer_ipv6() {
+            response
+                .answers
+                .sort_by_key(|r| if r.rtype == RecordType::Aaaa { 0 } else { 1 });
+        } else {
+            response
+                .answers
+                .sort_by_key(|r| if r.rtype == RecordType::A { 0 } else { 1 });
+        }
+        response
+            .answers
+            .iter()
+            .any(|r| matches!(r.rtype, RecordType::A | RecordType::Aaaa))
     }
 }
 
@@ -92,6 +144,10 @@ impl Exchange for GroupExchange {
             };
             match next {
                 Some(Ok(mut response)) => {
+                    if !self.shape(&mut response) {
+                        // Strategy removed every address record; try the next member.
+                        continue;
+                    }
                     response.header.id = query.header.id;
                     if let Some(key) = &key {
                         self.cache.insert(key.clone(), response.clone());
@@ -216,5 +272,107 @@ mod tests {
             Duration::from_secs(2),
         );
         assert!(group.exchange(&query()).await.is_ok());
+    }
+
+    /// Member returning both A and AAAA records, with the AAAA first.
+    #[derive(Debug)]
+    struct DualStack;
+    #[async_trait]
+    impl Exchange for DualStack {
+        async fn exchange(&self, query: &Message) -> Result<Message, DnsError> {
+            let mut response = Message::response_for(query, crate::message::ResponseCode::NOERROR);
+            let name = query.question().unwrap().name.clone();
+            response.answers.push(crate::message::Record {
+                name: name.clone(),
+                rtype: RecordType::Aaaa,
+                class: 1,
+                ttl: 120,
+                rdata: crate::record::RData::Aaaa("2001:db8::1".parse().unwrap()),
+            });
+            response.answers.push(crate::message::Record {
+                name,
+                rtype: RecordType::A,
+                class: 1,
+                ttl: 120,
+                rdata: crate::record::RData::A(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+            });
+            Ok(response)
+        }
+        fn tag(&self) -> &str {
+            "dual"
+        }
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_drops_aaaa_and_prefer_ipv6_reorders() {
+        let member: Arc<dyn Exchange> = Arc::new(DualStack);
+
+        let v4only = GroupExchange::with_strategy(
+            "v4only",
+            vec![member.clone()],
+            DnsCache::new(16, 1, 60),
+            Duration::from_secs(2),
+            Strategy::Ipv4Only,
+        );
+        let resp = v4only.exchange(&query()).await.unwrap();
+        assert!(
+            resp.answers.iter().all(|r| r.rtype != RecordType::Aaaa),
+            "ipv4_only must drop AAAA records"
+        );
+        assert_eq!(resp.answers.len(), 1);
+
+        let prefer6 = GroupExchange::with_strategy(
+            "prefer6",
+            vec![member],
+            DnsCache::new(16, 1, 60),
+            Duration::from_secs(2),
+            Strategy::PreferIpv6,
+        );
+        let resp = prefer6.exchange(&query()).await.unwrap();
+        assert_eq!(resp.answers.len(), 2);
+        assert_eq!(resp.answers[0].rtype, RecordType::Aaaa, "AAAA sorted first");
+    }
+
+    /// Member returning only an A record.
+    #[derive(Debug)]
+    struct OnlyV4;
+    #[async_trait]
+    impl Exchange for OnlyV4 {
+        async fn exchange(&self, query: &Message) -> Result<Message, DnsError> {
+            let mut response = Message::response_for(query, crate::message::ResponseCode::NOERROR);
+            let name = query.question().unwrap().name.clone();
+            response.answers.push(crate::message::Record {
+                name,
+                rtype: RecordType::A,
+                class: 1,
+                ttl: 120,
+                rdata: crate::record::RData::A(std::net::Ipv4Addr::new(2, 2, 2, 2)),
+            });
+            Ok(response)
+        }
+        fn tag(&self) -> &str {
+            "only-v4"
+        }
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_only_group_rejects_ipv4_only_member() {
+        let member: Arc<dyn Exchange> = Arc::new(OnlyV4);
+        let group = GroupExchange::with_strategy(
+            "v6only",
+            vec![member],
+            DnsCache::new(16, 1, 60),
+            Duration::from_secs(2),
+            Strategy::Ipv6Only,
+        );
+        // The only address record is A, which ipv6_only filters out, so no member can satisfy
+        // the group and it returns an error rather than leaking A records.
+        assert!(group.exchange(&query()).await.is_err());
     }
 }

@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- DNS 组级 strategy：`[[dns.groups]].strategy` 支持 prefer_ipv4/prefer_ipv6/ipv4_only/ipv6_only；prefer_* 对成员响应答案按地址族排序，*_only 过滤异族地址记录并在无匹配时回退其它组成员；未指定时回退全局 `dns.strategy`。真实 UDP 双栈上游 e2e 验证。
 - `experimental.cache_file` 缓存持久化：统一版本化 JSON 容器（DNS 响应缓存 + FakeIP 分配表），`cache_id` 校验（不符即丢弃，防止陈旧缓存跨配置复活）、原子落盘（临时文件 + rename）、后台定时 flush（默认 300s，可配 `flush_interval`）与优雅关闭时最终 flush。`DnsCache::snapshot/restore` 按剩余 TTL 序列化并做 TTL 钳制；FakeIP 支持从统一容器恢复。真实 runtime 重启恢复与 cache_id 失效 e2e 验证。
 - v2ray StatsService gRPC API（`experimental.v2ray_api`）：标准 `v2ray.core.app.stats.command.StatsService` 的 GetStats/QueryStats/ListStats，手写 protobuf over h2（无 tonic/prost/protoc 依赖）；`anovex-common::StatsRegistry` 按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`，数据面经 ConnectionTracker 自动喂数；reset/regex 语义；配置期预置 tag 计数器；真实 gRPC client e2e 验证实时流量统计。
 - TUIC v5 `udp_relay_mode=quic`（UoT）：UDP 包走 client-initiated 单向流（每包一条），server 回复走 server-initiated 单向流，线格式与 native datagram 一致；按 ASSOC_ID 分流 + 分片重组复用；Dissociate 走单向流；真实 UoT server UDP e2e 验证。仍显式拒绝 `udp_over_stream`/`zero_rtt_handshake`。

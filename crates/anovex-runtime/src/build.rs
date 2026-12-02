@@ -508,9 +508,15 @@ fn build_dns(
         }
         let capacity = group.cache_capacity.unwrap_or(1024).max(1) as usize;
         let cache = DnsCache::new(capacity, 10, 3600);
+        let strategy = group
+            .strategy
+            .as_deref()
+            .and_then(Strategy::parse)
+            .or_else(|| opts.strategy.as_deref().and_then(Strategy::parse))
+            .unwrap_or(Strategy::PreferIpv4);
         transports.insert(
             group.tag.clone(),
-            GroupExchange::new(group.tag.clone(), members, cache, timeout),
+            GroupExchange::with_strategy(group.tag.clone(), members, cache, timeout, strategy),
         );
     }
 

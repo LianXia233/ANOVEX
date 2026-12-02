@@ -185,3 +185,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 全量闭环：`cargo test --workspace`（209 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 修复：clippy len_zero（>=1 改 !is_empty）；snapshot 单测 TTL 因秒级精度差 1（600→599），断言改为 599..=600；private_interfaces 警告（CacheFileState/Entry 改 pub）；restore 单测 IpAddr 类型推断（显式标注）。
 - 下一步：TUN 数据面 → DNS 组 strategy/detour → ssh/tor/wireguard/REALITY/uTLS。
+
+## 2026-12-03 DNS 组级 strategy（[[dns.groups]].strategy）
+- 背景：option 层 `DnsServer.strategy` 已有且 validate_strategy 校验存在，但 `[[dns.groups]]` 无 strategy 字段、数据面完全未应用组级地址族策略。sing-box 参考副本不含 route/dns 实现，按其 DomainStrategy 语义（prefer_ipv4/ipv4_only/prefer_ipv6/ipv6_only）自实现组级响应整形。
+- option：`DnsGroupOptions` 加 `strategy: Option<String>`；validate.rs 在 group 循环末尾用 validate_strategy 校验（与 server.strategy 一致）。
+- `anovex-dns::group`：GroupExchange 加 `strategy: Strategy`，保留 `new`（默认 PreferIpv4，向后兼容）+ 新增 `with_strategy`；`shape(&mut Message)`：有地址记录时，*_only 过滤异族 A/AAAA，prefer_* 按族排序（preferred 在前），过滤后无地址记录返回 false 让 exchange 继续尝试下一个成员；NXDOMAIN/NODATA/CNAME-only 不整形直接放行。
+- 接入：build.rs 构造 group 时 strategy = group.strategy → 全局 opts.strategy → 默认 PreferIpv4。
+- 测试：group.rs +3 单测（ipv4_only 丢 AAAA、prefer_ipv6 排序、ipv6_only 拒绝纯 A 成员），`anovex-runtime/tests/dns_group_strategy_e2e.rs` +2（真 UDP 双栈上游→ipv4_only 组只出 IPv4、ipv6_only 组只出 IPv6）。
+- 全量闭环：`cargo test --workspace`（213 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- detour 评估：`Dialer::dial_tcp` 返回具体 TcpStream，而 `Outbound::connect` 返回 `Box<dyn OutboundStream>`，类型不匹配；且 DNS 在 build 顺序上先于 outbound 构建。detour 完整支持需重构 DNS transport 连接抽象 + 调整 build 顺序，作为独立模块继续推进（当前 udp/tcp/tls/quic detour 仍显式 Unsupported）。

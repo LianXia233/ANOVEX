@@ -847,6 +847,9 @@ impl Config {
                     ));
                 }
             }
+            if let Some(strategy) = &group.strategy {
+                validate_strategy(strategy, &format!("dns.groups[{}].strategy", group.tag))?;
+            }
         }
         if let Some(final_server) = &self.dns.final_server {
             if !tags.contains(final_server.as_str()) {

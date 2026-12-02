@@ -17,6 +17,10 @@ pub struct DnsGroupOptions {
     pub servers: Vec<String>,
     #[serde(default)]
     pub cache_capacity: Option<u32>,
+    /// Per-group address-family strategy applied to member responses (prefer_ipv4,
+    /// prefer_ipv6, ipv4_only, ipv6_only). Falls back to the global `dns.strategy`.
+    #[serde(default)]
+    pub strategy: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
