@@ -25,6 +25,9 @@ pub struct QueryRecord {
     pub stale: bool,
     pub failure: bool,
     pub at_unix_ms: u128,
+    /// Answer summary (up to 4 IPs / record values) for observability endpoints.
+    #[serde(default)]
+    pub answers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -134,6 +137,20 @@ impl AuditLog {
     pub fn reset_upstream(&self, tag: &str) {
         self.upstreams.lock().remove(tag);
     }
+
+    /// Most-queried domains over the retained ring window (AtomDNS-style "排名"). Cached
+    /// lookups count too, so the ranking reflects what clients actually ask for.
+    pub fn top_domains(&self, limit: usize) -> Vec<(String, u64)> {
+        let records = self.records.lock();
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for rec in records.iter() {
+            *counts.entry(rec.name.clone()).or_default() += 1;
+        }
+        let mut rows: Vec<(String, u64)> = counts.into_iter().collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.1));
+        rows.truncate(limit.max(1));
+        rows
+    }
 }
 
 pub fn millis(d: Duration) -> u64 {
@@ -166,6 +183,7 @@ mod tests {
             stale: false,
             failure,
             at_unix_ms: 123,
+            answers: Vec::new(),
         }
     }
 
@@ -193,5 +211,19 @@ mod tests {
         log.record(rec("b", "up", false, false));
         assert_eq!(log.cache_hit_ratio(), 0.5);
         assert_eq!(log.upstream_stats()[0].1.cache_hits, 1);
+    }
+
+    #[test]
+    fn top_domains_ranks_by_query_count() {
+        let log = AuditLog::new(16);
+        for _ in 0..3 {
+            log.record(rec("hot.example", "up", false, false));
+        }
+        log.record(rec("cold.example", "up", true, false));
+        let top = log.top_domains(2);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], ("hot.example".into(), 3));
+        assert_eq!(top[1], ("cold.example".into(), 1));
+        assert!(log.top_domains(1).len() == 1);
     }
 }

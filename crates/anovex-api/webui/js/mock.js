@@ -396,6 +396,22 @@ window.FlClashMock = (function () {
     },
     version: function () { return Promise.resolve({ version: '0.9.3', core: 'v1.19.33' }); },
     dnsQueries: function () { return Promise.resolve(clone(dnsQueries)); },
+    dnsUpstreams: function () {
+      return Promise.resolve({
+        total: dnsQueries.length * 7,
+        cacheHitRatio: 0.463,
+        upstreams: [
+          { tag: 'https://203.0.113.10:8443/dns-query', queries: 214, failures: 1, cacheHits: 88, avgLatencyMs: 34, maxLatencyMs: 121, successRatio: 0.995 },
+          { tag: 'udp://223.5.5.5:53', queries: 96, failures: 0, cacheHits: 41, avgLatencyMs: 18, maxLatencyMs: 66, successRatio: 1 }
+        ],
+        topDomains: [
+          { name: 'www.gstatic.com', count: 31 },
+          { name: 'node-02.example.net', count: 18 },
+          { name: 'edge.example.net', count: 11 },
+          { name: 'www.cloudflare.com', count: 7 }
+        ]
+      });
+    },
     systemProxy: function () {
       return Promise.resolve({
         backend: 'flclash',

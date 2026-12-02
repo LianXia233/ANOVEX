@@ -1032,6 +1032,28 @@ impl Config {
         if let Some(strategy) = &self.dns.strategy {
             validate_strategy(strategy, "dns.strategy")?;
         }
+        if let Some(prewarm) = &self.dns.prewarm {
+            if prewarm.domains.is_empty() {
+                return Err(ConfigError::invalid(
+                    "dns.prewarm.domains",
+                    "prewarm requires at least one domain to keep warm",
+                ));
+            }
+            if prewarm.domains.iter().any(|d| d.trim().is_empty()) {
+                return Err(ConfigError::invalid(
+                    "dns.prewarm.domains",
+                    "prewarm domains must not contain empty entries",
+                ));
+            }
+            if let Some(interval) = &prewarm.interval {
+                if interval.get().is_zero() {
+                    return Err(ConfigError::invalid(
+                        "dns.prewarm.interval",
+                        "prewarm interval must be greater than zero",
+                    ));
+                }
+            }
+        }
         for server in &self.dns.proxy_server_nameserver {
             let kind = server.resolve_type()?;
             if !matches!(

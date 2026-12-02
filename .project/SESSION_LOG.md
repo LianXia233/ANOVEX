@@ -1,5 +1,20 @@
 # Development Session Log
 
+## 2026-12-03 DNS-032 AtomDNS 能力对齐 + 内置 WebUI DNS 引擎接线
+- 需求：DNS 能力对齐 https://github.com/jasonxtt/atomdns（不使用其 WebUI，把 DNS 能力接到内置 FlClash WebUI 上）。
+- 差距核查（对照 docs/reference-analysis/ATOMDNS_ANALYSIS.md 与代码）：多实例缓存/cache_file/DoQ/DoH3/ECS/组 strategy 此前已关闭；本轮关闭 requery 预热未接线、乐观窗口固定 300s、审计无排名、API 无 /dns/upstreams、WebUI 查询日志视图与后端形状不一致、按客户端分流缺 e2e。
+- 实现：
+  - `anovex-option/dns.rs`：`[dns.prewarm] PrewarmOptions{domains,interval(默认300s)}` + validate（domains 非空、interval>0）。
+  - `anovex-dns`：`DnsEngineConfig.optimistic_window`（`[dns.optimistic] interval` 接线，默认 300s）；`audit.rs` 新增 `top_domains(limit)`（审计环聚合，含缓存命中）+ engine 暴露；`QueryRecord` 增加 `answers` 应答摘要（≤4 条）。
+  - `anovex-runtime`：build_dns 接线 optimistic_window；Built.prewarm 传递 + lib.rs 随 runtime shutdown token spawn spawn_prewarm。
+  - `anovex-api`：Clash API 新增 `GET /dns/upstreams`（per-upstream queries/failures/cacheHits/avg/max/successRatio + cacheHitRatio + topDomains Top20，无客户端 IP）；`GET /dns/queries` 映射为 WebUI 视图形状（time/domain/qtype/origin=result 上游/elapsed/cached/stale）。
+  - WebUI：新视图 `views/dns-engine.js`（上游统计表 + 热门域名排名条形 + 查询日志 + 清缓存 + 过滤 + 3s 自刷新 + teardown 清理）；api.js `dnsUpstreams()`；app.js META/paintNav 注册；tools.js 工具页入口；index.html 引入；app.css 排名条样式；mock.js dnsUpstreams。
+- 确认既有能力：DNS 规则 source_ip_cidr/source_ip_is_private 在 match 层编译且 DnsQueryMeta.source_ip 由 UDP/TCP/DoT 服务端填充 → 按客户端分流端到端可用（本轮补 e2e 固化）。
+- E2E（`dns_engine_align_e2e.rs`，4 项）：/dns/upstreams stats+排名+查询日志（真实 DNS 服务端入站查询驱动）、prewarm 无客户端流量重查、source_ip_cidr 客户端分流（up-a 命中/up-b 零查询）、prewarm/optimistic 配置语义。
+- 剩余记 DEBT：TD-016 DoH 服务端 client IP（ConnectInfo 接入）、TD-017 AtomDNS 路由学习 + DoT/TCP keep-alive 池。
+- 验证：新增 e2e 4/4 通过；全量 `cargo test --workspace -j 2`（78 目标）全绿；clippy `-D warnings`、fmt 通过。
+- 下一步：入站 shadowtls v3 → 入站 ssh → urltest through-tunnel。
+
 ## 2026-12-03 DNS-031 节点域名解析 proxy_server_nameserver（Mihomo 语义）
 - 需求：解析出站节点服务器域名时优先用订阅（Clash/Mihomo 格式）下发的 DoH/DoT 解析器（proxy-server-nameserver）；订阅未下发时回退国内 DoH；各配置实例互相独立；该解析器只解析节点域名、不解析其他流量，且绝不环回。
 - 设计：主 DNS 引擎之外构建一条完全隔离的旁路——

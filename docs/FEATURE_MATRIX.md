@@ -26,6 +26,10 @@
 | DNS reverse_mapping | dns.reverse_mapping | anovex-dns/reverse.rs + engine.rs | IMPLEMENTED | TESTED（真 UDP 上游 E2E） | TTL 有界 IP→domain 表；DnsEngine 记录；Clash 连接 host 补全 |
 | 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs + fakeip.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS + FakeIP）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
+| 查询审计 + 上游统计 + 域名排名 | （AtomDNS）审计/统计/排名 | audit.rs（环形 + UpstreamStat + top_domains）+ engine.rs + anovex-api /dns/audit、Clash /dns/queries、/dns/upstreams | IMPLEMENTED | TESTED（dns_engine_align_e2e：真实查询后 stats/排名/查询日志命中） | WebUI「DNS 引擎」视图接线（上游延迟/成功率/缓存命中/热门域名排名/查询日志/清缓存）；不记录客户端 IP |
+| requery 缓存预热 | （AtomDNS）requery | anovex-option/dns.rs PrewarmOptions + engine.rs spawn_prewarm + runtime 生命周期接线 | IMPLEMENTED | TESTED（dns_engine_align_e2e：interval 触发上游重查，无客户端流量） | `[dns.prewarm] domains/interval`（默认 300s），随 runtime token 取消 |
+| 乐观缓存窗口配置化 | （AtomDNS）乐观缓存 | engine.rs DnsEngineConfig.optimistic_window + build.rs `[dns.optimistic] interval` 接线 | IMPLEMENTED | TESTED（配置解析单测 + 既有乐观 e2e） | 默认 300s，section 存在即覆盖 |
+| 按客户端分流 | （AtomDNS）client → 组映射 | match 层 source_ip_cidr/source_ip_is_private + DnsQueryMeta.source_ip（UDP/TCP/DoT 服务端填充） | IMPLEMENTED | TESTED（dns_engine_align_e2e：source_ip_cidr 127.0.0.0/8 → up-a，up-b 零查询） | DNS 服务端入站查询按客户端 IP 分流；DoH 服务端 client IP 暂未记录（TD-016） |
 | UDP/TCP 传输 | dns/transport/udp,tcp | client/udp.rs, stream.rs | IMPLEMENTED | TESTED（单元 + 真 UDP/TCP 上游 e2e：client_subnet/reverse_mapping/组 strategy/detour 等 e2e 均走真实上游） | |
 | DoT | transport/tls | client/stream.rs + tls_client.rs | IMPLEMENTED | TESTED（单元 + mock TLS 上游/服务端 e2e：dot_e2e） | |
 | DoH | transport/https | client/https.rs | IMPLEMENTED | TESTED（单元 RFC8484 POST/GET + 服务端 e2e：doh_e2e + detour e2e） | |
@@ -98,7 +102,7 @@
 | DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
-| Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（5 项 e2e：REST/鉴权/selector/连接追踪强关/WS + 系统端点真语义 + 浏览器实测） | 核心监控/控制真实数据；系统端点已赋真语义：POST /auth/refresh 轮换 secret 使旧 token 失效、/configs/backup 导出真配置、/mixin 覆盖合并入 backup、/core 报告唯一 anovex 核心并校验切换、PATCH /config 真实改运行 mode、/profiles CRUD 配置快照、/acl 规则可强关匹配活连接；WS hello/auth/subscribe/traffic/status/proxies/connections |
+| Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-flclash webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（5 项 e2e：REST/鉴权/selector/连接追踪强关/WS + 系统端点真语义 + 浏览器实测） | 核心监控/控制真实数据；系统端点已赋真语义：POST /auth/refresh 轮换 secret 使旧 token 失效、/configs/backup 导出真配置、/mixin 覆盖合并入 backup、/core 报告唯一 anovex 核心并校验切换、PATCH /config 真实改运行 mode、/profiles CRUD 配置快照、/acl 规则可强关匹配活连接；WS hello/auth/subscribe/traffic/status/proxies/connections；DNS 引擎观测视图「DNS 引擎」接线 /dns/upstreams（上游统计+热门域名排名）与 /dns/queries（查询日志，视图形状对齐） |
 | 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
 | v2ray StatsService gRPC API | experimental/v2ray_api | anovex-api/v2ray + anovex-common/stats_registry | IMPLEMENTED | TESTED（gRPC client e2e：GetStats/QueryStats/ListStats/reset + 真实流量喂数） | 标准 StatsService（GetStats/QueryStats/ListStats），手写 protobuf over h2（无 tonic/prost/protoc）；按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`；reset/regex 语义 |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/probe） |

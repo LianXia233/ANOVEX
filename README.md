@@ -39,6 +39,7 @@
 - **控制面 API 与内置 WebUI（`anovex-api`）**
   - REST API（`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer 鉴权）。
   - **Clash 兼容 API + 内置 FlClash WebUI**（`/flclash/` 编译进二进制，支持 `/flclash/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等）。
+  - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
   - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。

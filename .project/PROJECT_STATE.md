@@ -8,14 +8,14 @@
 - 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour）；入站 shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master
-- 最新提交：本轮 feat：DNS-031 节点域名解析 proxy_server_nameserver（Mihomo 语义、专用直连引擎、国内 DoH 回退、全出站注入、e2e）
+- 最新提交：本轮 feat：DNS-032 AtomDNS 能力对齐（prewarm/乐观窗口/按客户端分流 e2e/域名排名）+ 内置 WebUI「DNS 引擎」视图 + Clash API /dns/upstreams
 - 当前编译状态：`cargo build --workspace` 通过（Linux 与 Windows 均可编译）
 - 当前测试状态：`cargo test --workspace` 全绿（Linux CI 为准；Windows 本地 `cargo test --workspace -j 2` 全绿）；含 WireGuard 字节级参考握手向量、TUN IPv4/IPv6 TCP+UDP e2e、入站 hysteria2/tuic、DNS detour 全 6 种传输、proxy_server_nameserver（DoH 表格/URL 字符串、隔离、禁 detour、回退）、direct 入站/HTTP 出站/代理组/多协议/多传输/DNS detour/Clash/v2ray API/cache_file 等 e2e
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验、热加载 diff、sing-box JSON→TOML（anovex-option）
   - 域名/IP/端口/进程/用户匹配、规则编译、inline/local/remote 规则集、SRS 二进制、legacy GeoIP/GeoSite（anovex-match）
-  - DNS 报文/缓存（LRU、负缓存、乐观刷新、单飞、disable_expire、cache_file 持久化）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（专用直连引擎 + 出站注入 + 国内 DoH 回退）（anovex-dns）
+  - DNS 报文/缓存（LRU、负缓存、乐观刷新(窗口可配)、单飞、disable_expire、cache_file 持久化、prewarm 预热）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping/按客户端分流(source_ip_cidr)、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（专用直连引擎 + 出站注入 + 国内 DoH 回退）、审计/上游统计/域名排名 + Clash API /dns/upstreams + WebUI「DNS 引擎」视图（anovex-dns）
   - Linux /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
   - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP（anovex-protocol）
   - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API

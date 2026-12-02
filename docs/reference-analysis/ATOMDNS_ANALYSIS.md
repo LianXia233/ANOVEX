@@ -1,5 +1,7 @@
 # AtomDNS 参考分析（DNS 基准）
 
+> **2026-12-03 对齐进度更新**：下表多数差距已关闭——多实例缓存（`[[dns.groups]]` 独立缓存）、缓存落盘/恢复（`experimental.cache_file`）、requery 预热（`[dns.prewarm]` 接线 runtime）、乐观窗口配置化（`[dns.optimistic] interval`）、审计/上游统计/热门域名排名接入 API 与内置 WebUI「DNS 引擎」视图、DoQ/DoH3、ECS、按客户端分流（DNS 规则 `source_ip_cidr` + 服务端填充 client IP，e2e）、组级 strategy。剩余：路由学习（TD-017）、DoT/TCP keep-alive 池（TD-017）、DoH 服务端 client IP（TD-016）、AdGuard/DDNS/重定向插件语义（按需逐项评估）。
+
 ## 1. 基本信息
 
 | 项目 | 值 |

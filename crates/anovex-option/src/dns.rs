@@ -63,6 +63,9 @@ pub struct DnsOptions {
     pub proxy_server_nameserver_fallback: bool,
     #[serde(default)]
     pub optimistic: Option<OptimisticOptions>,
+    /// Periodic cache requery for hot domains (`[dns.prewarm]`, AtomDNS `requery` alignment).
+    #[serde(default)]
+    pub prewarm: Option<PrewarmOptions>,
     #[serde(default)]
     pub independent_cache: bool,
 
@@ -171,9 +174,11 @@ where
                 }
                 server
             }
-            other => return Err(serde::de::Error::custom(format!(
+            other => {
+                return Err(serde::de::Error::custom(format!(
                 "dns.proxy_server_nameserver entries must be URL strings or tables, got {other:?}"
-            ))),
+            )))
+            }
         };
         servers.push(server);
     }
@@ -195,6 +200,18 @@ impl DnsOptions {
 pub struct OptimisticOptions {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub interval: Option<DurationValue>,
+}
+
+/// Periodic cache requery (AtomDNS/MosDNS `requery` semantics, `[dns.prewarm]`): keeps hot
+/// domains warm by re-resolving them on a fixed interval. Domains must be non-empty; queries
+/// follow the normal DNS rules (and therefore never bypass the routing pipeline).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrewarmOptions {
+    #[serde(default)]
+    pub domains: Vec<String>,
     #[serde(default)]
     pub interval: Option<DurationValue>,
 }

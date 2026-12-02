@@ -33,6 +33,8 @@ pub struct DnsEngineConfig {
     pub reverse_mapping: bool,
     /// EDNS Client Subnet CIDR (RFC 7871) attached to outgoing queries (`dns.client_subnet`).
     pub client_subnet: Option<String>,
+    /// Optimistic-cache serving window (`dns.optimistic.interval`); defaults to 300s.
+    pub optimistic_window: Option<Duration>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -68,11 +70,14 @@ impl DnsEngine {
     pub fn new(config: DnsEngineConfig) -> Arc<Self> {
         let reverse_mapping = config.reverse_mapping;
         let client_subnet = config.client_subnet.clone();
+        let optimistic_window = config
+            .optimistic_window
+            .unwrap_or_else(|| Duration::from_secs(300));
         Arc::new(Self {
             audit: crate::audit::AuditLog::new(4096),
             reverse: Arc::new(crate::reverse::ReverseMapping::new(reverse_mapping, 4096)),
             client_subnet,
-            optimistic_window: Duration::from_secs(300),
+            optimistic_window,
             config,
             inflight: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
@@ -100,6 +105,11 @@ impl DnsEngine {
 
     pub fn upstream_stats(&self) -> Vec<(String, crate::audit::UpstreamStat)> {
         self.audit.upstream_stats()
+    }
+
+    /// Most-queried domains over the audit window, for ranking endpoints.
+    pub fn top_domains(&self, limit: usize) -> Vec<(String, u64)> {
+        self.audit.top_domains(limit)
     }
 
     /// Re-resolves `domains` every `interval` so caches stay warm for hot names.
@@ -246,6 +256,12 @@ impl DnsEngine {
                         stale,
                         failure: false,
                         at_unix_ms: crate::audit::now_ms_public(),
+                        answers: cached
+                            .answer_ips()
+                            .iter()
+                            .take(4)
+                            .map(|ip| ip.to_string())
+                            .collect(),
                     });
                     self.record_reverse(&question.name.to_string(), &cached);
                     return Ok(cached);
@@ -282,6 +298,16 @@ impl DnsEngine {
             stale: false,
             failure: outcome.is_err(),
             at_unix_ms: crate::audit::now_ms_public(),
+            answers: outcome
+                .as_ref()
+                .map(|r| {
+                    r.answer_ips()
+                        .iter()
+                        .take(4)
+                        .map(|ip| ip.to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
         });
         if let Ok(response) = &outcome {
             self.record_reverse(&question.name.to_string(), response);

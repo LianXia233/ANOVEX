@@ -2,6 +2,8 @@
 
 ## [0.1.0] - 2026-12-03（开发中，未发布）
 ### Added
+- DNS 能力对齐 AtomDNS（不复制源码，行为对齐）：`[dns.prewarm]` 缓存预热（domains/interval，默认 300s，随 runtime 生命周期取消，e2e 验证无客户端流量的上游重查）；`[dns.optimistic] interval` 乐观缓存窗口配置化（默认 300s）；按客户端分流确认（DNS 规则 `source_ip_cidr`/`source_ip_is_private` + UDP/TCP/DoT 服务端填充 client IP，e2e 验证按客户端 IP 分流且其它上游零查询）；审计层新增热门域名排名 `top_domains`（含缓存命中）。
+- 内置 WebUI DNS 引擎接线（不使用 AtomDNS WebUI，对齐其能力集）：新增「DNS 引擎」视图（上游延迟/失败/成功率/最大延迟、缓存命中比、热门域名排名条形图、查询日志、清空缓存、关键字过滤，3s 自动刷新），Clash API 新增 `GET /dns/upstreams`，`GET /dns/queries` 响应形状对齐 WebUI 查询日志视图（time/domain/qtype/origin/result/elapsed/cached，不暴露客户端 IP），QueryRecord 增加 answers 应答摘要；mock 数据同步。
 - 节点域名解析 `dns.proxy_server_nameserver`（Mihomo `proxy-server-nameserver` 语义）：出站节点服务器域名仅经订阅/配置下发的 DoH/DoT/DoQ/DoH3/UDP/TCP 解析器解析。接受 Mihomo 原生 URL 字符串（`"https://223.5.5.5/dns-query"`、`"tls://8.8.8.8:853"`）与 `[[dns.proxy_server_nameserver]]` 表格双格式，机场订阅下发值可直接粘贴。专用解析引擎仅直连（校验层拒绝 detour，杜绝解析环回）、独立缓存、无规则，注入全部代理出站（TCP 系 dialer + hysteria2/tuic/quic/ssh resolve_server），不参与路由分流与服务端流量，各配置实例互相独立。订阅未下发时回退内置国内 DoH（223.5.5.5 / 120.53.53.53，IP 形式免 bootstrap；`proxy_server_nameserver_fallback = false` 可关闭）。E2E：DoH 表格形式与 URL 字符串形式的节点域名解析、仅节点域名零泄漏、detour 校验拒绝、回退关闭语义、回退列表单测。
 - Hysteria2 入站（`type = "hysteria2"`）：`Hysteria2InboundOptions` / `Hysteria2User`、QUIC + HTTP/3 `POST /auth`（status 233，`hysteria-udp: true`）、TCP `0x401` 隧道与 UDP datagram 中继；runtime 装配及 TCP/UDP/鉴权拒绝 E2E。
 - TUIC v5 入站（`type = "tuic"`）：`TuicInboundOptions` / `TuicUser`、QUIC + TLS keying-material exporter 认证、TCP 双向流 `[05 01 ADDR]`、native QUIC datagram 与 UoT 单向流双模式 UDP 中继（含 Dissociate/Heartbeat）；runtime 装配及 TCP/native UDP/UoT UDP/鉴权拒绝 E2E。

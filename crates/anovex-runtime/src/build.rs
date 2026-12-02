@@ -172,6 +172,8 @@ pub struct Built {
     pub counters: Arc<Counters>,
     pub connections: Arc<ConnectionTracker>,
     pub urltest_refresh: Option<Arc<RefreshHandle>>,
+    /// `[dns.prewarm]` requery job: (domains, interval); spawned with the runtime token.
+    pub prewarm: Option<(Vec<String>, Duration)>,
 }
 
 pub struct RefreshHandle {
@@ -265,6 +267,14 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     if let Some(engine) = &dns {
         probe.set_dns_engine(Arc::clone(engine));
     }
+    let prewarm = config.dns.prewarm.as_ref().map(|p| {
+        (
+            p.domains.clone(),
+            p.interval
+                .map(|d| d.get())
+                .unwrap_or_else(|| Duration::from_secs(300)),
+        )
+    });
 
     let udp_timeout = Duration::from_secs(60);
     let process_lookup = if config.route.find_process {
@@ -626,6 +636,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         counters,
         connections,
         urltest_refresh,
+        prewarm,
     })
 }
 
@@ -676,6 +687,7 @@ fn build_proxy_server_resolver(
         counters,
         reverse_mapping: false,
         client_subnet: None,
+        optimistic_window: None,
     });
     Ok(Some(
         DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
@@ -796,6 +808,12 @@ fn build_dns(
         counters,
         reverse_mapping: opts.reverse_mapping,
         client_subnet: opts.client_subnet.clone(),
+        // AtomDNS-aligned optimistic window: `[dns.optimistic] interval` overrides the
+        // 300s default whenever the section is present.
+        optimistic_window: opts
+            .optimistic
+            .as_ref()
+            .and_then(|o| o.interval.map(|d| d.get())),
     });
 
     let dns_server = match opts.listen_port {

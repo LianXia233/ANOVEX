@@ -183,6 +183,16 @@ window.FlClashAPI = (function () {
       return live('dnsQueries', '/dns/queries');
     },
 
+    /* DNS engine observability — GET /dns/upstreams: per-upstream latency and
+     * success stats, cache hit ratio and the hottest domains (AtomDNS-style
+     * 排名). Client IPs are never exposed. */
+    dnsUpstreams: function () {
+      if (cfg.mock && mock && typeof mock.dnsUpstreams === 'function') {
+        return mock.dnsUpstreams();
+      }
+      return live('dnsUpstreams', '/dns/upstreams');
+    },
+
     systemProxy: function () {
       if (cfg.mock && mock && typeof mock.systemProxy === 'function') {
         return mock.systemProxy();

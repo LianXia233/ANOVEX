@@ -452,7 +452,89 @@ async fn dns_queries(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
         return unsupported("dns queries (no DNS engine configured)");
     };
     let recent = dns.audit_recent(100);
-    Json(json!({"queries": recent})).into_response()
+    // Shape matches the WebUI query-log view: time/domain/qtype/origin(=upstream tag)/
+    // result/source/elapsed/cached. Client IPs are intentionally not exposed.
+    let queries: Vec<serde_json::Value> = recent
+        .iter()
+        .map(|rec| {
+            let result = if rec.failure {
+                "查询失败".to_string()
+            } else if rec.answers.is_empty() {
+                match rec.rcode {
+                    0 => "无记录".to_string(),
+                    3 => "NXDOMAIN".to_string(),
+                    other => format!("rcode {other}"),
+                }
+            } else {
+                rec.answers.join(", ")
+            };
+            json!({
+                "time": (rec.at_unix_ms / 1000) as u64,
+                "domain": rec.name,
+                "qtype": qtype_label(rec.qtype),
+                "origin": rec.upstream,
+                "result": result,
+                "source": "",
+                "elapsed": rec.latency_ms,
+                "cached": rec.cache_hit,
+                "stale": rec.stale,
+            })
+        })
+        .collect();
+    Json(queries).into_response()
+}
+
+fn qtype_label(code: u16) -> &'static str {
+    match code {
+        1 => "A",
+        28 => "AAAA",
+        5 => "CNAME",
+        16 => "TXT",
+        6 => "SOA",
+        15 => "MX",
+        33 => "SRV",
+        65 => "HTTPS",
+        _ => "OTHER",
+    }
+}
+
+/// AtomDNS-style DNS engine observability: per-upstream latency/success stats, cache hit
+/// ratio and the hottest domains over the audit window (no client IPs are exposed).
+async fn dns_upstreams(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let Some(dns) = s.dns.clone() else {
+        return unsupported("dns upstreams (no DNS engine configured)");
+    };
+    let audit = dns.audit();
+    let upstreams: Vec<serde_json::Value> = dns
+        .upstream_stats()
+        .into_iter()
+        .map(|(tag, stat)| {
+            json!({
+                "tag": tag,
+                "queries": stat.queries,
+                "failures": stat.failures,
+                "cacheHits": stat.cache_hits,
+                "avgLatencyMs": stat.avg_latency_ms(),
+                "maxLatencyMs": stat.max_latency_ms,
+                "successRatio": stat.success_ratio(),
+            })
+        })
+        .collect();
+    let top_domains: Vec<serde_json::Value> = dns
+        .top_domains(20)
+        .into_iter()
+        .map(|(name, count)| json!({"name": name, "count": count}))
+        .collect();
+    Json(json!({
+        "total": audit.total(),
+        "cacheHitRatio": audit.cache_hit_ratio(),
+        "upstreams": upstreams,
+        "topDomains": top_domains,
+    }))
+    .into_response()
 }
 
 async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
@@ -527,6 +609,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/dns/resolve", get(dns_resolve))
         .route("/dns/flush", post(dns_flush))
         .route("/dns/queries", get(dns_queries))
+        .route("/dns/upstreams", get(dns_upstreams))
         .route("/ws", get(ws::websocket))
         .merge(system::router())
         .fallback(not_implemented)

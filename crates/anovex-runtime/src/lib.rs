@@ -275,6 +275,13 @@ impl Runtime {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }
 
+        // AtomDNS-aligned cache requery (`[dns.prewarm]`): keep hot domains warm on an interval.
+        if let Some((domains, interval)) = &built.prewarm {
+            if let Some(dns) = &built.dns {
+                tasks.push(dns.spawn_prewarm(domains.clone(), *interval, shutdown.clone()));
+            }
+        }
+
         if let Some(cf) = cache_file {
             let token = shutdown.clone();
             let dns_engine = built.dns.clone();
