@@ -5,6 +5,7 @@
 //! at the configuration layer currently return an explicit error instead of pretending to work.
 
 pub mod anytls;
+pub mod grpc;
 pub mod inbound;
 pub mod naive;
 pub mod outbound;

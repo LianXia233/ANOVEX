@@ -26,6 +26,7 @@ pub struct TrojanInbound {
     handshake_timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
+    grpc: Option<crate::grpc::GrpcConfig>,
 }
 
 impl TrojanInbound {
@@ -46,6 +47,7 @@ impl TrojanInbound {
             handshake_timeout,
             ws: None,
             http_upgrade: None,
+            grpc: None,
         }
     }
 
@@ -60,6 +62,14 @@ impl TrojanInbound {
     pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
         self.ws = None;
         self.http_upgrade = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray gRPC transport layered on top of HTTP/2 (TLS ALPN `h2`).
+    pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = None;
+        self.grpc = Some(config);
         self
     }
 }
@@ -110,7 +120,7 @@ impl Inbound for TrojanInbound {
 
 impl TrojanInbound {
     async fn handle(
-        &self,
+        self: Arc<Self>,
         stream: TcpStream,
         peer: SocketAddr,
         ctx: Arc<InboundContext>,
@@ -125,7 +135,35 @@ impl TrojanInbound {
             None => Box::new(stream),
         };
 
-        if let Some(ws) = &self.ws {
+        if let Some(grpc) = &self.grpc {
+            let service = if grpc.service_name.is_empty() {
+                "GunService"
+            } else {
+                &grpc.service_name
+            };
+            let mut connection = h2::server::handshake(stream)
+                .await
+                .map_err(|e| InboundError::Protocol(format!("trojan grpc h2: {e}")))?;
+            while let Some(request) = connection.accept().await {
+                let (request, respond) = request
+                    .map_err(|e| InboundError::Protocol(format!("trojan grpc request: {e}")))?;
+                let bridged = match crate::grpc::server_request(request, respond, service) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "trojan grpc rejected a Tun stream");
+                        continue;
+                    }
+                };
+                let me = Arc::clone(&self);
+                let stream_ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(e) = me.serve_stream(bridged, peer, stream_ctx).await {
+                        tracing::debug!(error = %e, %peer, "trojan grpc stream ended");
+                    }
+                });
+            }
+            return Ok(());
+        } else if let Some(ws) = &self.ws {
             let upgraded = crate::transport::server_handshake(stream, &ws.path)
                 .await
                 .map_err(|e| InboundError::Protocol(format!("trojan WS handshake: {e}")))?;
@@ -141,6 +179,16 @@ impl TrojanInbound {
             stream = Box::new(upgraded);
         }
 
+        self.serve_stream(stream, peer, ctx).await
+    }
+
+    /// Reads the Trojan request header from an established stream and relays it to the router.
+    async fn serve_stream(
+        &self,
+        mut stream: Box<dyn rbx_route::outbound::OutboundStream>,
+        peer: SocketAddr,
+        ctx: Arc<InboundContext>,
+    ) -> Result<(), InboundError> {
         // Header layout: SHA224(hex, 56) CRLF(2) cmd(1) atyp(1) addr port CRLF(2).
         // Read the fixed 59 bytes (hash + CRLF + cmd), then the address type at index 59.
         let mut header = Vec::with_capacity(128);

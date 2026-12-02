@@ -214,6 +214,7 @@ pub struct VlessOutbound {
     timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
+    grpc: Option<crate::grpc::GrpcConfig>,
 }
 
 impl VlessOutbound {
@@ -240,6 +241,7 @@ impl VlessOutbound {
             timeout,
             ws: None,
             http_upgrade: None,
+            grpc: None,
         })
     }
 
@@ -253,6 +255,14 @@ impl VlessOutbound {
     pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
         self.ws = None;
         self.http_upgrade = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray gRPC transport layered on top of HTTP/2 (TLS ALPN `h2`).
+    pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = None;
+        self.grpc = Some(config);
         self
     }
 }
@@ -351,8 +361,13 @@ impl VlessOutbound {
             .server_name
             .clone()
             .unwrap_or_else(|| self.server.host_string());
+        let alpn = if self.grpc.is_some() {
+            vec!["h2".to_string()]
+        } else {
+            self.alpn.clone()
+        };
         let config = rbx_dns::tls_client::client_config(&TlsClientOptions {
-            alpn: self.alpn.clone(),
+            alpn,
             insecure: self.insecure,
             ..Default::default()
         })
@@ -364,6 +379,17 @@ impl VlessOutbound {
             OutboundError::Io(io::Error::other(format!("vless TLS handshake: {e}")))
         })?;
 
+        if let Some(grpc) = &self.grpc {
+            let service = if grpc.service_name.is_empty() {
+                "GunService"
+            } else {
+                &grpc.service_name
+            };
+            let stream = crate::grpc::client_request(tls, service)
+                .await
+                .map_err(|e| OutboundError::Io(io::Error::other(format!("vless grpc: {e}"))))?;
+            return Ok(stream);
+        }
         if let Some(ws) = &self.ws {
             let host = ws
                 .host

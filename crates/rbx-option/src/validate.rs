@@ -1183,10 +1183,11 @@ fn validate_transport_ws(
             }
             Ok(())
         }
+        TRANSPORT_GRPC => Ok(()),
         other => Err(ConfigError::unsupported(
             format!("outbounds[{tag}].transport"),
             format!(
-                "transport `{other}` is not implemented for this protocol in this build (tcp, ws, httpupgrade)"
+                "transport `{other}` is not implemented for this protocol in this build (tcp, ws, httpupgrade, grpc)"
             ),
         )),
     }

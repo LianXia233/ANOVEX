@@ -26,6 +26,7 @@ pub struct VlessInbound {
     handshake_timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
+    grpc: Option<crate::grpc::GrpcConfig>,
 }
 
 impl VlessInbound {
@@ -46,6 +47,7 @@ impl VlessInbound {
             handshake_timeout,
             ws: None,
             http_upgrade: None,
+            grpc: None,
         }
     }
 
@@ -60,6 +62,14 @@ impl VlessInbound {
     pub fn with_http_upgrade(mut self, config: crate::transport::HttpUpgradeConfig) -> Self {
         self.ws = None;
         self.http_upgrade = Some(config);
+        self
+    }
+
+    /// Enables the V2Ray gRPC transport layered on top of HTTP/2 (TLS ALPN `h2`).
+    pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
+        self.ws = None;
+        self.http_upgrade = None;
+        self.grpc = Some(config);
         self
     }
 }
@@ -110,7 +120,7 @@ impl Inbound for VlessInbound {
 
 impl VlessInbound {
     async fn handle(
-        &self,
+        self: Arc<Self>,
         stream: TcpStream,
         peer: SocketAddr,
         ctx: Arc<InboundContext>,
@@ -125,7 +135,36 @@ impl VlessInbound {
             None => Box::new(stream),
         };
 
-        if let Some(ws) = &self.ws {
+        if let Some(grpc) = &self.grpc {
+            let service = if grpc.service_name.is_empty() {
+                "GunService"
+            } else {
+                &grpc.service_name
+            };
+            let mut connection = h2::server::handshake(stream)
+                .await
+                .map_err(|e| InboundError::Protocol(format!("vless grpc h2: {e}")))?;
+            // Keep driving the h2 connection: each Tun stream is an independent VLESS session.
+            while let Some(request) = connection.accept().await {
+                let (request, respond) = request
+                    .map_err(|e| InboundError::Protocol(format!("vless grpc request: {e}")))?;
+                let bridged = match crate::grpc::server_request(request, respond, service) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "vless grpc rejected a Tun stream");
+                        continue;
+                    }
+                };
+                let me = Arc::clone(&self);
+                let stream_ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(e) = me.serve_stream(bridged, peer, stream_ctx).await {
+                        tracing::debug!(error = %e, %peer, "vless grpc stream ended");
+                    }
+                });
+            }
+            return Ok(());
+        } else if let Some(ws) = &self.ws {
             let upgraded = crate::transport::server_handshake(stream, &ws.path)
                 .await
                 .map_err(|e| InboundError::Protocol(format!("vless WS handshake: {e}")))?;
@@ -141,6 +180,16 @@ impl VlessInbound {
             stream = Box::new(upgraded);
         }
 
+        self.serve_stream(stream, peer, ctx).await
+    }
+
+    /// Reads the VLESS request envelope from an established stream and relays it to the router.
+    async fn serve_stream(
+        &self,
+        mut stream: Box<dyn rbx_route::outbound::OutboundStream>,
+        peer: SocketAddr,
+        ctx: Arc<InboundContext>,
+    ) -> Result<(), InboundError> {
         let mut header = vec![0u8; 19];
         tokio::time::timeout(self.handshake_timeout, stream.read_exact(&mut header))
             .await
@@ -158,11 +207,9 @@ impl VlessInbound {
         let (uuid, cmd, target) = parse_request(&header)
             .map_err(|e| InboundError::Protocol(format!("vless header: {e}")))?;
         if !self.users.contains(&uuid) {
-            // Access denied: close without the response envelope, which is how clients detect it.
             return Err(InboundError::Protocol("vless unknown user".into()));
         }
 
-        // Response envelope with no addons, sent before payload for both TCP and UDP modes.
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
 
