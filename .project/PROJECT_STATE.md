@@ -2,24 +2,24 @@
 
 - 项目名称：anovex（仓库内代号 anovex-*；GitHub 仓库 LianXia233/ANOVEX）
 - 项目目标：以 SagerNet/sing-box 为功能基准，用 Rust + Tokio + TOML 原生重构一个独立、生产级的网络代理与网络管理核心
-- 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai；本地只读副本 `/tmp/sing-box-ref`，1235 个 Go 文件、约 201708 行）
-- DNS 参考项目：https://github.com/jasonxtt/atomdns
-- 技术栈：Rust stable 1.93 / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / 自研 DNS 报文层
-- 当前阶段：全部阶段完成（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC 全栈 + Clash API/WebUI + 协议补齐 tor/wireguard/REALITY/uTLS + TUN userspace 数据面 + Clash 系统端点真语义）
-- 总体完成度：100%（sing-box 基准内全部模块已实现并闭环；配置/匹配/DNS/探针/REST API/CLI/平台 DNS 接管完成；TCP+UDP 协议数据面与 tcp/ws/httpupgrade/http/grpc 传输完成并 e2e；DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5（native datagram + UoT uni stream）、ShadowTLS v3 出站已实现并 e2e；Clash 兼容 API + 内置 FlClash WebUI + 连接级观测、v2ray StatsService gRPC API 已实现并 e2e；规则集已对齐 sing-box 全部格式 source/binary，MRS 经核实为伪需求撤销；剩余 h2 裸流/quic 代理传输、TUN 数据面）
+- 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai）
+- 技术栈：Rust stable / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / smoltcp 0.11（proto-ipv4+ipv6）/ 自研 DNS 报文层
+- 当前阶段：sing-box 基准内可闭环模块完成；矩阵剩余入站 hysteria2/tuic/shadowtls/ssh
+- 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面）；入站 hysteria2/tuic/shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
-- 当前分支：master（跟踪 origin/master，本地领先多个原子提交）
-- 最新提交：ba5a48f feat(dns) experimental.cache_file 缓存持久化；前序 2624d3c v2ray StatsService gRPC API、0427dd0 TUIC UoT、1572901 ShadowTLS v3、97bd5f3 Clash API + WebUI；里程碑 24d655d 仓库/源码重命名为 ANOVEX；本会话待提交 feat(dns) dns.client_subnet EDNS Client Subnet
-- 当前编译状态：`cargo build --workspace` 通过
-- 当前测试状态：`cargo test --workspace` 全部通过（251 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC(native+UoT)/ShadowTLS/进程匹配/Clash API+WebUI+连接追踪/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp/https)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道)/HTTP 吞吐测量 e2e）；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 均通过
+- 当前分支：master
+- 最新提交：本轮 feat：Windows 可移植性 + TUN IPv4/IPv6 TCP/UDP + WireGuard 标准线格式互操作 + direct/HTTP 出站/代理组补测（详见 CHANGELOG 与 SESSION_LOG）
+- 当前编译状态：`cargo build --workspace` 通过（Linux 与 Windows 均可编译）
+- 当前测试状态：`cargo test --workspace` 全绿（Linux CI 为准；Windows 本地 `cargo test --workspace -j 2` 全绿（286 项））；含 WireGuard 字节级参考握手向量、TUN IPv4/IPv6 TCP+UDP e2e、direct 入站/HTTP 出站/代理组/多协议/多传输/DNS detour/Clash/v2ray API/cache_file 等 e2e
 - 已完成的核心功能：
-  - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer trait + DirectDialer（anovex-common）
-  - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖（ANOVEX_ 前缀）、校验（约 900 行语义校验）、热加载 diff、sing-box JSON→TOML 转换（anovex-option）
-  - 域名/IP/端口/进程/用户匹配器、规则编译、规则集（inline/local/remote + 缓存）、SRS 二进制规则集（magic SRS + zlib + varbin + domain succinct trie + IPSet）、legacy GeoIP/GeoSite 数据库（protobuf wire 解析 → IpMatcher/DomainMatcher）（anovex-match）
-  - DNS 报文编解码（含压缩指针、EDNS、EDNS Client Subnet、负缓存 TTL）、LRU 缓存（TTL 钳制/负缓存/stale-while-revalidate/快照与恢复/disable_expire 永不过期）、统一缓存文件持久化（DNS + FakeIP + cache_id 校验 + 原子落盘 + 定时/关闭 flush）、UDP/TCP/DoT/DoH/DoQ(QUIC)/DoH3(HTTP/3) 客户端、hosts、fakeip、DNS 路由、DNS 引擎（缓存合并单飞、故障切换、健康冷却）、UDP/TCP/DoT/DoH 服务端（anovex-dns）
-  - Linux /proc socket inode → pid → comm/exe/uid 只读反查（route.find_process）（anovex-platform）
-- 当前主要缺陷：h2 裸流传输（transport/http2，HTTP/2 CONNECT）已实现并 e2e；quic 代理传输仍未实现；tuic udp_relay_mode=quic（UoT uni stream）与 native datagram 均已实现（udp_over_stream/zero_rtt 仍显式拒绝）；shadowtls 仅 v3 出站（TLS ClientHello session_id HMAC 握手 + 记录层 XOR 混淆 + HMAC 链）；ssh/tor/wireguard/REALITY/uTLS 未实现；接口/网络类型匹配器缺数据源；v2ray StatsService gRPC API（GetStats/QueryStats/ListStats）已实现并 e2e（Clash API + 内置 WebUI 已实现）；experimental.cache_file 缓存持久化（DNS + FakeIP + cache_id 校验 + 原子落盘）已实现并 e2e；Clash API 系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501（ANOVEX 核心无对应语义）；无 TUN/redirect/tproxy 数据面；DNS 组 strategy 已实现并 e2e（ipv4_only/ipv6_only/prefer_* 响应整形）、DNS detour 已实现（tcp/tls 经 StreamConnector 走出站，udp/quic/h3/https 仍受限）、reverse_mapping 已实现数据面（IP→domain TTL 映射，Clash 连接显示补全；规则集格式已对齐 sing-box source/binary；MRS 经核实不存在于参考项目，撤销，非缺陷）
-- 当前主要风险：协议矩阵体量大（Reality/uTLS 需协议规范与 crypto）与平台接管需要 root/网络命名空间，云主机上只能做受限集成测试
-- 已实现的数据面：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站，direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls 出站，路由规则→出站，selector/urltest/loadbalance/fallback 组；UDP（SS/VLESS/Trojan/VMess UoT + OutboundUdp + Hysteria2 datagram + TUIC native datagram + TUIC UoT uni stream）；传输 tcp/ws/httpupgrade/http/grpc；恢复动作真实接线；DoQ/DoH3 DNS；CLI run/check/convert/probe/takeover
+  - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector（anovex-common）
+  - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验、热加载 diff、sing-box JSON→TOML（anovex-option）
+  - 域名/IP/端口/进程/用户匹配、规则编译、inline/local/remote 规则集、SRS 二进制、legacy GeoIP/GeoSite（anovex-match）
+  - DNS 报文/缓存（LRU、负缓存、乐观刷新、单飞、disable_expire、cache_file 持久化）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(tcp/tls/udp/https)/reverse_mapping、UDP/TCP/DoT/DoH 服务端（anovex-dns）
+  - Linux /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
+  - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP（anovex-protocol）
+  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API
+- 当前主要缺陷：入站 hysteria2/tuic/shadowtls/ssh 未实现（PLANNED）；DNS detour 的 quic/h3 显式拒绝（QUIC 无法经 TCP 出站隧道）；urltest 仅测端点 TCP 延迟（未 through-tunnel）；接口/网络类型匹配器缺数据源；REALITY 认证 tag 为自定义 HMAC；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）
+- 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面
 - 最近更新日期：2026-12-03
-- 下一步开发方向：TUN 数据面（tun2socks/redirect/tproxy）→ ssh/tor/wireguard/REALITY/uTLS 协议 → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输
+- 下一步开发方向：入站 hysteria2（QUIC+h3 认证+TCP/UDP）→ 入站 tuic → DNS detour quic/h3 评估 → urltest through-tunnel 延迟 → 接口匹配数据源

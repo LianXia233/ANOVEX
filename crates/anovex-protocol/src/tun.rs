@@ -1,30 +1,33 @@
 //! Userspace tun2socks bridge.
 //!
 //! A TUN device yields raw IP packets. This module implements a minimal but genuine TCP/IP
-//! terminator (gVisor-lite): it parses incoming IPv4/TCP packets, performs the local side of the
-//! TCP handshake (SYN -> SYN-ACK -> ACK), and relays stream payload through an ANOVEX `Outbound`.
-//! Returned outbound bytes are wrapped back into IPv4/TCP segments with correct checksums and
-//! written to the device. This is the same role a tun2socks/gVisor stack plays in sing-box.
+//! terminator (gVisor-lite): it parses incoming IPv4/IPv6 TCP and UDP packets, performs the local
+//! side of the TCP handshake (SYN -> SYN-ACK -> ACK), and relays stream payload through an ANOVEX
+//! `Outbound`. UDP datagrams are relayed through an `OutboundUdp` session keyed by the local
+//! socket, with each datagram carrying its own absolute destination. Returned outbound bytes are
+//! wrapped back into IPv4/IPv6 TCP segments or UDP datagrams with correct checksums and written
+//! to the device. This is the same role a tun2socks/gVisor stack plays in sing-box.
 //!
 //! Wire construction and checksums use `smoltcp`'s `wire` module (no hand-rolled checksums), while
 //! connection state and scheduling are driven directly by Tokio. Both a real Linux TUN device and
 //! an in-memory device drive the same bridge via the `smoltcp::phy::Device` trait, so the entire
 //! data plane is testable without `CAP_NET_ADMIN`.
 //!
-//! Scope is honest: IPv4 TCP is fully relayed. IPv6 and UDP are explicitly reported (not faked)
-//! as unsupported by the packet dispatcher, so no caller mistakes a dropped packet for success.
+//! Scope is honest: TCP and UDP over both IPv4 and IPv6 are relayed; unsupported IP protocols are
+//! counted and dropped, never treated as success.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anovex_route::outbound::{Outbound, OutboundTarget};
+use anovex_common::addr::SocksAddr;
+use anovex_route::outbound::{Outbound, OutboundTarget, OutboundUdp};
 use smoltcp::phy::{ChecksumCapabilities, Device, RxToken, TxToken};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
-    TcpSeqNumber,
+    IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, Ipv6Address, Ipv6Packet, Ipv6Repr,
+    TcpControl, TcpPacket, TcpRepr, TcpSeqNumber, UdpPacket, UdpRepr,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -53,9 +56,9 @@ impl Default for TunBridgeConfig {
 /// A 4-tuple identifying one local TCP flow.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowKey {
-    pub src_ip: Ipv4Addr,
+    pub src_ip: IpAddr,
     pub src_port: u16,
-    pub dst_ip: Ipv4Addr,
+    pub dst_ip: IpAddr,
     pub dst_port: u16,
 }
 
@@ -87,9 +90,26 @@ pub struct TunStats {
     pub established: u64,
     pub payload_bytes_in: u64,
     pub payload_bytes_out: u64,
-    pub ipv6_dropped: u64,
+    pub udp_packets: u64,
+    pub udp_payload_bytes_in: u64,
+    pub udp_payload_bytes_out: u64,
+    pub ipv6_packets: u64,
     pub udp_dropped: u64,
     pub outbound_failures: u64,
+}
+
+/// A UDP "association" from one local socket. The remote address is carried per datagram, so a
+/// single session (and a single outbound association) serves all peers of that socket.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UdpFlowKey {
+    src_ip: IpAddr,
+    src_port: u16,
+}
+
+struct UdpFlow {
+    to_outbound: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    from_outbound: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    cancel: CancellationToken,
 }
 
 /// Drives a userspace TCP terminator over a TUN device and relays flows through `outbound`.
@@ -124,6 +144,7 @@ where
     /// plus outbound payload, then exits.
     pub async fn run(mut self, shutdown: CancellationToken) {
         let mut flows: HashMap<FlowKey, Flow> = HashMap::new();
+        let mut udp_flows: HashMap<UdpFlowKey, UdpFlow> = HashMap::new();
         let mut ticker = tokio::time::interval(self.config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // An initial ISN; real stacks randomize it. Deterministic here aids reproducible tests.
@@ -135,14 +156,20 @@ where
                 _ = ticker.tick() => {}
             }
 
-            self.drain_device(&mut flows, &mut isn);
+            self.drain_device(&mut flows, &mut udp_flows, &mut isn);
             self.pump_outbound(&mut flows);
-            self.cleanup(&mut flows);
+            self.pump_udp(&mut udp_flows);
+            self.cleanup(&mut flows, &mut udp_flows);
         }
     }
 
     /// Drain all packets currently available from the device (one per receive token).
-    fn drain_device(&mut self, flows: &mut HashMap<FlowKey, Flow>, isn: &mut i32) {
+    fn drain_device(
+        &mut self,
+        flows: &mut HashMap<FlowKey, Flow>,
+        udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+        isn: &mut i32,
+    ) {
         loop {
             let (rx, tx) = {
                 let ts = now();
@@ -151,14 +178,13 @@ where
                     None => break,
                 }
             };
-            let gateway = self.config.gateway;
             let window = self.config.window;
             let stats = &self.stats;
             let outbound = &self.outbound;
             rx.consume(|raw| {
                 let packet = raw.to_vec();
                 let responses =
-                    handle_packet(&packet, flows, isn, gateway, window, outbound, stats);
+                    handle_packet(&packet, flows, udp_flows, isn, window, outbound, stats);
                 tx.consume(responses.iter().map(|r| r.len()).sum(), |buf| {
                     let mut off = 0usize;
                     for r in &responses {
@@ -170,7 +196,7 @@ where
         }
     }
 
-    /// Pull payload arriving from outbound relays and emit IPv4/TCP data segments to the app.
+    /// Pull payload arriving from outbound relays and emit TCP segments to the app.
     fn pump_outbound(&mut self, flows: &mut HashMap<FlowKey, Flow>) {
         for (key, flow) in flows.iter_mut() {
             while let Ok(chunk) = flow.from_outbound.try_recv() {
@@ -178,8 +204,7 @@ where
                     continue;
                 }
                 self.stats.lock().unwrap().payload_bytes_out += chunk.len() as u64;
-                let seg = build_tcp_ipv4(
-                    self.config.gateway,
+                let seg = build_tcp_ip(
                     flow_key_dst(key),
                     key.src_ip,
                     key.dst_port,
@@ -205,17 +230,37 @@ where
         }
     }
 
-    fn cleanup(&mut self, flows: &mut HashMap<FlowKey, Flow>) {
+    /// Pull datagrams arriving from outbound UDP sessions and emit them to the local socket.
+    fn pump_udp(&mut self, udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>) {
+        for (key, flow) in udp_flows.iter_mut() {
+            while let Ok((remote, payload)) = flow.from_outbound.try_recv() {
+                if payload.is_empty() {
+                    continue;
+                }
+                self.stats.lock().unwrap().udp_payload_bytes_out += payload.len() as u64;
+                let seg = build_udp_ip(key.src_ip, key.src_port, remote, &payload);
+                self.write_raw(&seg);
+            }
+        }
+    }
+
+    fn cleanup(
+        &mut self,
+        flows: &mut HashMap<FlowKey, Flow>,
+        udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    ) {
         flows.retain(|_, f| f.phase != FlowPhase::Closing);
+        udp_flows.retain(|_, f| !f.cancel.is_cancelled());
     }
 }
 
 /// Parse one raw IP packet and produce response IP packets.
+#[allow(clippy::too_many_arguments)]
 fn handle_packet(
     raw: &[u8],
     flows: &mut HashMap<FlowKey, Flow>,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
-    gateway: Ipv4Addr,
     window: u16,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
@@ -223,22 +268,19 @@ fn handle_packet(
     if raw.is_empty() {
         return Vec::new();
     }
-    let version = raw[0] >> 4;
-    match version {
-        4 => handle_ipv4(raw, flows, isn, gateway, window, outbound, stats),
-        6 => {
-            stats.lock().unwrap().ipv6_dropped += 1;
-            Vec::new()
-        }
+    match raw[0] >> 4 {
+        4 => handle_ipv4(raw, flows, udp_flows, isn, window, outbound, stats),
+        6 => handle_ipv6(raw, flows, udp_flows, isn, window, outbound, stats),
         _ => Vec::new(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_ipv4(
     raw: &[u8],
     flows: &mut HashMap<FlowKey, Flow>,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
-    gateway: Ipv4Addr,
     window: u16,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
@@ -247,14 +289,91 @@ fn handle_ipv4(
         Ok(p) => p,
         Err(_) => return Vec::new(),
     };
-    if pkt.next_header() != IpProtocol::Tcp {
-        stats.lock().unwrap().udp_dropped += 1;
-        return Vec::new();
-    }
+    let src = IpAddr::V4(Ipv4Addr::from(pkt.src_addr()));
+    let dst = IpAddr::V4(Ipv4Addr::from(pkt.dst_addr()));
+    let proto = pkt.next_header();
     stats.lock().unwrap().ipv4_packets += 1;
-    let src = Ipv4Addr::from(pkt.src_addr());
-    let dst = Ipv4Addr::from(pkt.dst_addr());
-    let tcp_payload = pkt.payload();
+    dispatch_transport(
+        pkt.payload(),
+        proto,
+        src,
+        dst,
+        flows,
+        udp_flows,
+        isn,
+        window,
+        outbound,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ipv6(
+    raw: &[u8],
+    flows: &mut HashMap<FlowKey, Flow>,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    isn: &mut i32,
+    window: u16,
+    outbound: &Arc<dyn Outbound>,
+    stats: &std::sync::Mutex<TunStats>,
+) -> Vec<Vec<u8>> {
+    let pkt = match Ipv6Packet::new_checked(raw) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let src = IpAddr::V6(Ipv6Addr::from(pkt.src_addr()));
+    let dst = IpAddr::V6(Ipv6Addr::from(pkt.dst_addr()));
+    let proto = pkt.next_header();
+    stats.lock().unwrap().ipv6_packets += 1;
+    dispatch_transport(
+        pkt.payload(),
+        proto,
+        src,
+        dst,
+        flows,
+        udp_flows,
+        isn,
+        window,
+        outbound,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_transport(
+    payload: &[u8],
+    proto: IpProtocol,
+    src: IpAddr,
+    dst: IpAddr,
+    flows: &mut HashMap<FlowKey, Flow>,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    isn: &mut i32,
+    window: u16,
+    outbound: &Arc<dyn Outbound>,
+    stats: &std::sync::Mutex<TunStats>,
+) -> Vec<Vec<u8>> {
+    match proto {
+        IpProtocol::Tcp => handle_tcp(payload, src, dst, flows, isn, window, outbound, stats),
+        IpProtocol::Udp => handle_udp(payload, src, dst, udp_flows, outbound, stats),
+        _ => {
+            stats.lock().unwrap().udp_dropped += 1;
+            Vec::new()
+        }
+    }
+}
+
+/// Handle one TCP segment (the transport payload already stripped of its IP header).
+#[allow(clippy::too_many_arguments)]
+fn handle_tcp(
+    tcp_payload: &[u8],
+    src: IpAddr,
+    dst: IpAddr,
+    flows: &mut HashMap<FlowKey, Flow>,
+    isn: &mut i32,
+    window: u16,
+    outbound: &Arc<dyn Outbound>,
+    stats: &std::sync::Mutex<TunStats>,
+) -> Vec<Vec<u8>> {
     let tcp = match TcpPacket::new_checked(tcp_payload) {
         Ok(t) => t,
         Err(_) => return Vec::new(),
@@ -283,7 +402,6 @@ fn handle_ipv4(
             TcpSeqNumber(tcp.seq_number().0),
             isn,
             flows,
-            gateway,
             window,
             outbound,
             stats,
@@ -291,8 +409,7 @@ fn handle_ipv4(
     }
 
     let Some(flow) = flows.get_mut(&key) else {
-        return vec![build_tcp_ipv4(
-            gateway,
+        return vec![build_tcp_ip(
             dst,
             src,
             dst_port,
@@ -322,8 +439,7 @@ fn handle_ipv4(
         stats.lock().unwrap().payload_bytes_in += data_len as u64;
         let _ = flow.to_outbound.try_send(data);
         flow.ack = TcpSeqNumber(flow.ack.0.wrapping_add(data_len as i32));
-        responses.push(build_tcp_ipv4(
-            gateway,
+        responses.push(build_tcp_ip(
             dst,
             src,
             dst_port,
@@ -339,8 +455,7 @@ fn handle_ipv4(
     if fin {
         flow.phase = FlowPhase::Closing;
         flow.ack = TcpSeqNumber(flow.ack.0.wrapping_add(1));
-        responses.push(build_tcp_ipv4(
-            gateway,
+        responses.push(build_tcp_ip(
             dst,
             src,
             dst_port,
@@ -359,14 +474,13 @@ fn handle_ipv4(
 #[allow(clippy::too_many_arguments)]
 fn on_syn(
     key: FlowKey,
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
+    src: IpAddr,
+    dst: IpAddr,
     src_port: u16,
     dst_port: u16,
     client_seq: TcpSeqNumber,
     isn: &mut i32,
     flows: &mut HashMap<FlowKey, Flow>,
-    gateway: Ipv4Addr,
     window: u16,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
@@ -379,7 +493,7 @@ fn on_syn(
     let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>(64);
     let (from_tx, from_rx) = mpsc::channel::<Vec<u8>>(64);
     let cancel = CancellationToken::new();
-    let target = OutboundTarget::socket(SocketAddr::new(IpAddr::V4(dst), dst_port));
+    let target = OutboundTarget::socket(SocketAddr::new(dst, dst_port));
     let child = cancel.child_token();
     let ob = outbound.clone();
     tokio::spawn(async move {
@@ -398,8 +512,7 @@ fn on_syn(
         },
     );
 
-    vec![build_tcp_ipv4(
-        gateway,
+    vec![build_tcp_ip(
         dst,
         src,
         dst_port,
@@ -412,8 +525,192 @@ fn on_syn(
     )]
 }
 
-fn flow_key_dst(key: &FlowKey) -> Ipv4Addr {
+fn flow_key_dst(key: &FlowKey) -> IpAddr {
     key.dst_ip
+}
+
+/// Parse one IPv4/UDP datagram and hand it to the per-local-socket outbound session. UDP has no
+/// handshake, so no response packet is produced here; replies arrive asynchronously via
+/// `pump_udp`.
+fn handle_udp(
+    payload: &[u8],
+    src: IpAddr,
+    dst: IpAddr,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    outbound: &Arc<dyn Outbound>,
+    stats: &std::sync::Mutex<TunStats>,
+) -> Vec<Vec<u8>> {
+    let udp = match UdpPacket::new_checked(payload) {
+        Ok(u) => u,
+        Err(_) => return Vec::new(),
+    };
+    let src_port = udp.src_port();
+    let dst_port = udp.dst_port();
+    if src_port == 0 || dst_port == 0 {
+        return Vec::new();
+    }
+    let data = udp.payload();
+    {
+        let mut s = stats.lock().unwrap();
+        s.udp_packets += 1;
+        s.udp_payload_bytes_in += data.len() as u64;
+    }
+
+    let key = UdpFlowKey {
+        src_ip: src,
+        src_port,
+    };
+    if !udp_flows.contains_key(&key) {
+        let (to_tx, to_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+        let (from_tx, from_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+        let cancel = CancellationToken::new();
+        let child = cancel.child_token();
+        let ob = Arc::clone(outbound);
+        tokio::spawn(async move {
+            udp_relay_task(ob, to_rx, from_tx, child).await;
+        });
+        udp_flows.insert(
+            key.clone(),
+            UdpFlow {
+                to_outbound: to_tx,
+                from_outbound: from_rx,
+                cancel,
+            },
+        );
+    }
+
+    let target = SocketAddr::new(dst, dst_port);
+    let sent = match udp_flows.get(&key) {
+        Some(flow) => flow.to_outbound.try_send((target, data.to_vec())).is_ok(),
+        None => false,
+    };
+    if !sent {
+        // The relay task is gone (outbound refused/finished) — drop the association so the next
+        // datagram recreates it instead of being silently blackholed forever.
+        if let Some(flow) = udp_flows.remove(&key) {
+            flow.cancel.cancel();
+        }
+    }
+    Vec::new()
+}
+
+/// Relay task for one local UDP socket: forwards datagrams to the outbound session and returns
+/// replies with their original remote address.
+async fn udp_relay_task(
+    outbound: Arc<dyn Outbound>,
+    mut to_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    from_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    cancel: CancellationToken,
+) {
+    let session: Box<dyn OutboundUdp> = match outbound.connect_udp_session().await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(error = %e, "tun2socks outbound UDP session failed");
+            return;
+        }
+    };
+    let mut buf = vec![0u8; 65_535];
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            maybe = to_rx.recv() => {
+                match maybe {
+                    Some((dst, data)) => {
+                        let target = SocksAddr::new_ip(dst.ip(), dst.port());
+                        if session.send_to(&data, &target).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            result = session.recv_from(&mut buf) => {
+                match result {
+                    Ok((n, from)) => {
+                        let remote = match from {
+                            SocksAddr::Ip(ip, port) => SocketAddr::new(ip, port),
+                            SocksAddr::Domain(_, port) => {
+                                // A domain source cannot be written into an IP header; the
+                                // association is still usable for socket-style targets.
+                                tracing::debug!(port, "tun2socks dropping UDP reply with domain source");
+                                continue;
+                            }
+                        };
+                        if from_tx.send((remote, buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Build one complete UDP/IP datagram (IPv4 or IPv6) with valid checksums. `remote` is the
+/// original peer and `local_ip`/`local_port` is the local socket the reply is addressed to.
+fn build_udp_ip(local_ip: IpAddr, local_port: u16, remote: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let caps = ChecksumCapabilities::default();
+    let udp_repr = UdpRepr {
+        src_port: remote.port(),
+        dst_port: local_port,
+    };
+    let udp_len = udp_repr.header_len() + payload.len();
+    match (remote.ip(), local_ip) {
+        (IpAddr::V4(remote_v4), IpAddr::V4(local_v4)) => {
+            let ip_repr = Ipv4Repr {
+                src_addr: Ipv4Address::from(remote_v4),
+                dst_addr: Ipv4Address::from(local_v4),
+                next_header: IpProtocol::Udp,
+                payload_len: udp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + udp_len];
+            {
+                let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
+                ip_repr.emit(&mut ip_pkt, &caps);
+            }
+            {
+                let mut udp_pkt = UdpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
+                udp_repr.emit(
+                    &mut udp_pkt,
+                    &IpAddress::Ipv4(Ipv4Address::from(remote_v4)),
+                    &IpAddress::Ipv4(Ipv4Address::from(local_v4)),
+                    payload.len(),
+                    |p| p.copy_from_slice(payload),
+                    &caps,
+                );
+            }
+            buf
+        }
+        (IpAddr::V6(remote_v6), IpAddr::V6(local_v6)) => {
+            let ip_repr = Ipv6Repr {
+                src_addr: Ipv6Address::from(remote_v6),
+                dst_addr: Ipv6Address::from(local_v6),
+                next_header: IpProtocol::Udp,
+                payload_len: udp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + udp_len];
+            {
+                let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
+                ip_repr.emit(&mut ip_pkt);
+            }
+            {
+                let mut udp_pkt = UdpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
+                udp_repr.emit(
+                    &mut udp_pkt,
+                    &IpAddress::Ipv6(Ipv6Address::from(remote_v6)),
+                    &IpAddress::Ipv6(Ipv6Address::from(local_v6)),
+                    payload.len(),
+                    |p| p.copy_from_slice(payload),
+                    &caps,
+                );
+            }
+            buf
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Relay task: establishes the outbound connection and pipes bytes in both directions.
@@ -461,14 +758,14 @@ async fn relay_task(
     }
 }
 
-/// Build one complete IPv4 + TCP packet with valid checksums.
+/// Build one complete TCP/IP packet (IPv4 or IPv6) with valid checksums. `remote` is the peer and
+/// `local` the local application address the reply is addressed to.
 #[allow(clippy::too_many_arguments)]
-fn build_tcp_ipv4(
-    gateway: Ipv4Addr,
-    dst: Ipv4Addr,
-    src: Ipv4Addr,
-    dport: u16,
-    sport: u16,
+fn build_tcp_ip(
+    remote: IpAddr,
+    local: IpAddr,
+    remote_port: u16,
+    local_port: u16,
     control: TcpControl,
     seq: TcpSeqNumber,
     ack: Option<TcpSeqNumber>,
@@ -477,8 +774,8 @@ fn build_tcp_ipv4(
 ) -> Vec<u8> {
     let caps = ChecksumCapabilities::default();
     let tcp_repr = TcpRepr {
-        src_port: dport,
-        dst_port: sport,
+        src_port: remote_port,
+        dst_port: local_port,
         control,
         seq_number: seq,
         ack_number: ack,
@@ -490,31 +787,57 @@ fn build_tcp_ipv4(
         payload,
     };
     let tcp_len = tcp_repr.buffer_len();
-    // We send from the stack address (dst as seen by app) to the app source.
-    let ip_repr = Ipv4Repr {
-        src_addr: Ipv4Address::from(dst),
-        dst_addr: Ipv4Address::from(src),
-        next_header: IpProtocol::Tcp,
-        payload_len: tcp_len,
-        hop_limit: 64,
-    };
-    let total = ip_repr.buffer_len() + tcp_len;
-    let mut buf = vec![0u8; total];
-    {
-        let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
-        ip_repr.emit(&mut ip_pkt, &caps);
+    match (remote, local) {
+        (IpAddr::V4(remote_v4), IpAddr::V4(local_v4)) => {
+            let ip_repr = Ipv4Repr {
+                src_addr: Ipv4Address::from(remote_v4),
+                dst_addr: Ipv4Address::from(local_v4),
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_len];
+            {
+                let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
+                ip_repr.emit(&mut ip_pkt, &caps);
+            }
+            {
+                let mut tcp_pkt = TcpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
+                tcp_repr.emit(
+                    &mut tcp_pkt,
+                    &IpAddress::Ipv4(Ipv4Address::from(remote_v4)),
+                    &IpAddress::Ipv4(Ipv4Address::from(local_v4)),
+                    &caps,
+                );
+            }
+            buf
+        }
+        (IpAddr::V6(remote_v6), IpAddr::V6(local_v6)) => {
+            let ip_repr = Ipv6Repr {
+                src_addr: Ipv6Address::from(remote_v6),
+                dst_addr: Ipv6Address::from(local_v6),
+                next_header: IpProtocol::Tcp,
+                payload_len: tcp_len,
+                hop_limit: 64,
+            };
+            let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_len];
+            {
+                let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
+                ip_repr.emit(&mut ip_pkt);
+            }
+            {
+                let mut tcp_pkt = TcpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
+                tcp_repr.emit(
+                    &mut tcp_pkt,
+                    &IpAddress::Ipv6(Ipv6Address::from(remote_v6)),
+                    &IpAddress::Ipv6(Ipv6Address::from(local_v6)),
+                    &caps,
+                );
+            }
+            buf
+        }
+        _ => Vec::new(),
     }
-    {
-        let mut tcp_pkt = TcpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
-        tcp_repr.emit(
-            &mut tcp_pkt,
-            &IpAddress::Ipv4(Ipv4Address::from(dst)),
-            &IpAddress::Ipv4(Ipv4Address::from(src)),
-            &caps,
-        );
-    }
-    let _ = gateway;
-    buf
 }
 
 fn now() -> SmolInstant {
@@ -530,10 +853,9 @@ mod tests {
 
     #[test]
     fn syn_ack_packet_is_valid() {
-        let pkt = build_tcp_ipv4(
-            Ipv4Addr::new(10, 0, 0, 1),
-            Ipv4Addr::new(93, 184, 216, 34),
-            Ipv4Addr::new(10, 0, 0, 2),
+        let pkt = build_tcp_ip(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             443,
             50000,
             TcpControl::Syn,
@@ -563,10 +885,9 @@ mod tests {
     #[test]
     fn data_packet_carries_payload() {
         let payload = b"hello";
-        let pkt = build_tcp_ipv4(
-            Ipv4Addr::new(10, 0, 0, 1),
-            Ipv4Addr::new(1, 1, 1, 1),
-            Ipv4Addr::new(10, 0, 0, 2),
+        let pkt = build_tcp_ip(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             80,
             12345,
             TcpControl::Psh,
@@ -579,6 +900,51 @@ mod tests {
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
         assert_eq!(tcp.payload(), payload);
         assert_eq!(tcp.seq_number(), TcpSeqNumber(100));
+    }
+
+    #[test]
+    fn ipv6_tcp_packet_is_valid() {
+        let remote = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x34);
+        let local = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let pkt = build_tcp_ip(
+            IpAddr::V6(remote),
+            IpAddr::V6(local),
+            443,
+            50000,
+            TcpControl::Syn,
+            TcpSeqNumber(0x1000),
+            Some(TcpSeqNumber(42)),
+            65535,
+            b"",
+        );
+        let ip = Ipv6Packet::new_checked(&pkt).expect("valid ipv6");
+        assert_eq!(ip.next_header(), IpProtocol::Tcp);
+        assert_eq!(Ipv6Addr::from(ip.src_addr()), remote);
+        assert_eq!(Ipv6Addr::from(ip.dst_addr()), local);
+        let tcp = TcpPacket::new_checked(ip.payload()).expect("valid tcp");
+        assert!(tcp.verify_checksum(
+            &IpAddress::Ipv6(ip.src_addr()),
+            &IpAddress::Ipv6(ip.dst_addr())
+        ));
+        assert!(tcp.syn() && tcp.ack());
+    }
+
+    #[test]
+    fn ipv4_udp_packet_is_valid() {
+        let local = Ipv4Addr::new(10, 0, 0, 2);
+        let remote = SocketAddr::from(([8, 8, 8, 8], 53));
+        let pkt = build_udp_ip(IpAddr::V4(local), 53000, remote, b"dns");
+        let ip = Ipv4Packet::new_checked(&pkt).expect("valid ipv4");
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        assert_eq!(Ipv4Addr::from(ip.src_addr()), Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(Ipv4Addr::from(ip.dst_addr()), local);
+        let udp = UdpPacket::new_checked(ip.payload()).expect("valid udp");
+        assert!(udp.verify_checksum(
+            &IpAddress::Ipv4(ip.src_addr()),
+            &IpAddress::Ipv4(ip.dst_addr())
+        ));
+        assert_eq!((udp.src_port(), udp.dst_port()), (53, 53000));
+        assert_eq!(udp.payload(), b"dns");
     }
 
     #[test]

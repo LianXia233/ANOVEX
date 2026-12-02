@@ -336,3 +336,189 @@ impl Outbound for LoadBalanceGroup {
 pub fn chain_depth_ok(depth: usize) -> bool {
     depth < MAX_CHAIN_DEPTH
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockOutbound {
+        tag: String,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Outbound for MockOutbound {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        fn kind(&self) -> OutboundKind {
+            OutboundKind::Proxy
+        }
+
+        async fn connect(
+            &self,
+            _target: &OutboundTarget,
+        ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
+            self.log.lock().unwrap().push(self.tag.clone());
+            let (client, _server) = tokio::io::duplex(64);
+            Ok(Box::new(client))
+        }
+    }
+
+    fn registry(log: Arc<std::sync::Mutex<Vec<String>>>, tags: &[&str]) -> OutboundRegistry {
+        let mut map: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+        for tag in tags {
+            map.insert(
+                (*tag).to_string(),
+                Arc::new(MockOutbound {
+                    tag: (*tag).to_string(),
+                    log: Arc::clone(&log),
+                }),
+            );
+        }
+        Arc::new(RwLock::new(map))
+    }
+
+    fn target() -> OutboundTarget {
+        OutboundTarget::socket("127.0.0.1:80".parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn loadbalance_rotates_members_in_order() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = registry(Arc::clone(&log), &["a", "b"]);
+        let group = LoadBalanceGroup::new("lb", reg, vec!["a".into(), "b".into()]);
+        for _ in 0..4 {
+            group.connect(&target()).await.unwrap();
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["a", "b", "a", "b"],
+            "loadbalance must round-robin"
+        );
+    }
+
+    #[tokio::test]
+    async fn selector_switches_and_rejects_unknown_members() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = registry(Arc::clone(&log), &["a", "b"]);
+        let group = SelectorGroup::new("sel", reg, vec!["a".into(), "b".into()], "a");
+
+        group.connect(&target()).await.unwrap();
+        group.select("b").unwrap();
+        group.connect(&target()).await.unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["a", "b"]);
+        assert_eq!(group.selected(), "b");
+
+        assert!(group.select("missing").is_err());
+        assert_eq!(group.selected(), "b", "failed select must not change state");
+        let info = group.group_info().unwrap();
+        assert_eq!(info.kind, "select");
+        assert!(info.selectable);
+        assert_eq!(info.current, "b");
+    }
+}
+
+#[cfg(test)]
+mod urltest_tests {
+    use super::*;
+    use anovex_probe::{Check, ProbeConfig, Target};
+
+    struct ProbeMock {
+        tag: String,
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Outbound for ProbeMock {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+
+        fn kind(&self) -> OutboundKind {
+            OutboundKind::Proxy
+        }
+
+        async fn connect(
+            &self,
+            _target: &OutboundTarget,
+        ) -> Result<Box<dyn crate::outbound::OutboundStream>, OutboundError> {
+            self.log.lock().unwrap().push(self.tag.clone());
+            let (client, _server) = tokio::io::duplex(64);
+            Ok(Box::new(client))
+        }
+    }
+
+    #[tokio::test]
+    async fn urltest_switches_to_the_healthy_member() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = listener.local_addr().unwrap().port();
+        let keepalive = tokio::spawn(async move {
+            loop {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        // Bind then drop to obtain a port that is guaranteed closed.
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = {
+            let mut map: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+            for tag in ["good", "dead"] {
+                map.insert(
+                    tag.to_string(),
+                    Arc::new(ProbeMock {
+                        tag: tag.to_string(),
+                        log: Arc::clone(&log),
+                    }),
+                );
+            }
+            Arc::new(RwLock::new(map))
+        };
+
+        let probe = ProbeEngine::new(ProbeConfig {
+            timeout: std::time::Duration::from_millis(300),
+            ..Default::default()
+        })
+        .unwrap();
+        let group = UrlTestGroup::new(
+            "ut",
+            Arc::clone(&reg),
+            vec!["good".into(), "dead".into()],
+            probe,
+            0.0,
+        );
+        group.set_target(
+            "good",
+            ProbeRequest::new(Target::Ip(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )))
+            .port(good_port)
+            .with_checks(vec![Check::Tcp])
+            .timeout(std::time::Duration::from_millis(300)),
+        );
+        group.set_target(
+            "dead",
+            ProbeRequest::new(Target::Ip(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )))
+            .port(dead_port)
+            .with_checks(vec![Check::Tcp])
+            .timeout(std::time::Duration::from_millis(300)),
+        );
+
+        assert_eq!(group.refresh().await.as_deref(), Some("good"));
+        assert_eq!(group.current().as_deref(), Some("good"));
+        let info = group.group_info().unwrap();
+        assert_eq!(info.kind, "url-test");
+        assert!(!info.selectable);
+
+        keepalive.abort();
+    }
+}

@@ -2,6 +2,10 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- 跨平台构建：`anovex-platform` TUN/`geteuid` 与 `anovex-probe` ICMP 按 `cfg(target_os="linux")` 隔离，非 Linux 返回显式 `Unsupported`；CI 新增 `windows-portability`（windows-latest clippy `-D warnings`）。
+- TUN userspace 栈补齐 UDP 与 IPv6：IPv4/IPv6 TCP 终止 + 每本地 socket 一条 `OutboundUdp` session（逐包绝对目标、UdpRepr 校验和封装）；smoltcp 开 `proto-ipv6`；新增 IPv6 TCP/UDP e2e 与 UDP 打包单测。
+- WireGuard 改为标准 WireGuard 线格式：BLAKE2s-256 / HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）、MAC2/cookie reply 消费、零 psk2 语义；新增独立 Python 实现生成的字节级握手向量（initiation/response/chain key/transport keys 全匹配），消除“与原生 WireGuard 不互通”限制。
+- 测试补强：direct 入站 override_address runtime e2e；HTTP CONNECT 出站（mock 代理）runtime e2e；selector 切换/非法成员、loadbalance 轮询、urltest 健康成员选择单测；修复 Windows TOML 路径转义导致的 geo/cache_file 测试失败。
 - 探针 HTTP 吞吐测量（PROBE-003）：`Check::Throughput` + `ProbeRequest::throughput(download, upload)`；GET body 读取耗时与独立连接 POST payload 写入耗时分别换算 bytes/sec，`StageTimings.transfer_ms`、`ProbeReport.download_bps/upload_bps`；真本地 HTTP server（大 body 下载 + POST 上传）e2e（2 项）。
 - 性能基准（criterion）：`anovex-dns/benches/dns_cache.rs`（插入/热查/乐观过期/LRU 压力/disable_expire）、`anovex-match/benches/rule_match.rs`（大域名集/正则/规则集匹配）、`anovex-probe/benches/probe_sched.rs`（报告聚合 P50/P95/丢包/抖动 + 调度辅助）；`harness=false` 声明，`cargo bench` 实测输出纳秒/微秒级数据。
 - 架构文档：`docs/ARCHITECTURE.md`（Mermaid 模块分层/连接数据流/DNS detour 流/出站协议矩阵/客观受限项/基准命令）；README 与 FEATURE_MATRIX 同步（hysteria v1 上游已移除）。

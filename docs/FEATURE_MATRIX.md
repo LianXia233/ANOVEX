@@ -10,6 +10,7 @@
 | 配置解析/校验 | option/*, common/json | crates/anovex-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
 | 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`ANOVEX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
 | 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff + recovery reload) | 部分 | ReloadConfig 恢复动作真实读取/校验/差异/软应用；需重启的变更诚实报错 |
+| 跨平台构建 | — | `cfg(target_os = "linux")` 隔离（TUN/接管/ICMP）/`proc` | IMPLEMENTED | TESTED（Linux CI + Windows `cargo clippy --all-targets -D warnings`；Windows 本地 `cargo test --workspace -j 2`（286 项）） | N/A | 非 Linux 运行时返回明确 `Unsupported`，不静默降级 |
 | 规则集 inline/local/remote | option/rule_set + rule/rule_set | anovex-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline/remote 缓存) | 完整 | 启动时经 RuleSetLoader 装配进 RuleSetTable |
 | 规则集 binary(SRS) | rule/rule_set/binary format | anovex-match/srs.rs | IMPLEMENTED | TESTED（真 SRS 字节 + 路由 e2e） | 完整 | sing-box SRS：magic+zlib+varbin；domain succinct trie/IPSet/port/string items。sing-box 权威源码（`constant/rule.go`）仅定义 source/binary，无 MRS 格式（早期文档误记已撤销） |
 
@@ -35,22 +36,22 @@
 | DNS 规则路由 | dns/router | router.rs | IMPLEMENTED | TESTED | 首条匹配 |
 | DNS 故障切换/健康 | dns/router + 自研 | engine.rs | IMPLEMENTED | TESTED | 3 次失败 5s 冷却 |
 | 内置 DNS 服务端 | dns/server + dns/doh | server.rs, doh.rs | IMPLEMENTED | TESTED（UDP/TCP/DoT/DoH） |
-| DNS 接管（系统 DNS/防火墙） | daemon/platform | — | PLANNED | — | anovex-platform |
+| DNS 接管（系统 DNS/防火墙） | daemon/platform | anovex-platform/dns_takeover.rs | IMPLEMENTED | TESTED（事务式 preflight→备份→应用→回读验证→回滚 + simulate；非 root 环境验证权限路径） | Linux-only；nftables/iptables 规则生成；`anovex takeover --simulate/--rollback` |
 
 ## 协议
 
 见 `docs/PROTOCOL_MATRIX.md`。
 
-| 功能 | 参考 | Rust 位置 | 实现 | 测试 |
-|---|---|---|---|---|
+| 功能 | 参考 | Rust 位置 | 实现 | 测试 | 兼容 | 备注 |
+|---|---|---|---|---|---|---|
 | SOCKS5 入站（CONNECT + UDP ASSOCIATE） | protocol/socks | anovex-protocol/inbound/socks.rs | IMPLEMENTED | TESTED（e2e 隧道 + 链路） |
 | HTTP 入站（CONNECT + absolute-form） | protocol/http | anovex-protocol/inbound/http.rs | IMPLEMENTED | TESTED（e2e） |
 | mixed 入站（首字节分流） | protocol/mixed | anovex-protocol/inbound/mixed.rs | IMPLEMENTED | TESTED（e2e 双协议） |
-| direct 入站（固定目标转发） | protocol/direct | anovex-protocol/inbound/direct.rs | IMPLEMENTED | 未集成测试 |
+| direct 入站（固定目标转发） | protocol/direct | anovex-protocol/inbound/direct.rs | IMPLEMENTED | TESTED（runtime e2e：override_address/override_port 转发到真实 origin） |
 | direct 出站（TCP/UDP） | outbound/direct | anovex-protocol/outbound.rs | IMPLEMENTED | TESTED |
 | block 出站 | outbound/block | anovex-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
 | SOCKS5 出站 | outbound/socks | anovex-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
-| HTTP CONNECT 出站 | outbound/http | anovex-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
+| HTTP CONNECT 出站 | outbound/http | anovex-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（runtime e2e：SOCKS→HTTP CONNECT 代理→origin，含 Basic 鉴权字段） |
 | shadowsocks（AEAD） | protocol/shadow.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
 | trojan（TLS） | protocol/trojan.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
 | vless（TLS，vision 显式拒绝） | protocol/vless.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
@@ -69,7 +70,7 @@
 | shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
 | ssh（出站） | protocol/ssh | anovex-protocol/ssh.rs | IMPLEMENTED | TESTED（真 SSH server + SOCKS→ssh-out→direct-tcpip→origin e2e） | russh 0.65；password/private-key 认证、host key 固定、client_version；direct-tcpip channel 复用；UDP 显式不支持（对齐 sing-box） |
 | tor（出站） | outbound/tor | anovex-protocol/tor.rs | IMPLEMENTED | TESTED（mock Tor SocksPort：.onion 域名逐字透传 + TCP 桥接 + UDP 显式拒绝） | sing-box outbound/tor 语义：SOCKS5 到 Tor SocksPort（默认 9050），域名不在本地解析、交 Tor 端到端处理；executable_path/torrc 等字段配置对齐，进程监管交外部 supervisor |
-| wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（7 单测：X25519/HKDF/Noise_IKpsk2 握手密钥一致/data seal-open/篡改检测/端到端 mock peer 握手+回环 + runtime 装配 e2e） | 纯 Rust X25519(RFC7748)+HKDF-SHA256+HMAC；Noise_IKpsk2 完整状态机（es/ss/ee/se DH + psk2 + 加密 static/timestamp + HMAC tag）；ChaCha20-Poly1305 传输加密 + counter；UDP 显式不支持；哈希用 SHA-256 而非标准 BLAKE2s，与原生 WireGuard 服务端不互通（诚实限制） |
+| wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（含独立实现生成的字节级握手向量：initiation/response/chain key/transport keys 全匹配；另有完整握手回环与 runtime 装配 e2e） | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）与 MAC2/cookie reply 消费、零 psk2 语义；纯 Rust X25519 + ChaCha20-Poly1305 传输；与原生 peer 不互通的限制已消除；UDP 出站语义仍为单流隧道（sing-box 已移除 wireguard outbound） |
 | REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | IMPLEMENTED | TESTED（utls 5 + reality 5 单测 + runtime 装配 e2e） | 手写 TLS1.3 ClientHello（Chrome/Firefox/Safari 三套不同 cipher/扩展顺序 + GREASE + SNI/ALPN/padding，真实 x25519 key_share）；REALITY build_auth_session_id/verify_server_hello/derive_auth_key（HMAC-SHA256 常量时间校验）+ 客户端握手→ServerHello 验签→TLS1.3 密钥调度→RealityStream 桥接；认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通（诚实限制） |
 
 ## 路由/代理组
@@ -80,19 +81,19 @@
 | 进程/用户匹配（Linux /proc） | route/rule + platform/process | anovex-platform/src/process.rs | IMPLEMENTED | TESTED（真实 /proc 反查 + user_id 规则 e2e） | find_process 开关；socket inode→pid→comm/exe/uid；TCP/UDP 路由注入；接口/网络类型匹配仍 PLANNED |
 | GeoIP/GeoSite (legacy .dat) | route/geoip,geosite | anovex-match/geo.rs | IMPLEMENTED | TESTED（真 protobuf .dat + 路由 e2e） | v2ray protobuf wire 解析 → IpMatcher/DomainMatcher；本地 path；geoip/geosite/source_geoip 规则字段 |
 | 路由引擎（rule→outbound + 默认出站） | route/router | anovex-route/router.rs | IMPLEMENTED | TESTED（e2e） |
-| selector（手动切换） | outbound/selector | anovex-route/group.rs | IMPLEMENTED | 单元级 |
-| urltest（延迟选路） | outbound/urltest | anovex-route/group.rs | IMPLEMENTED（按端点延迟） | 未测试切换行为 |
-| loadbalance（轮询） | outbound/loadbalance | anovex-route/group.rs | IMPLEMENTED | 未测试 |
+| selector（手动切换） | outbound/selector | anovex-route/group.rs | IMPLEMENTED | TESTED（单测：切换生效、非法成员拒绝、group_info） |
+| urltest（延迟选路） | outbound/urltest | anovex-route/group.rs | IMPLEMENTED（按端点延迟） | TESTED（单测：健康成员被选中、失败成员被跳过、group_info；through-tunnel 延迟仍为 DEBT） |
+| loadbalance（轮询） | outbound/loadbalance | anovex-route/group.rs | IMPLEMENTED | TESTED（单测：成员按序轮询） |
 | fallback | outbound/fallback | anovex-route/group.rs（复用 selector） | IMPLEMENTED（仅手动） | — |
 
 ## 探针 / 恢复 / 平台 / API
 
-| 功能 | 参考 | 实现 |
-|---|---|---|
+| 功能 | 参考 | 实现 | 测试 | 备注 |
+|---|---|---|---|---|
 | 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
 | Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
 | 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）需内核路由/TUN 写权限，特权环境可用 |
-| TUN 数据面（tun2socks） | inbound/tun | anovex-platform/tun.rs + anovex-protocol/tun.rs + inbound/tun.rs | IMPLEMENTED | TESTED（MemoryTunDevice 真 IPv4/TCP SYN→SYN-ACK→ACK→payload 握手与出站桥接 e2e + checksum 单测） | LinuxTunDevice（/dev/net/tun + TUNSETIFF，需 CAP_NET_ADMIN）+ MemoryTunDevice（内存，可测）；gVisor-lite  userspace TCP 终止器：解析 IPv4/TCP、完成本地握手、payload 经 Outbound 转发、回包封装为合法 IPv4/TCP（smoltcp wire 校验和）；IPv6/UDP 显式拒绝；真内核 TUN 需特权环境 |
+| TUN 数据面（tun2socks） | inbound/tun | anovex-platform/tun.rs + anovex-protocol/tun.rs + inbound/tun.rs | IMPLEMENTED | TESTED（MemoryTunDevice 真 IPv4/IPv6 TCP SYN→SYN-ACK→ACK→payload 握手 + IPv4/IPv6 UDP 数据报往返 + 出站桥接 e2e + checksum 单测） | LinuxTunDevice（/dev/net/tun + TUNSETIFF，需 CAP_NET_ADMIN）+ MemoryTunDevice（内存，可测）；gVisor-lite userspace 终止器：TCP 本地握手、UDP 按本地 socket 建 OutboundUdp session（每包带绝对目标）、回包封装为合法 IPv4/IPv6 TCP/UDP（smoltcp wire 校验和）；非 Linux 编译为显式 Unsupported；真内核 TUN 需特权环境 |
 | DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |

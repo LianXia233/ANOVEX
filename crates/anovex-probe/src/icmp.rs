@@ -3,12 +3,20 @@
 //! Raw sockets are attempted first only when permitted; otherwise the datagram interface is
 //! used, which requires `net.ipv4.ping_group_range` to include the current gid.
 
+#[cfg(target_os = "linux")]
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
+#[cfg(target_os = "linux")]
 use tokio::io::Interest;
 
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +25,18 @@ pub struct IcmpOutcome {
     pub ttl: Option<u8>,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub async fn ping(
+    _target: IpAddr,
+    _timeout: Duration,
+    _seq: u16,
+) -> Result<IcmpOutcome, crate::ProbeError> {
+    Err(crate::ProbeError::Icmp(
+        "ICMP probing is only supported on Linux".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 pub async fn ping(
     target: IpAddr,
     timeout: Duration,
@@ -79,6 +99,7 @@ pub async fn ping(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
     let fd = socket.as_raw_fd();
@@ -90,6 +111,7 @@ fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn echo_request(seq: u16) -> Vec<u8> {
     let mut packet = Vec::with_capacity(16);
     packet.push(8u8); // echo request
@@ -100,6 +122,7 @@ fn echo_request(seq: u16) -> Vec<u8> {
     packet
 }
 
+#[cfg(target_os = "linux")]
 fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
     match target {
         IpAddr::V4(_) => packet.len() >= 20 && packet[0] == 0 && packet[9] == 1,
@@ -107,6 +130,7 @@ fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
     match target {
         IpAddr::V4(_) if packet.len() >= 20 => Some(packet[8]),
@@ -115,6 +139,7 @@ fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn icmp_error_hint(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::PermissionDenied => {

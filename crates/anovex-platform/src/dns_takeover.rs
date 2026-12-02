@@ -85,6 +85,8 @@ pub enum PlatformError {
     Command(String),
     #[error("verification failed: {0}")]
     Verify(String),
+    #[error("unsupported platform: {0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone)]
@@ -204,27 +206,36 @@ impl DnsTakeover {
     }
 
     pub fn preflight(&self) -> Result<FirewallBackend, PlatformError> {
-        if !self.config.simulate {
-            let euid = unsafe { libc::geteuid() };
-            if euid != 0 {
-                return Err(PlatformError::Permission(euid));
-            }
-        }
-        let backend = self.detect_backend().ok_or(PlatformError::NoBackend)?;
-        let current = std::fs::read_to_string(&self.config.resolv_conf).unwrap_or_default();
-        if current.contains(MARKER) {
-            return Err(PlatformError::AlreadyActive);
-        }
-        if let Some(line) = current
-            .lines()
-            .find(|l| l.trim_start().starts_with("nameserver"))
+        #[cfg(not(target_os = "linux"))]
         {
-            let server = line.trim_start().trim_start_matches("nameserver").trim();
-            if server == "127.0.0.53" && !self.config.simulate {
-                return Err(PlatformError::Conflict("systemd-resolved owns DNS".into()));
-            }
+            Err(PlatformError::Unsupported(
+                "DNS takeover (resolv.conf + nftables/iptables) is Linux-only".into(),
+            ))
         }
-        Ok(backend)
+        #[cfg(target_os = "linux")]
+        {
+            if !self.config.simulate {
+                let euid = unsafe { libc::geteuid() };
+                if euid != 0 {
+                    return Err(PlatformError::Permission(euid));
+                }
+            }
+            let backend = self.detect_backend().ok_or(PlatformError::NoBackend)?;
+            let current = std::fs::read_to_string(&self.config.resolv_conf).unwrap_or_default();
+            if current.contains(MARKER) {
+                return Err(PlatformError::AlreadyActive);
+            }
+            if let Some(line) = current
+                .lines()
+                .find(|l| l.trim_start().starts_with("nameserver"))
+            {
+                let server = line.trim_start().trim_start_matches("nameserver").trim();
+                if server == "127.0.0.53" && !self.config.simulate {
+                    return Err(PlatformError::Conflict("systemd-resolved owns DNS".into()));
+                }
+            }
+            Ok(backend)
+        }
     }
 
     pub async fn apply(&self) -> Result<TakeoverReport, PlatformError> {

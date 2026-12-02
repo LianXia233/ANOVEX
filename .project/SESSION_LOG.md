@@ -241,3 +241,21 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 修复：clippy manual_div_ceil（(prefix+7)/8 → div_ceil(8)）。
 - 全量闭环：`cargo test --workspace`（251 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → Clash DNS query 端点 DisableReverseMapping 语义。
+
+## 2026-12-03 接手：跨平台构建 + TUN UDP/IPv6 + WireGuard 标准互通
+- 背景：在最新 stable（1.98）Windows 主机上克隆后 `cargo build --workspace` 直接失败，CI 仅覆盖 Linux 未暴露；同时文档仍把 TUN 标为 IPv4/TCP-only、WireGuard 标为“与原生不互通”。
+- 跨平台：
+  - `anovex-platform/src/tun.rs`：Linux 常量/Ifreq/LinuxTunDevice 包进 `cfg(target_os="linux") mod linux`；非 Linux 提供 `LinuxTunDevice` stub（open→TunError::Unsupported）并实现空 Device/Token，保持 TunBridge 类型可用。
+  - `dns_takeover::preflight`：非 Linux 直接返回 `PlatformError::Unsupported`（新增 variant），Linux 路径保持 euid/nft/iptables/resolv.conf 逻辑；`tests/takeover.rs` 整体 `#![cfg(target_os="linux")]`。
+  - `anovex-probe/icmp.rs`：socket2/AsyncFd/libc 路径全部 cfg(linux)，非 Linux `ping` 返回 `ProbeError::Icmp("only supported on Linux")`。
+- TUN：
+  - `anovex-protocol/tun.rs` 新增 UDP：按本地 socket 建 `OutboundUdp` session（`Outbound::connect_udp_session`），每包携带绝对目标，回包用 `UdpRepr` 封装；`TunStats` 增 udp_packets/bytes。
+  - FlowKey/UdpFlowKey 改为 `IpAddr`，新增 IPv6 分发（`Ipv6Packet`）与 `build_tcp_ip`/`build_udp_ip` 双栈封装；smoltcp 增 `proto-ipv6` feature。
+  - 新增 `tests/tun_udp_e2e.rs`（IPv4/IPv6 UDP 往返 + 校验和）与 `tun_e2e.rs` IPv6 TCP 握手回环；tun.rs 单测补 IPv6 TCP / IPv4 UDP 校验和。
+- WireGuard：
+  - 移除 SHA-256 变体，改用标准构造：BLAKE2s-256、自实现 HMAC-BLAKE2s（hmac crate 钉死 digest 0.10，blake2 0.11 不兼容）、KDF1/2/3 严格对齐 wireguard-go；148B initiation / 92B response；MAC1=keyed BLAKE2s-128，MAC2/cookie reply 解析与重试；pskk2 始终混入（无 psk 用全零）。
+  - 新增 `build_initiation_with`/`build_response_with` 确定性入口；测试嵌入由独立 Python（cryptography + hashlib.blake2s）实现生成的字节级向量，initiation/response/chain key/transport keys 全部一致。
+- 测试补强：direct 入站 override_address e2e；HTTP CONNECT 出站（mock 代理 + SOCKS 入站）e2e；selector 切换/非法成员、loadbalance 轮询、urltest 健康成员选择单测；修复 Windows 下 TOML 路径反斜杠转义导致的 geo_e2e/cache_file_e2e 失败。
+- CI：新增 `windows-portability` job（windows-latest，`cargo clippy --workspace --all-targets -- -D warnings`）。
+- 文档：README/ARCHITECTURE/FEATURE_MATRIX/PROTOCOL_MATRIX/ROADMAP/HANDOFF 同步；PROJECT_STATE/CURRENT_PHASE/NEXT_TASKS/QUALITY_STATUS/BLOCKERS/DEBT 更新。
+- 验收：`cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 在 Windows 本地通过；`cargo test --workspace -j 2` 全绿（77 个测试目标、286 项通过，Linux 专属测试在 Windows 跳过）（Linux CI 保持原流程）。

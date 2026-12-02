@@ -9,12 +9,12 @@
 | 入站 | trojan | 是 | TLS + SHA-224 口令，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vless | 是 | TLS + UUID，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vmess | 是 | AEAD 认证 + aes-128-gcm 标准分块，TCP | IMPLEMENTED / TESTED |
-| 入站 | hysteria / hysteria2 / tuic | 是（配置） | 无 | PLANNED（入站依赖 QUIC，当前仅 hysteria2/tuic 出站） |
+| 入站 | hysteria / hysteria2 / tuic | 否 | 无 | PLANNED（仅出站已实现；入站需 QUIC server + 认证/流/数据报语义） |
 | 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
-| 入站 | shadowtls / ssh | 是（配置） | 无 | PLANNED（shadowtls 仅 v3 出站已实现） |
+| 入站 | shadowtls / ssh | 否 | 无 | PLANNED（shadowtls v3 / ssh 仅出站已实现） |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
-| 入站 | tun / redirect / tproxy | 是（配置） | 无 | IMPLEMENTED（tun2socks userspace 栈 + LinuxTunDevice/MemoryTunDevice；redirect/tproxy 需内核 netfilter + CAP_NET_ADMIN，特权环境可用） |
+| 入站 | tun / redirect / tproxy | 是（配置） | tun2socks userspace 栈：IPv4/IPv6 TCP 终止 + UDP OutboundUdp session；LinuxTunDevice/MemoryTunDevice | IMPLEMENTED / TESTED（真 IPv4/IPv6 TCP 握手 + UDP 往返 e2e；redirect/tproxy 仍需内核 netfilter + CAP_NET_ADMIN，非 Linux 显式 Unsupported） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
 | 出站 | socks / http | 是 | SOCKS5 / CONNECT 客户端 | IMPLEMENTED / TESTED（socks 链路） |
 | 出站 | shadowsocks | 是 | AEAD TCP（同上） | IMPLEMENTED / TESTED |
@@ -28,7 +28,7 @@
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram + UoT 单向流（udp_relay_mode=quic） | IMPLEMENTED / TESTED |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | IMPLEMENTED / TESTED |
 | 出站 | ssh | 是 | russh direct-tcpip channel 复用（password/private-key 认证、host key 固定、client_version），UDP 不支持 | IMPLEMENTED / TESTED（真 SSH server e2e） |
-| 出站 | wireguard (endpoint) / tor | 是 | 无（UDP 显式拒绝） | IMPLEMENTED（wireguard: Noise_IKpsk2 + ChaCha20-Poly1305，SHA-256 变体不与原服务端互通；tor: SOCKS5→Tor SocksPort + .onion 透传） |
+| 出站 | wireguard (endpoint) / tor | 是 | wireguard: 标准 BLAKE2s/MAC1/cookie + ChaCha20-Poly1305 单流隧道；tor: SOCKS5→Tor SocksPort + .onion 透传 | IMPLEMENTED / TESTED（wireguard 独立实现字节级握手向量 + mock peer e2e；tor mock SocksPort e2e；UDP 显式拒绝） |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 | 配置类型 | HTTP/2 CONNECT 原始字节隧道（trojan/vless） | IMPLEMENTED / TESTED |
 | 传输 | quic (v2rayquic) | 配置类型 | 纯 QUIC 双向流（UDP endpoint + TLS1.3 默认 ALPN h3，连接复用；trojan/vless 入出站） | IMPLEMENTED / TESTED（真 QUIC server + VLESS/Trojan over QUIC e2e） |

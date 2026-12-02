@@ -12,3 +12,7 @@
 - TD-012 字节统计（bytes_up/down）未接入 relay
 - TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
+
+- TD-013 WireGuard 仅消费对端 cookie reply，本端不主动生成 cookie reply（抗 DoS 的 cookie 机制未实现）；普通握手与互操作不受影响。
+- TD-014 入站 hysteria2 / tuic / shadowtls / ssh 未实现（PROTOCOL_MATRIX 标为 PLANNED）；出站方向均已实现并 e2e。
+- TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。

@@ -2,6 +2,7 @@
 //! resolver, so a `user_id` rule matches the local client process and routes it to `block`.
 //! The same rule with `find_process = false` must not match, proving the data source is really
 //! wired into the routing decision rather than silently ignored.
+#![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;

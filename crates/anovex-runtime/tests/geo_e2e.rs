@@ -66,6 +66,9 @@ fn geosite_dat(category: &str, domains: &[(u64, &str)]) -> Vec<u8> {
 }
 
 fn config(inbound_port: u16, geoip_path: &str, geosite_path: &str, rule: &str) -> String {
+    // TOML basic strings treat backslash as an escape; forward slashes work on Windows too.
+    let geoip_path = geoip_path.replace('\\', "/");
+    let geosite_path = geosite_path.replace('\\', "/");
     format!(
         r#"
 [log]

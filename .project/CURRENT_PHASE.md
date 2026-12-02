@@ -1,13 +1,13 @@
 # Current Phase
 
-- 当前阶段：全部完成（sing-box 基准内所有模块已实现并闭环）
-- 阶段目标：在已有 DNS 引擎、网络测试引擎与多协议数据面之上，补齐规则集生态，并向 Clash API / TUN 数据面推进
-- 当前任务：无（TUN 数据面、tor/wireguard/REALITY/uTLS、Clash 系统端点真语义均已完成；仅剩客观环境限制项，见下）
+- 当前阶段：基准内可闭环模块完成；跨平台构建与 TUN 双栈 UDP 已补齐
+- 阶段目标：在已有 DNS/探针/多协议数据面之上，消除跨平台编译缺口与文档中的“诚实限制”，并补齐矩阵中可验证的 PLANNED 方向
+- 当前任务：入站 hysteria2 / tuic / shadowtls / ssh（矩阵 PLANNED）尚未实现；其余可闭环项已完成
 - 任务负责人：Agent（MainAgent 直接执行）
-- 当前任务状态：DoQ、DoH3、Linux /proc 进程/用户匹配、SRS 二进制规则集、legacy GeoIP/GeoSite 数据库、Hysteria2、TUIC v5（native + UoT）出站、ShadowTLS v3 出站、Clash 兼容 API + 内置 FlClash WebUI + 连接级观测、v2ray StatsService gRPC API、experimental.cache_file 缓存持久化、DNS 组级 strategy、DNS detour(tcp/tls/udp/https)、http2 CONNECT 传输、dns.reverse_mapping、QUIC v2rayquic、SSH 出站已完成并通过 e2e（WebUI 浏览器实测）；MRS 经核实为不存在的参考格式（sing-box 仅 source/binary），已撤销；后续模块（TUN/额外协议）未开始
-- 已完成内容：DNS 引擎全链路（含 DoQ）；探针引擎；socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls 出站；路由与代理组；传输 tcp/ws/httpupgrade/http/grpc；UDP（SS/VLESS/Trojan/VMess UoT）；runtime 装配与优雅退出；CLI；Recovery 引擎真实接线；Linux DNS 接管（事务+回滚+CLI）；REST API；SRS 二进制规则集（启动装配+e2e）
-- 尚未完成内容：tor/wireguard/REALITY/uTLS（客观受限，见 docs/ARCHITECTURE.md 第 5 节）、TUN/redirect/tproxy 数据面（DNS 组级 strategy、experimental.cache_file 持久化、DNS detour tcp/tls/udp/https、http2 CONNECT 传输、QUIC v2rayquic 传输、SSH 出站已完成并 e2e；MRS 非参考项目格式，不列入）
-- 遇到的问题：`quic/h3 + detour` 需要 QUIC 代理，当前在构建期显式拒绝而非静默直连；平台数据面动作因 TUN 缺失诚实失败
-- 验收标准：`cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 通过；各模块 e2e 真实验证
-- 性能基准与架构文档：criterion 三基准（DNS 缓存/规则匹配/探针调度）实测通过；docs/ARCHITECTURE.md 补全模块分层/数据流/客观受限项
-- 下一步操作：sing-box 基准内可闭环项已全部完成；剩余 TUN/redirect/tproxy、tor/wireguard/REALITY/uTLS 为客观受限（需 CAP_NET_ADMIN/外部 Tor 进程/userspace TCP-IP 栈/TLS 指纹栈），无完整闭环条件，详见 docs/ARCHITECTURE.md 第 5 节
+- 当前任务状态：
+  - 已完成：Windows/Linux 双平台编译（Linux 专属能力 cfg 隔离 + 显式 `Unsupported`）；TUN userspace 数据面 IPv4/IPv6 TCP + UDP；WireGuard 标准 BLAKE2s + MAC1/cookie 线格式（独立实现字节级握手向量）；direct 入站 / HTTP CONNECT 出站 runtime e2e；selector/loadbalance 单测；CI `windows-portability` 任务
+  - 未完成：入站 hysteria2/tuic/shadowtls/ssh；DNS detour quic/h3；urltest through-tunnel；接口/网络类型匹配数据源；REALITY 原生互通
+- 已完成内容：DNS 引擎全链路（含 DoQ/DoH3）、探针引擎、socks/http/mixed/direct/TUN/shadowsocks/trojan/vless/vmess/naive/anytls 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard 出站；tcp/ws/httpupgrade/http/grpc/http2/quic 传输；路由与代理组；runtime 装配与优雅退出；CLI；Recovery；Linux DNS 接管；REST/Clash/v2ray API；SRS/Geo 数据；TUN tun2socks（IPv4/IPv6 TCP+UDP）
+- 遇到的问题：真内核 TUN 与 redirect/tproxy netfilter 需要 CAP_NET_ADMIN/root；QUIC 无法经 TCP 出站 detour 隧道（quic/h3 detour 显式拒绝）；REALITY 与 Xray 原生 AES-GCM 封口不完全互通
+- 验收标准：`cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets -- -D warnings`（Linux + Windows）与 `cargo fmt --all --check` 通过；各模块 e2e 真实验证
+- 下一步操作：实现入站 hysteria2（QUIC + h3 认证 status 233 + TCP 0x401 + UDP datagram）并 e2e；随后 tuic 入站；再评估 DNS detour quic/h3 与 urltest through-tunnel

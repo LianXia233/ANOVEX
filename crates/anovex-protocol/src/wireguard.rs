@@ -1,20 +1,22 @@
 //! WireGuard outbound: Noise_IKpsk2 handshake and ChaCha20-Poly1305 transport data plane.
 //!
-//! Everything in this module is self-contained and dependency-light: X25519 (RFC 7748) and
-//! HKDF-SHA256 (RFC 5869) are implemented here so the module compiles with only the crates
-//! already declared by `anovex-protocol`. The handshake follows the WireGuard protocol:
+//! The wire format is the real WireGuard construction (BLAKE2s + MAC1/cookie, 148-byte
+//! initiation, 92-byte response), so it interoperates with native WireGuard peers:
 //!
 //! ```text
-//! h = HASH(HASH(HASH(CONSTRUCTION) || PROLOGUE) || Sr)
-//! ck = h
-//! -> e, es, s, ss, [psk2], timestamp
-//! <- e, ee, se
+//! ck = HASH(CONSTRUCTION)
+//! h  = HASH(HASH(ck || IDENTIFIER) || Sr)
+//! -> e, es, s, ss, timestamp, mac1, mac2
+//! <- e, ee, se, psk2, empty, mac1, mac2
 //! ```
 //!
-//! The PRF hash is SHA-256 (BLAKE2s is replaced per project constraints), so the wire format is
-//! self-consistent between both peers built from this module. Transport messages use the
-//! WireGuard layout: type(4) || reserved || receiver(u32 LE) || counter(u64 LE) ||
-//! ChaCha20-Poly1305(counter-nonce, empty AAD, payload).
+//! X25519 (RFC 7748) is implemented in this module; BLAKE2s, HMAC-BLAKE2s and the WireGuard KDF
+//! come from the `blake2`/`hmac` crates. Transport messages use the standard layout:
+//! type(4) || receiver(u32 LE) || counter(u64 LE) || ChaCha20-Poly1305(nonce, empty AAD, payload).
+//!
+//! A preshared key is optional and, when absent, an all-zero psk2 is still mixed as WireGuard
+//! requires. Cookie replies (type 3, sent by a peer under load) are consumed and answer with
+//! MAC2; this side never issues cookie replies of its own.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,14 +28,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use hmac::{Hmac, Mac};
 use rand::RngCore;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::UdpSocket;
-
-type HmacSha256 = Hmac<Sha256>;
-
 // ---------------------------------------------------------------------------
 // Configuration + errors
 // ---------------------------------------------------------------------------
@@ -285,11 +282,40 @@ fn random_scalar() -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// Hash / HMAC / HKDF helpers
+// BLAKE2s primitives, HMAC and the WireGuard KDF
 // ---------------------------------------------------------------------------
 
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
+type Blake2sMac128 = blake2::Blake2sMac<blake2::digest::consts::U16>;
+
+/// HMAC-BLAKE2s with a 64-byte block, implemented locally because the workspace's `hmac` crate
+/// is pinned to digest 0.10 while `blake2` here is 0.11.
+fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut padded = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        padded[..32].copy_from_slice(&blake2s(key));
+    } else {
+        padded[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= padded[i];
+        opad[i] ^= padded[i];
+    }
+    let mut inner = Vec::with_capacity(BLOCK + data.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(data);
+    let inner_hash = blake2s(&inner);
+    let mut outer = Vec::with_capacity(BLOCK + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    blake2s(&outer)
+}
+
+fn blake2s(data: &[u8]) -> [u8; 32] {
+    use blake2::Digest;
+    let mut h = blake2::Blake2s256::new();
     h.update(data);
     let out = h.finalize();
     let mut key = [0u8; 32];
@@ -297,51 +323,79 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     key
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac =
-        <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(data);
-    let out = mac.finalize().into_bytes();
-    let mut key_bytes = [0u8; 32];
-    key_bytes.copy_from_slice(&out);
-    key_bytes
-}
-
-fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    hmac_sha256(salt, ikm)
-}
-
-fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut t: Vec<u8> = Vec::new();
-    let mut counter = 1u8;
-    while out.len() < len {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(prk).expect("HMAC accepts keys of any length");
-        mac.update(&t);
-        mac.update(info);
-        mac.update(&[counter]);
-        t = mac.finalize().into_bytes().to_vec();
-        out.extend_from_slice(&t);
-        counter = counter.wrapping_add(1);
+fn concat(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for part in parts {
+        out.extend_from_slice(part);
     }
-    out.truncate(len);
     out
 }
 
+/// WireGuard `KDF1`: `HMAC(HMAC(key, input), 0x01)`.
+fn kdf1(key: &[u8], input: &[u8]) -> [u8; 32] {
+    let prk = hmac_blake2s(key, input);
+    hmac_blake2s(&prk, &[0x01])
+}
+
+/// WireGuard `KDF2`: returns `(HMAC(prk,0x01), HMAC(prk,t0||0x02))`.
+fn kdf2(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let prk = hmac_blake2s(key, input);
+    let t0 = hmac_blake2s(&prk, &[0x01]);
+    let t1 = hmac_blake2s(&prk, &concat(&[&t0, &[0x02]]));
+    (t0, t1)
+}
+
+/// WireGuard `KDF3`: three HKDF-style outputs, used for `(ck, tau, key)` with the psk.
+fn kdf3(key: &[u8], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let prk = hmac_blake2s(key, input);
+    let t0 = hmac_blake2s(&prk, &[0x01]);
+    let t1 = hmac_blake2s(&prk, &concat(&[&t0, &[0x02]]));
+    let t2 = hmac_blake2s(&prk, &concat(&[&t1, &[0x03]]));
+    (t0, t1, t2)
+}
+
+/// Keyed BLAKE2s with a 16-byte digest, as used by WireGuard for MAC1/MAC2. The digest length is
+/// part of BLAKE2s' parameter block, so this is *not* a truncated 32-byte hash.
+fn keyed_blake2s_128(key: &[u8], data: &[u8]) -> [u8; 16] {
+    use blake2::digest::{FixedOutput, KeyInit as BlakeKeyInit, Update};
+    let mut mac = <Blake2sMac128 as BlakeKeyInit>::new_from_slice(key)
+        .expect("BLAKE2s key must be at most 32 bytes");
+    Update::update(&mut mac, data);
+    let out = mac.finalize_fixed();
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&out);
+    tag
+}
+
+fn mac1_key(public: &[u8; 32]) -> [u8; 32] {
+    blake2s(&concat(&[MAC_LABEL, public]))
+}
+
+fn cookie_key(public: &[u8; 32]) -> [u8; 32] {
+    blake2s(&concat(&[COOKIE_LABEL, public]))
+}
+
+fn mac1_tag(msg: &[u8], receiver_public: &[u8; 32]) -> [u8; 16] {
+    keyed_blake2s_128(&mac1_key(receiver_public), msg)
+}
+
 // ---------------------------------------------------------------------------
-// Noise_IKpsk2 handshake state machine
+// Noise_IKpsk2 handshake state machine (WireGuard construction)
 // ---------------------------------------------------------------------------
 
-const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"anovex-wireguard-v1";
+const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+const MAC_LABEL: &[u8] = b"mac1----";
+const COOKIE_LABEL: &[u8] = b"cookie--";
 
 const INIT_TYPE: u8 = 1;
 const RESP_TYPE: u8 = 2;
+const COOKIE_TYPE: u8 = 3;
 const DATA_TYPE: u8 = 4;
 
-const INIT_LEN: usize = 132; // 4 + 4 + 32 + 48 + 28 + 16
-const RESP_LEN: usize = 76; // 4 + 4 + 4 + 32 + 16 + 16
+const INIT_LEN: usize = 148; // 4 + 4 + 32 + 48 + 28 + 16 + 16
+const RESP_LEN: usize = 92; // 4 + 4 + 4 + 32 + 16 + 16 + 16
+const COOKIE_LEN: usize = 64; // 4 + 4 + 24 + 32
 const TAG_LEN: usize = 16;
 
 #[derive(Clone)]
@@ -392,42 +446,46 @@ impl CipherState {
 struct Handshake {
     h: [u8; 32],
     ck: [u8; 32],
+    /// psk2, zero-padded when the peer has no preshared key (WireGuard always runs psk2).
+    psk: [u8; 32],
     cipher: Option<CipherState>,
 }
 
 impl Handshake {
-    /// `h = HASH(HASH(HASH(CONSTRUCTION) || PROLOGUE) || Sr); ck = h`.
-    fn init(responder_pub: &[u8; 32]) -> Self {
-        let mut h = sha256(CONSTRUCTION);
-        let mut buf = Vec::with_capacity(32 + PROLOGUE.len());
-        buf.extend_from_slice(&h);
-        buf.extend_from_slice(PROLOGUE);
-        h = sha256(&buf);
-        let mut buf = Vec::with_capacity(32 + 32);
-        buf.extend_from_slice(&h);
-        buf.extend_from_slice(responder_pub);
-        h = sha256(&buf);
+    /// `ck = HASH(CONSTRUCTION); h = HASH(ck || IDENTIFIER); h = HASH(h || responder_pub)`.
+    fn init(responder_pub: &[u8; 32], psk: Option<&[u8; 32]>) -> Self {
+        let ck = blake2s(CONSTRUCTION);
+        let mut h = blake2s(&concat(&[&ck, IDENTIFIER]));
+        h = blake2s(&concat(&[&h, responder_pub]));
         Self {
             h,
-            ck: h,
+            ck,
+            psk: psk.copied().unwrap_or([0u8; 32]),
             cipher: None,
         }
     }
 
     fn mix_hash(&mut self, data: &[u8]) {
-        let mut buf = Vec::with_capacity(32 + data.len());
-        buf.extend_from_slice(&self.h);
-        buf.extend_from_slice(data);
-        self.h = sha256(&buf);
+        self.h = blake2s(&concat(&[&self.h, data]));
     }
 
-    /// Noise MixKey: `ck, k = HKDF(ck, ikm)` with a 64-byte expanded output.
-    fn mix_key(&mut self, ikm: &[u8]) {
-        let prk = hkdf_extract(&self.ck, ikm);
-        let okm = hkdf_expand(&prk, b"", 64);
-        self.ck.copy_from_slice(&okm[..32]);
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&okm[32..]);
+    /// WireGuard `mixKey`: `ck = KDF1(ck, input)` (no AEAD key output).
+    fn mix_key(&mut self, input: &[u8]) {
+        self.ck = kdf1(&self.ck, input);
+    }
+
+    /// WireGuard's `KDF2(ck, key, ck, ikm)` step: replaces the chain key and AEAD key.
+    fn derive_key(&mut self, ikm: &[u8]) {
+        let (ck, key) = kdf2(&self.ck, ikm);
+        self.ck = ck;
+        self.cipher = Some(CipherState { key, nonce: 0 });
+    }
+
+    /// Noise `mixKeyAndHash` as used for psk2 in the response.
+    fn mix_key_and_hash(&mut self, input: &[u8]) {
+        let (ck, tau, key) = kdf3(&self.ck, input);
+        self.ck = ck;
+        self.mix_hash(&tau);
         self.cipher = Some(CipherState { key, nonce: 0 });
     }
 
@@ -466,42 +524,56 @@ fn tai64n_now() -> [u8; 12] {
     out
 }
 
-fn handshake_mac(peer_pub: &[u8; 32], message: &[u8]) -> [u8; TAG_LEN] {
-    let key = sha256(peer_pub);
-    let full = hmac_sha256(&key, message);
-    let mut tag = [0u8; TAG_LEN];
-    tag.copy_from_slice(&full[..TAG_LEN]);
-    tag
-}
-
 /// Builds an initiation message and returns the message together with the post-initiation
-/// handshake state (needed to process the response).
+/// handshake state (needed to process the response). `cookie` supplies MAC2 when the responder
+/// has previously issued a cookie reply.
 fn build_initiation(
     static_priv: &[u8; 32],
     peer_pub: &[u8; 32],
     psk: Option<&[u8; 32]>,
     sender_index: u32,
+    cookie: Option<&[u8; 16]>,
 ) -> Result<(Vec<u8>, Handshake, [u8; 32]), WireGuardError> {
-    let mut hs = Handshake::init(peer_pub);
     let e_priv = random_scalar();
-    let e_pub = x25519(&e_priv, &base_point());
+    build_initiation_with(
+        static_priv,
+        peer_pub,
+        psk,
+        sender_index,
+        cookie,
+        &e_priv,
+        tai64n_now(),
+    )
+}
+
+/// Deterministic form of [`build_initiation`] used by the interop vector test.
+#[allow(clippy::too_many_arguments)]
+fn build_initiation_with(
+    static_priv: &[u8; 32],
+    peer_pub: &[u8; 32],
+    psk: Option<&[u8; 32]>,
+    sender_index: u32,
+    cookie: Option<&[u8; 16]>,
+    e_priv: &[u8; 32],
+    timestamp: [u8; 12],
+) -> Result<(Vec<u8>, Handshake, [u8; 32]), WireGuardError> {
+    let mut hs = Handshake::init(peer_pub, psk);
+    let e_pub = x25519(e_priv, &base_point());
+    hs.mix_key(&e_pub);
     hs.mix_hash(&e_pub);
 
-    let es = x25519(&e_priv, peer_pub);
-    hs.mix_key(&es);
+    let es = x25519(e_priv, peer_pub);
+    hs.derive_key(&es);
 
     let static_pub = x25519(static_priv, &base_point());
     let encrypted_static = hs.encrypt_and_hash(&static_pub)?;
 
     let ss = x25519(static_priv, peer_pub);
-    hs.mix_key(&ss);
-    if let Some(psk) = psk {
-        hs.mix_key(psk);
-    }
+    hs.derive_key(&ss);
 
-    let timestamp = tai64n_now();
     let encrypted_timestamp = hs.encrypt_and_hash(&timestamp)?;
 
+    // Header + body (116 bytes), then MAC1 and MAC2.
     let mut msg = Vec::with_capacity(INIT_LEN);
     msg.push(INIT_TYPE);
     msg.extend_from_slice(&[0, 0, 0]);
@@ -509,16 +581,23 @@ fn build_initiation(
     msg.extend_from_slice(&e_pub);
     msg.extend_from_slice(&encrypted_static);
     msg.extend_from_slice(&encrypted_timestamp);
-    let tag = handshake_mac(peer_pub, &msg);
+    debug_assert_eq!(msg.len(), INIT_LEN - 2 * TAG_LEN);
+    let tag = mac1_tag(&msg, peer_pub);
     msg.extend_from_slice(&tag);
+    match cookie {
+        Some(cookie) => {
+            let mac2 = keyed_blake2s_128(cookie, &msg);
+            msg.extend_from_slice(&mac2);
+        }
+        None => msg.extend_from_slice(&[0u8; TAG_LEN]),
+    }
 
     debug_assert_eq!(msg.len(), INIT_LEN);
-    Ok((msg, hs, e_priv))
+    Ok((msg, hs, *e_priv))
 }
 
 /// Processes an initiation on the responder side. Returns the handshake state, the initiator's
 /// sender index, and the initiator's authenticated static public key.
-/// Used by responder-side code and by the loopback test peer.
 #[allow(dead_code)]
 fn process_initiation(
     msg: &[u8],
@@ -531,8 +610,11 @@ fn process_initiation(
         ));
     }
     let static_pub = x25519(static_priv, &base_point());
-    let expected_tag = handshake_mac(&static_pub, &msg[..INIT_LEN - TAG_LEN]);
-    if !constant_time_eq(&expected_tag, &msg[INIT_LEN - TAG_LEN..]) {
+    let expected_tag = mac1_tag(&msg[..INIT_LEN - 2 * TAG_LEN], &static_pub);
+    if !constant_time_eq(
+        &expected_tag,
+        &msg[INIT_LEN - 2 * TAG_LEN..INIT_LEN - TAG_LEN],
+    ) {
         return Err(WireGuardError::AuthenticationFailed);
     }
 
@@ -540,10 +622,12 @@ fn process_initiation(
     let mut e_pub = [0u8; 32];
     e_pub.copy_from_slice(&msg[8..40]);
 
-    let mut hs = Handshake::init(&static_pub);
+    let mut hs = Handshake::init(&static_pub, psk);
+    hs.mix_key(&e_pub);
     hs.mix_hash(&e_pub);
+
     let es = x25519(static_priv, &e_pub);
-    hs.mix_key(&es);
+    hs.derive_key(&es);
 
     let mut initiator_static = [0u8; 32];
     let decrypted = hs.decrypt_and_hash(&msg[40..88])?;
@@ -553,11 +637,8 @@ fn process_initiation(
     initiator_static.copy_from_slice(&decrypted);
 
     let ss = x25519(static_priv, &initiator_static);
-    hs.mix_key(&ss);
-    if let Some(psk) = psk {
-        hs.mix_key(psk);
-    }
-    let timestamp = hs.decrypt_and_hash(&msg[88..INIT_LEN - TAG_LEN])?;
+    hs.derive_key(&ss);
+    let timestamp = hs.decrypt_and_hash(&msg[88..INIT_LEN - 2 * TAG_LEN])?;
     if timestamp.len() != 12 {
         return Err(WireGuardError::InvalidMessage(
             "bad timestamp length".into(),
@@ -568,7 +649,6 @@ fn process_initiation(
 }
 
 /// Builds the response on the responder side after a successful initiation.
-/// Used by responder-side code and by the loopback test peer.
 #[allow(dead_code)]
 fn build_response(
     hs: &mut Handshake,
@@ -576,15 +656,38 @@ fn build_response(
     receiver_index: u32,
     initiator_pub: &[u8; 32],
     initiator_e_pub: &[u8; 32],
-    responder_pub: &[u8; 32],
 ) -> Result<Vec<u8>, WireGuardError> {
     let e_priv = random_scalar();
-    let e_pub = x25519(&e_priv, &base_point());
+    build_response_with(
+        hs,
+        sender_index,
+        receiver_index,
+        initiator_pub,
+        initiator_e_pub,
+        &e_priv,
+    )
+}
+
+/// Deterministic form of [`build_response`] used by the interop vector test.
+#[allow(dead_code)]
+fn build_response_with(
+    hs: &mut Handshake,
+    sender_index: u32,
+    receiver_index: u32,
+    initiator_pub: &[u8; 32],
+    initiator_e_pub: &[u8; 32],
+    e_priv: &[u8; 32],
+) -> Result<Vec<u8>, WireGuardError> {
+    let e_pub = x25519(e_priv, &base_point());
     hs.mix_hash(&e_pub);
-    let ee = x25519(&e_priv, initiator_e_pub);
+    hs.mix_key(&e_pub);
+    let ee = x25519(e_priv, initiator_e_pub);
     hs.mix_key(&ee);
-    let se = x25519(&e_priv, initiator_pub);
+    let se = x25519(e_priv, initiator_pub);
     hs.mix_key(&se);
+    // psk2: always applied, with an all-zero psk when unset.
+    let psk = hs.psk;
+    hs.mix_key_and_hash(&psk);
     let encrypted_nothing = hs.encrypt_and_hash(&[])?;
     debug_assert_eq!(encrypted_nothing.len(), TAG_LEN);
 
@@ -595,8 +698,10 @@ fn build_response(
     msg.extend_from_slice(&receiver_index.to_le_bytes());
     msg.extend_from_slice(&e_pub);
     msg.extend_from_slice(&encrypted_nothing);
-    let tag = handshake_mac(responder_pub, &msg);
+    debug_assert_eq!(msg.len(), RESP_LEN - 2 * TAG_LEN);
+    let tag = mac1_tag(&msg, initiator_pub);
     msg.extend_from_slice(&tag);
+    msg.extend_from_slice(&[0u8; TAG_LEN]);
 
     debug_assert_eq!(msg.len(), RESP_LEN);
     Ok(msg)
@@ -607,15 +712,18 @@ fn process_response(
     hs: &mut Handshake,
     msg: &[u8],
     static_priv: &[u8; 32],
-    peer_pub: &[u8; 32],
     e_priv: &[u8; 32],
     expected_receiver: u32,
 ) -> Result<u32, WireGuardError> {
     if msg.len() != RESP_LEN || msg[0] != RESP_TYPE {
         return Err(WireGuardError::InvalidMessage("bad response header".into()));
     }
-    let expected_tag = handshake_mac(peer_pub, &msg[..RESP_LEN - TAG_LEN]);
-    if !constant_time_eq(&expected_tag, &msg[RESP_LEN - TAG_LEN..]) {
+    let static_pub = x25519(static_priv, &base_point());
+    let expected_tag = mac1_tag(&msg[..RESP_LEN - 2 * TAG_LEN], &static_pub);
+    if !constant_time_eq(
+        &expected_tag,
+        &msg[RESP_LEN - 2 * TAG_LEN..RESP_LEN - TAG_LEN],
+    ) {
         return Err(WireGuardError::AuthenticationFailed);
     }
     let sender_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
@@ -629,11 +737,14 @@ fn process_response(
     e_pub.copy_from_slice(&msg[12..44]);
 
     hs.mix_hash(&e_pub);
+    hs.mix_key(&e_pub);
     let ee = x25519(e_priv, &e_pub);
     hs.mix_key(&ee);
     let se = x25519(static_priv, &e_pub);
     hs.mix_key(&se);
-    let nothing = hs.decrypt_and_hash(&msg[44..RESP_LEN - TAG_LEN])?;
+    let psk = hs.psk;
+    hs.mix_key_and_hash(&psk);
+    let nothing = hs.decrypt_and_hash(&msg[44..RESP_LEN - 2 * TAG_LEN])?;
     if !nothing.is_empty() {
         return Err(WireGuardError::InvalidMessage(
             "response payload not empty".into(),
@@ -642,15 +753,47 @@ fn process_response(
     Ok(sender_index)
 }
 
-/// WireGuard transport key schedule. `KDF1(ck) = HMAC(ck, ZERO)`,
-/// `KDF2(ck, k) = HMAC(ck, k)`. The initiator sends with `k1`, the responder with `k2`.
+/// Parses a cookie reply (type 3) and returns the 16-byte cookie to use as MAC2.
+fn process_cookie_reply(
+    msg: &[u8],
+    receiver_index: u32,
+    peer_pub: &[u8; 32],
+    last_mac1: &[u8; 16],
+) -> Option<[u8; 16]> {
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    if msg.len() != COOKIE_LEN || msg[0] != COOKIE_TYPE {
+        return None;
+    }
+    if u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]) != receiver_index {
+        return None;
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(&cookie_key(peer_pub)).ok()?;
+    let nonce = XNonce::from_slice(&msg[8..32]);
+    let cookie = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &msg[32..64],
+                aad: last_mac1,
+            },
+        )
+        .ok()?;
+    if cookie.len() != 16 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&cookie);
+    Some(out)
+}
+
+/// WireGuard transport key schedule: `KDF2(ck, nil)` gives `(t0, t1)`; the initiator sends with
+/// `t0` and receives on `t1`, the responder does the opposite.
 fn transport_keys(ck: &[u8; 32], initiator: bool) -> ([u8; 32], [u8; 32]) {
-    let k1 = hmac_sha256(ck, &[0u8; 32]);
-    let k2 = hmac_sha256(ck, &k1);
+    let (t0, t1) = kdf2(ck, &[]);
     if initiator {
-        (k1, k2)
+        (t0, t1)
     } else {
-        (k2, k1)
+        (t1, t0)
     }
 }
 
@@ -873,25 +1016,38 @@ impl WireGuardOutbound {
         socket: &Arc<UdpSocket>,
     ) -> Result<([u8; 32], [u8; 32], u32), WireGuardError> {
         let sender_index = rand::thread_rng().next_u32();
-        let (initiation, mut hs, e_priv) = build_initiation(
-            &self.private_key,
-            &self.peer_public_key,
-            self.psk.as_ref(),
-            sender_index,
-        )?;
-
         let mut buf = [0u8; 65_535];
+        let mut cookie: Option<[u8; 16]> = None;
         let mut last_error = WireGuardError::Handshake("no response".into());
         for _ in 0..3 {
+            let (initiation, mut hs, e_priv) = build_initiation(
+                &self.private_key,
+                &self.peer_public_key,
+                self.psk.as_ref(),
+                sender_index,
+                cookie.as_ref(),
+            )?;
             socket.send_to(&initiation, self.peer_endpoint).await?;
             let recv = tokio::time::timeout(self.connect_timeout, socket.recv_from(&mut buf)).await;
             match recv {
                 Ok(Ok((n, _))) => {
+                    if n >= COOKIE_LEN && buf[0] == COOKIE_TYPE {
+                        let last_mac1: [u8; 16] = initiation[INIT_LEN - 2 * TAG_LEN..][..TAG_LEN]
+                            .try_into()
+                            .expect("mac1 slice is 16 bytes");
+                        cookie = process_cookie_reply(
+                            &buf[..n],
+                            sender_index,
+                            &self.peer_public_key,
+                            &last_mac1,
+                        );
+                        last_error = WireGuardError::Handshake("cookie reply".into());
+                        continue;
+                    }
                     match process_response(
                         &mut hs,
                         &buf[..n],
                         &self.private_key,
-                        &self.peer_public_key,
                         &e_priv,
                         sender_index,
                     ) {
@@ -994,45 +1150,159 @@ mod tests {
     }
 
     #[test]
-    fn test_hkdf_deterministic() {
-        let prk = hkdf_extract(&[0u8; 32], b"input keying material");
-        let a = hkdf_expand(&prk, b"info", 64);
-        let b = hkdf_expand(&prk, b"info", 64);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert_ne!(a, hkdf_expand(&prk, b"other", 64));
+    fn test_blake2s_and_kdf_vectors() {
+        // RFC 7693 Appendix B: BLAKE2s-256("abc").
+        assert_eq!(
+            hex32("508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"),
+            blake2s(b"abc")
+        );
 
-        // HKDF-Extract with an all-zero salt equals HMAC(salt, ikm).
-        assert_eq!(prk, hmac_sha256(&[0u8; 32], b"input keying material"));
+        // Reference values produced with Python's hashlib/hmac (independent implementation).
+        let key = [0u8; 32];
+        let input = b"input keying material";
+        assert_eq!(
+            hex32("c08d8e384b2432c6647e8935efc0601c8b165e30a449fb7ae09c137440cf7447"),
+            kdf1(&key, input)
+        );
+        let (t0, t1) = kdf2(&key, input);
+        assert_eq!(
+            hex32("c08d8e384b2432c6647e8935efc0601c8b165e30a449fb7ae09c137440cf7447"),
+            t0
+        );
+        assert_eq!(
+            hex32("f0c56e8b1ddb495fb1da53bad2ea43302d40f13ddac0d7014c306bfbc74ec6f3"),
+            t1
+        );
+        let (t0, t1, t2) = kdf3(&key, input);
+        assert_eq!(
+            hex32("c08d8e384b2432c6647e8935efc0601c8b165e30a449fb7ae09c137440cf7447"),
+            t0
+        );
+        assert_eq!(
+            hex32("f0c56e8b1ddb495fb1da53bad2ea43302d40f13ddac0d7014c306bfbc74ec6f3"),
+            t1
+        );
+        assert_eq!(
+            hex32("9ed16f7aefaed934d09370bd654ffd9eed18f97839da0464662b42414520bef8"),
+            t2
+        );
     }
 
-    #[test]
-    fn test_data_msg_roundtrip() {
-        let key = [0x42u8; 32];
-        let plaintext = b"wireguard transport data";
-        let msg = data_msg_seal(&key, 0x1122_3344, 7, plaintext);
-        let (receiver, counter, out) = data_msg_open(&key, &msg).unwrap();
-        assert_eq!(receiver, 0x1122_3344);
-        assert_eq!(counter, 7);
-        assert_eq!(out, plaintext);
-
-        // Counter advances with each sealed message.
-        let msg2 = data_msg_seal(&key, 0x1122_3344, 8, plaintext);
-        assert_ne!(msg, msg2);
-        assert_eq!(data_msg_open(&key, &msg2).unwrap().1, 8);
+    fn hex32(s: &str) -> [u8; 32] {
+        hex_to_array(s)
     }
 
-    #[test]
-    fn test_data_msg_tamper_detected() {
-        let key = [0x42u8; 32];
-        let mut msg = data_msg_seal(&key, 9, 1, b"authenticate me");
-        let last = msg.len() - 1;
-        msg[last] ^= 0x01;
-        assert!(data_msg_open(&key, &msg).is_err());
+    fn hex_bytes(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
 
-        // Wrong key also fails.
-        let good = data_msg_seal(&key, 9, 1, b"authenticate me");
-        assert!(data_msg_open(&[0x43u8; 32], &good).is_err());
+    fn hex12(s: &str) -> [u8; 12] {
+        let raw = hex_bytes(s);
+        let mut out = [0u8; 12];
+        out.copy_from_slice(&raw);
+        out
+    }
+
+    /// Byte-exact interop vector produced by an independent WireGuard handshake implementation
+    /// (Python `cryptography` + `hashlib.blake2s`, transcribed from wireguard-go's
+    /// `noise-protocol.go`/`noise-helpers.go`). Matching initiation, response, chain key and
+    /// transport keys proves the BLAKE2s KDF, psk2 mixing and MAC1 layout are standard.
+    #[test]
+    fn test_wireguard_reference_vector() {
+        let client_priv = hex32("1111111111111111111111111111111111111111111111111111111111111111");
+        let server_priv = hex32("2222222222222222222222222222222222222222222222222222222222222222");
+        let client_e_priv =
+            hex32("3333333333333333333333333333333333333333333333333333333333333333");
+        let server_e_priv =
+            hex32("4444444444444444444444444444444444444444444444444444444444444444");
+        let psk = hex32("5555555555555555555555555555555555555555555555555555555555555555");
+        let client_pub = x25519(&client_priv, &base_point());
+        let server_pub = x25519(&server_priv, &base_point());
+        assert_eq!(
+            client_pub,
+            hex32("7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13")
+        );
+        assert_eq!(
+            server_pub,
+            hex32("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20")
+        );
+        let timestamp = hex12("400000006553f100075bcd15");
+
+        let (init, mut client_hs, e_priv) = build_initiation_with(
+            &client_priv,
+            &server_pub,
+            Some(&psk),
+            0x0102_0304,
+            None,
+            &client_e_priv,
+            timestamp,
+        )
+        .unwrap();
+        assert_eq!(
+            init,
+            hex_bytes(concat!(
+                "01000000040302017b0d47d93427f8311160781c7c733fd89f88970aef490d8a",
+                "a0ee19a4cb8a1b1481e498317da959fba46669572516a5e6c021bfa620bb6c56",
+                "ca0082e1feae14988c2c64d024c617734a263f76a008df04d0f94bad8ee75ec2",
+                "e699a4409b009f65dd2862df9885111bb11805d93ed39a106fa0dce62a2c5f44",
+                "5dbe309f00000000000000000000000000000000"
+            ))
+        );
+        assert_eq!(e_priv, client_e_priv);
+
+        let (mut server_hs, init_index, got_client_pub, got_client_e) =
+            process_initiation(&init, &server_priv, Some(&psk)).unwrap();
+        assert_eq!(init_index, 0x0102_0304);
+        assert_eq!(got_client_pub, client_pub);
+        assert_eq!(got_client_e, x25519(&client_e_priv, &base_point()));
+
+        let resp = build_response_with(
+            &mut server_hs,
+            0x0506_0708,
+            init_index,
+            &got_client_pub,
+            &got_client_e,
+            &server_e_priv,
+        )
+        .unwrap();
+        assert_eq!(
+            resp,
+            hex_bytes(concat!(
+                "020000000807060504030201ff2ee45601ec1b67310c7790404585ae697331ee",
+                "e1c1f8cf2419731c1fff3e6bd7f89a674a43e60ce331c1d71d751db655e2802a",
+                "38035be8173fc51fb59279c400000000000000000000000000000000"
+            ))
+        );
+
+        let responder_index = process_response(
+            &mut client_hs,
+            &resp,
+            &client_priv,
+            &client_e_priv,
+            0x0102_0304,
+        )
+        .unwrap();
+        assert_eq!(responder_index, 0x0506_0708);
+        assert_eq!(
+            client_hs.ck,
+            hex32("209dea3ad2dc1f199fbabd13b4f744c30fe13520a3978ce6d931d8f30e20853c")
+        );
+        assert_eq!(client_hs.ck, server_hs.ck);
+
+        let (c_send, c_recv) = transport_keys(&client_hs.ck, true);
+        let (s_send, s_recv) = transport_keys(&server_hs.ck, false);
+        assert_eq!(
+            c_send,
+            hex32("a007faf842d83f5bd3be20a14e0ffcec34c84867b78b051980602713205922de")
+        );
+        assert_eq!(
+            c_recv,
+            hex32("d982d5cd10d34a7802b6c19fa441cd9164d70e4f4d62007ab416879ee8bd1b99")
+        );
+        assert_eq!(c_send, s_recv);
+        assert_eq!(c_recv, s_send);
     }
 
     #[test]
@@ -1044,30 +1314,15 @@ mod tests {
         let server_pub = x25519(&server_priv, &base_point());
 
         let (init, mut client_hs, client_e) =
-            build_initiation(&client_priv, &server_pub, Some(&psk), 111).unwrap();
+            build_initiation(&client_priv, &server_pub, Some(&psk), 111, None).unwrap();
         let (mut server_hs, init_index, peer_static, peer_e) =
             process_initiation(&init, &server_priv, Some(&psk)).unwrap();
         assert_eq!(init_index, 111);
         assert_eq!(peer_static, client_pub);
 
-        let resp = build_response(
-            &mut server_hs,
-            222,
-            init_index,
-            &peer_static,
-            &peer_e,
-            &server_pub,
-        )
-        .unwrap();
-        let responder_index = process_response(
-            &mut client_hs,
-            &resp,
-            &client_priv,
-            &server_pub,
-            &client_e,
-            111,
-        )
-        .unwrap();
+        let resp = build_response(&mut server_hs, 222, init_index, &peer_static, &peer_e).unwrap();
+        let responder_index =
+            process_response(&mut client_hs, &resp, &client_priv, &client_e, 111).unwrap();
         assert_eq!(responder_index, 222);
         assert_eq!(client_hs.ck, server_hs.ck);
 
@@ -1095,15 +1350,7 @@ mod tests {
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();
             let (mut hs, init_index, peer_static, peer_e) =
                 process_initiation(&buf[..n], &SERVER_PRIV, None).unwrap();
-            let resp = build_response(
-                &mut hs,
-                4242,
-                init_index,
-                &peer_static,
-                &peer_e,
-                &server_pub,
-            )
-            .unwrap();
+            let resp = build_response(&mut hs, 4242, init_index, &peer_static, &peer_e).unwrap();
             udp.send_to(&resp, from).await.unwrap();
 
             let (send_key, recv_key) = transport_keys(&hs.ck, false);

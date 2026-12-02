@@ -55,6 +55,8 @@ fn srs_ipcidr() -> Vec<u8> {
 }
 
 fn config(inbound_port: u16, srs_path: &str, with_rule: bool) -> String {
+    // TOML basic strings treat backslash as an escape; forward slashes work on Windows too.
+    let srs_path = srs_path.replace('\\', "/");
     let route_rule = if with_rule {
         "[[route.rules]]\nrule_set = [\"blocked-set\"]\noutbound = \"block\"\n"
     } else {

@@ -108,9 +108,9 @@ sequenceDiagram
 | 加密协议 | shadowsocks / vmess / vless / trojan / naive / anytls |
 | QUIC 系 | hysteria2 / tuic v5（native datagram + UoT 单向流） |
 | TLS 混淆 | shadowtls v3 / REALITY + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证） |
-| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（Noise_IKpsk2 + ChaCha20-Poly1305 userspace 隧道） |
+| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 + ChaCha20-Poly1305 userspace 隧道） |
 | 传输 | tcp / ws / httpupgrade / http / grpc / http2 CONNECT / quic（v2rayquic） |
-| TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/TCP 终止与出站桥接 |
+| TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/IPv6 TCP 终止 + UDP session 桥接 |
 | UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH/tor/wireguard 显式不支持 |
 
 ## 5. 客观受限项（诚实边界，非功能缺失）
@@ -119,13 +119,20 @@ sing-box 基准内的全部协议/传输/平台模块均已实现并通过编译
 
 | 项目 | 实现状态 | 边界说明 |
 | --- | --- | --- |
-| TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/TCP 握手 + 出站桥接 e2e） | 真内核设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面，特权环境用 LinuxTunDevice 接真设备。redirect/tproxy 的内核 netfilter 规则生成需特权 |
-| wireguard | Noise_IKpsk2 + ChaCha20-Poly1305 纯 Rust，端到端 mock peer e2e | 握手 KDF 用 SHA-256 而非标准 BLAKE2s，与原生 WireGuard 服务端不互通；如需互通替换 KDF 即可 |
+| TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/IPv6 TCP 握手 + UDP session + 出站桥接 e2e） | 真内核设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面，特权环境用 LinuxTunDevice 接真设备。redirect/tproxy 的内核 netfilter 规则生成需特权；非 Linux 目标编译为显式 `Unsupported` |
+| wireguard | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation/92B response、MAC1 + MAC2/cookie、ChaCha20-Poly1305 传输 | 已用独立实现生成的字节级握手向量验证 initiation/response/chain key/transport keys 完全一致；本端不主动发 cookie reply（仅消费对端发送的），普通握手不受影响 |
 | REALITY / uTLS | 手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证/密钥调度，10 单测 | 认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通 |
 | tor | SOCKS5→Tor SocksPort + .onion 域名透传 e2e | Tor 进程监管交外部 supervisor（executable_path/torrc 配置对齐） |
 | hysteria v1 | — | 上游 testing 分支已移除该协议目录，非当前基准 |
 
 Clash API 系统管理类端点已赋予 ANOVEX 核心内真实语义（鉴权轮换、配置导出/混合、ACL 强关、profiles 快照、mode 切换、核心信息），不再是 501 占位。
+
+## 5.1 跨平台构建
+
+Linux 专属能力（`LinuxTunDevice`、`/proc` 进程反查、ICMP ping socket、resolv.conf/nftables
+接管）均以 `cfg(target_os = "linux")` 隔离；非 Linux 目标编译出同一套 API，运行到这些能力时
+返回明确的 `Unsupported`，而不是编译失败或静默直连。CI 增加 `windows-portability` 任务执行
+`cargo clippy --workspace --all-targets -- -D warnings`，防止 Linux 专属代码再次泄漏到公共路径。
 
 ## 6. 性能基准
 

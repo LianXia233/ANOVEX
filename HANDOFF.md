@@ -44,7 +44,7 @@
 - 出站：direct、block、socks5、http connect、shadowsocks、trojan、vless、vmess、naive、anytls。
 - 代理组：selector、urltest（周期刷新）、fallback（手动）、loadbalance（轮询）。
 - 路由：规则匹配、final、按网络/入站/域名/IP/端口分流。
-- 恢复引擎：失败分类、指数/线性/固定退避、熔断 + 冷却、执行与验证、事件历史；SwitchOutbound / SwitchDnsServer / RestartDnsServer / ResetConnectionPool / FlushDnsCache / ReloadConfig 已真实接线并验证；平台动作（ReapplyRoutes/ReapplyFirewall/RecreateInterface）因 TUN 数据面缺失诚实失败。
+- 恢复引擎：失败分类、指数/线性/固定退避、熔断 + 冷却、执行与验证、事件历史；SwitchOutbound / SwitchDnsServer / RestartDnsServer / ResetConnectionPool / FlushDnsCache / ReloadConfig 已真实接线并验证；平台动作（ReapplyRoutes/ReapplyFirewall/RecreateInterface）因缺少内核路由/防火墙写权限诚实失败（TUN 数据面本身已实现）。
 - 平台 DNS 接管：preflight、resolv.conf 字节级备份、nft/iptables 规则生成、应用、回读验证、失败回滚、simulate；CLI `anovex takeover --simulate/--rollback`。
 - 探测引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段计时、并发限流、优先级队列、单飞合并、历史/统计、周期任务。
 - REST API：`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer secret，随 runtime 启停。
@@ -57,7 +57,7 @@
 - 令牌只通过环境变量注入 push URL，未写入 remote、未落盘、仓库内无痕迹。
 
 ### 3.5 测试
-- `cargo test --workspace`：**全部通过**（283 项，含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp/https)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道)/HTTP 吞吐测量 e2e）。
+- `cargo test --workspace`：**全绿**（含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/v2ray StatsService gRPC/cache_file 持久化/DNS 组 strategy/DNS detour(tcp/tls/udp/https)/http2 传输/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic(VLESS/Trojan over QUIC)/SSH 出站(direct-tcpip 隧道)/HTTP 吞吐测量 e2e）。
 - 性能基准：criterion 三基准实测通过（`cargo bench -p anovex-dns|anovex-match|anovex-probe`）；架构与客观受限项见 `docs/ARCHITECTURE.md`。
 - 端到端覆盖：socks 隧道、HTTP、规则拒绝、mixed、socks 出站、Shadowsocks(TCP+UDP)、Trojan(TLS+UDP+WS+httpupgrade+grpc+http)、VLESS(TLS+UDP+WS+httpupgrade+grpc+http)、VMess(TLS AEAD+UDP)、Naive(h2+TLS)、AnyTLS(TLS 多流)、Hysteria2(TCP 隧道)、TUIC v5(TCP+UDP native datagram + UoT 单向流，真实 QUIC server)、ShadowTLS v3（真实 v3 server 握手+记录层回环）、DNS 分流组、DoT、DoH、DoQ、DoH3、API、恢复引擎动作接线、DNS 接管（simulate/回滚）。
 - 测试证书位于 `crates/anovex-runtime/tests/data/{cert.pem,key.pem}`（自签，CN=trojan.test）。
@@ -69,7 +69,7 @@
 - Hysteria2 出站已实现并 e2e 验证：`anovex-protocol/hysteria2.rs`（quinn + h3，ALPN `hysteria`，HTTP/3 `POST /auth` 认证状态码 233，TCP 走裸 bi stream 的 0x401 TCPRequest，UDP 走 QUIC unreliable datagram 的 UDPMessage），接入 `type = "hysteria2"` 配置/校验/构建。真实测试 server（h3 认证 + 裸 TCPRequest 隧道）验证 SOCKS→hysteria2→origin 全链路。
 - 已实现 QUIC 代理出站：hysteria2（QUIC+h3 认证+TCP/UDP）、tuic v5（QUIC+TLS exporter 认证+TCP bi stream+UDP native datagram + UoT 单向流，cubic/new_reno/bbr 拥塞控制，真实 server TCP+UDP e2e）。tuic `udp_relay_mode="quic"`（UoT）已实现并 e2e：每包一条 client-initiated 单向流、server 回复走 server-initiated 单向流、packet 线格式与 native 一致（复用 build/parse_packet_bytes）、按 ASSOC_ID 分流、Dissociate 走单向流。`udp_over_stream`、`zero_rtt_handshake` 仍在校验层显式报 unsupported（不静默忽略）。
 - ShadowTLS v3 出站已实现并 e2e 验证：`anovex-protocol/shadowtls.rs`。手写 TLS1.3 ClientHello（session_id 尾 4B 为 HMAC-SHA1 认证标签）、ServerHello server_random 提取与 TLS1.3 检测（strict_mode）、SHA256 KDF + XOR 混淆、双向 HMAC-SHA1 链记录层（replay-resistant）、分帧/限长、同步 poll 状态机；`ShadowTlsOutbound`（Dialer→decoy→boxed OutboundStream）接入 `type = "shadowtls"` parse/validate/build。仅 v3 出站，v1/v2 显式拒绝；内层协议经 detour 链（当前 detour 仅配置层校验，数据面 detour 链为全局待办）。真实 v3 server e2e（SOCKS→shadowtls→server 明文回环）+ 5 项单测。
-- 未实现协议：hysteria、ssh、tor、wireguard endpoint、TUN/redirect/tproxy 入站、REALITY/uTLS。
+- 未实现/受限方向：入站 hysteria2 / tuic / shadowtls / ssh（矩阵 PLANNED）；hysteria v1 已被上游移除；REALITY/uTLS 认证 tag 为自定义 HMAC（与 Xray 原生 AES-GCM 封口不完全互通）；redirect/tproxy 的内核 netfilter 规则需特权环境。
 - UDP 数据面已实现：`OutboundUdp` 抽象 + SOCKS/Shadowsocks UDP 关联；Shadowsocks AEAD UDP、VLESS UoT、Trojan UoT、VMess UDP AEAD chunk stream 均已 e2e 验证。
 - Trojan/VLESS/VMess 支持 CONNECT + UDP；Trojan 非 CONNECT/UDP 命令返回 Unsupported，VLESS `xtls-rprx-vision` 返回 Unsupported。
 - VLESS `xtls-rprx-vision` 明确 Unsupported。
@@ -87,9 +87,9 @@
 - ~~legacy GeoIP/GeoSite 数据库~~ **已实现并 e2e 验证**（`anovex-match/geo.rs` protobuf 解析 → IpMatcher/DomainMatcher，`[route.geoip]`/`[route.geosite]` 本地 path，规则 `geoip`/`geosite`/`source_geoip` 字段真实命中）。（MRS 经核实为伪需求，已撤销。）
 - ~~进程名、用户匹配器缺少数据源~~ **已实现**：`route.find_process` 开启后，Linux `/proc` socket inode → pid → comm/exe/uid 只读反查，注入 TCP/UDP 路由上下文，`process_name`/`process_path`/`user_id` 规则真实命中（真实 /proc 反查 + user_id 路由 e2e 验证）。接口/网络类型匹配器仍缺数据源。
 - Clash 兼容 API + 内置 FlClash WebUI 已实现：`experimental.clash_api.external_controller` 启用，`/flclash/` 提供搬运自 LianXia233/luci-app-flclash 的 WebUI（include_dir 编译进二进制），`/flclash/api/*` 提供 status/version/memory/proxies/connections(DELETE 强关)/rules/config/proxy/providers/logs/tasks/dns(resolve/flush/queries/config)/proxies select 与 `/ws`（带内认证 + hello/subscribe/snapshot），`X-FlClash-Secret` 鉴权；连接级观测经 TrackedStream/TrackedUdpSession 接入全部入站数据面。系统管理类端点（core 切换/订阅 profiles/backup/ACL/mixin）显式 501（ANOVEX 核心无对应语义）。v2ray StatsService gRPC API 已实现并 e2e：`experimental.v2ray_api`（listen + stats{enabled,inbounds,outbounds,users}），标准 `v2ray.core.app.stats.command.StatsService` 的 GetStats/QueryStats/ListStats，手写 protobuf over h2（无 tonic/prost/protoc），按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`，reset/regex 语义，配置期预置 tag 计数器；鉴权刷新仍未实现；审计仅内存环，未接入 API 全量暴露。
-- 恢复引擎的 SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 已真实执行并验证；仅 ReapplyRoutes/ReapplyFirewall/RecreateInterface 因 TUN/平台数据面缺失诚实失败。
+- 恢复引擎的 SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 已真实执行并验证；仅 ReapplyRoutes/ReapplyFirewall/RecreateInterface 因缺少内核写权限诚实失败。
 - 配置热加载/文件监听未实现（仅一次性加载与 `check`）。
-- TUN/redirect/tproxy 尚无数据面实现。
+- TUN 数据面已实现（tun2socks userspace 栈，IPv4/IPv6 TCP + UDP，MemoryTunDevice e2e；非 Linux 显式 Unsupported）；redirect/tproxy 的内核 netfilter 规则仍待特权环境验证。
 
 ## 5. 关键实现约定（接手必读）
 
@@ -106,7 +106,7 @@
 
 ```bash
 cargo build --workspace
-cargo test --workspace          # 期望全部通过（约 150 项）
+cargo test --workspace          # 期望全绿（Linux CI；Windows 本地用 -j 2 规避 MinGW 链接器并行内存峰值；286 项全绿）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ./target/debug/anovex check --config examples/config.toml
@@ -121,7 +121,7 @@ cargo fmt --all --check
 4. ~~二进制规则集 SRS~~ **已实现并 e2e 验证**；~~legacy GeoIP/GeoSite 数据库~~ **已实现并 e2e 验证**（规则集已对齐 sing-box 全部格式 source/binary；MRS 经核实不存在于参考项目，撤销）。
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → ~~DoH3~~ **已实现并 e2e 验证** → ~~hysteria2~~ **已实现并 e2e 验证** → ~~tuic v5~~ **已实现并 e2e 验证（TCP+UDP）**。
-7. ~~shadowtls v3~~ **已实现并 e2e 验证**；ssh / tor / wireguard / REALITY / uTLS（需协议规范与相应 crypto）。
+7. ~~shadowtls v3 / ssh / tor / wireguard / REALITY / uTLS~~ **全部已实现并验证**；wireguard 已切换为标准 BLAKE2s + MAC1/cookie 线格式（独立实现字节级握手向量）。剩余入站方向 hysteria2/tuic/shadowtls/ssh 为矩阵 PLANNED。
 8. ~~Clash API 兼容层与连接级观测~~ **已实现并 e2e + 浏览器实测验证**；~~v2ray StatsService gRPC API~~ **已实现并 e2e 验证**；~~experimental.cache_file 缓存持久化~~ **已实现并 e2e 验证**。
 
 ## 8. 提交历史（里程碑）
@@ -134,3 +134,10 @@ cargo fmt --all --check
 - `docs/FEATURE_MATRIX.md`、`docs/PROTOCOL_MATRIX.md`、`docs/LICENSE_NOTES.md`
 - `docs/reference-analysis/REFERENCE_ANALYSIS.md`、`ATOMDNS_ANALYSIS.md`
 - `.project/PROJECT_STATE.md`、`CURRENT_PHASE.md`、`NEXT_TASKS.md`、`DECISIONS.md`、`BLOCKERS.md`、`DEBT.md`、`SESSION_LOG.md`
+
+## 10. 最新状态补充（2026-12-03 接手）
+
+- 工作区恢复跨平台编译：`anovex-platform` 的 TUN/`geteuid`、`anovex-probe` 的 ICMP 全部按 `cfg(target_os="linux")` 隔离，非 Linux 返回明确 `Unsupported`；CI 新增 `windows-portability` 任务（Windows clippy `-D warnings`）。
+- TUN 数据面补齐 UDP 与 IPv6：`anovex-protocol/tun.rs` 支持 IPv4/IPv6 TCP 终止与 IPv4/IPv6 UDP（每本地 socket 建 `OutboundUdp` session，每包携带绝对目标）；新增 IPv6 TCP/UDP e2e 与 UDP 校验和单测；smoltcp 开启 `proto-ipv6`。
+- WireGuard 改为标准线格式：BLAKE2s-256 / HMAC-BLAKE2s KDF、148B initiation / 92B response、MAC1（keyed BLAKE2s-128）与 MAC2/cookie reply 消费、零 psk2 语义；新增独立 Python 参考实现生成的字节级握手向量（initiation/response/chain key/transport keys 全匹配），不再有“与原生 WireGuard 不互通”的限制。
+- 补测并接线验证：direct 入站、HTTP CONNECT 出站（runtime e2e）；selector 切换与 loadbalance 轮询单测；修正 Windows 下 TOML 路径转义导致的 geo/cache_file 测试失败。

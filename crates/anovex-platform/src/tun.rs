@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
@@ -22,11 +23,16 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 
 // Linux TUN ioctl definitions (from linux/if_tun.h). Kept local to avoid a libc-version dependency.
+#[cfg(target_os = "linux")]
 const TUNSETIFF: u64 = 0x4004_54ca;
+#[cfg(target_os = "linux")]
 const IFF_TUN: i16 = 0x0001;
+#[cfg(target_os = "linux")]
 const IFF_NO_PI: i16 = 0x1000;
+#[cfg(target_os = "linux")]
 const IFNAMSIZ: usize = 16;
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct Ifreq {
     ifr_name: [u8; IFNAMSIZ],
@@ -34,6 +40,7 @@ struct Ifreq {
     ifr_padding: [u8; 22], // union sockaddr + remainder; 40 bytes total on 64-bit
 }
 
+#[cfg(target_os = "linux")]
 impl Ifreq {
     fn new(name: &str, flags: i16) -> Self {
         let mut req = Ifreq {
@@ -57,6 +64,8 @@ pub enum TunError {
     Ioctl(#[source] io::Error),
     #[error("invalid interface name")]
     InvalidName,
+    #[error("TUN devices are only supported on Linux")]
+    Unsupported,
 }
 
 /// Configuration shared by TUN device implementations.
@@ -79,97 +88,164 @@ impl Default for TunConfig {
 // Linux TUN device
 // ---------------------------------------------------------------------------
 
-/// A real Linux TUN device. Only constructible when the host grants `CAP_NET_ADMIN`.
-pub struct LinuxTunDevice {
-    fd: std::fs::File,
-    mtu: usize,
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+
+    /// A real Linux TUN device. Only constructible when the host grants `CAP_NET_ADMIN`.
+    pub struct LinuxTunDevice {
+        fd: std::fs::File,
+        mtu: usize,
+    }
+
+    impl LinuxTunDevice {
+        pub fn open(config: &TunConfig) -> Result<Self, TunError> {
+            if config.name.is_empty() || config.name.len() >= IFNAMSIZ {
+                return Err(TunError::InvalidName);
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/net/tun")
+                .map_err(TunError::Open)?;
+            let mut req = Ifreq::new(&config.name, IFF_TUN | IFF_NO_PI);
+            // SAFETY: `req` is a valid `Ifreq` and TUNSETIFF expects a pointer to it.
+            let rc = unsafe {
+                libc::ioctl(
+                    file.as_raw_fd(),
+                    TUNSETIFF as libc::c_ulong,
+                    &mut req as *mut Ifreq,
+                )
+            };
+            if rc < 0 {
+                return Err(TunError::Ioctl(io::Error::last_os_error()));
+            }
+            Ok(Self {
+                fd: file,
+                mtu: config.mtu,
+            })
+        }
+
+        pub fn raw_fd(&self) -> RawFd {
+            self.fd.as_raw_fd()
+        }
+
+        fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            use std::os::fd::AsRawFd;
+            // SAFETY: buf is a valid writable slice; read up to its length.
+            let n = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }
+    }
+
+    pub struct TunRxToken(Vec<u8>);
+    impl RxToken for TunRxToken {
+        fn consume<R, F>(self, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = self.0;
+            f(&mut buf)
+        }
+    }
+
+    pub struct TunTxToken {
+        fd: RawFd,
+        mtu: usize,
+    }
+    impl TxToken for TunTxToken {
+        fn consume<R, F>(self, len: usize, f: F) -> R
+        where
+            F: FnOnce(&mut [u8]) -> R,
+        {
+            let mut buf = vec![0u8; len.min(self.mtu * 2)];
+            let r = f(&mut buf);
+            // SAFETY: buf initialized by the closure; write exactly its produced length.
+            let n = unsafe {
+                libc::write(
+                    self.fd,
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len().min(len),
+                )
+            };
+            let _ = n;
+            r
+        }
+    }
+
+    impl Device for LinuxTunDevice {
+        type RxToken<'a>
+            = TunRxToken
+        where
+            Self: 'a;
+        type TxToken<'a>
+            = TunTxToken
+        where
+            Self: 'a;
+
+        fn receive(
+            &mut self,
+            _timestamp: Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let mut buf = vec![0u8; self.mtu * 2];
+            let n = self.read_packet(&mut buf).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.truncate(n);
+            Some((
+                TunRxToken(buf),
+                TunTxToken {
+                    fd: self.raw_fd(),
+                    mtu: self.mtu,
+                },
+            ))
+        }
+
+        fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+            Some(TunTxToken {
+                fd: self.raw_fd(),
+                mtu: self.mtu,
+            })
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ip;
+            caps.max_transmission_unit = self.mtu;
+            caps
+        }
+    }
 }
 
+#[cfg(target_os = "linux")]
+pub use linux::LinuxTunDevice;
+
+/// Non-Linux stub: constructing a kernel TUN device is unsupported, and reports it explicitly
+/// instead of failing to compile the whole workspace on other targets.
+#[cfg(not(target_os = "linux"))]
+pub struct LinuxTunDevice;
+
+#[cfg(not(target_os = "linux"))]
 impl LinuxTunDevice {
-    pub fn open(config: &TunConfig) -> Result<Self, TunError> {
-        if config.name.is_empty() || config.name.len() >= IFNAMSIZ {
-            return Err(TunError::InvalidName);
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/net/tun")
-            .map_err(TunError::Open)?;
-        let mut req = Ifreq::new(&config.name, IFF_TUN | IFF_NO_PI);
-        // SAFETY: `req` is a valid `Ifreq` and TUNSETIFF expects a pointer to it.
-        let rc = unsafe {
-            libc::ioctl(
-                file.as_raw_fd(),
-                TUNSETIFF as libc::c_ulong,
-                &mut req as *mut Ifreq,
-            )
-        };
-        if rc < 0 {
-            return Err(TunError::Ioctl(io::Error::last_os_error()));
-        }
-        Ok(Self {
-            fd: file,
-            mtu: config.mtu,
-        })
-    }
-
-    pub fn raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: buf is a valid writable slice; read up to its length.
-        let n = unsafe {
-            libc::read(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
+    pub fn open(_config: &TunConfig) -> Result<Self, TunError> {
+        Err(TunError::Unsupported)
     }
 }
 
-pub struct TunRxToken(Vec<u8>);
-impl RxToken for TunRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = self.0;
-        f(&mut buf)
-    }
-}
-
-pub struct TunTxToken {
-    fd: RawFd,
-    mtu: usize,
-}
-impl TxToken for TunTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buf = vec![0u8; len.min(self.mtu * 2)];
-        let r = f(&mut buf);
-        // SAFETY: buf initialized by the closure; write exactly its produced length.
-        let n = unsafe {
-            libc::write(
-                self.fd,
-                buf.as_ptr() as *const libc::c_void,
-                buf.len().min(len),
-            )
-        };
-        let _ = n;
-        r
-    }
-}
-
+/// The stub never yields packets; `open()` always fails first, but implementing the trait keeps
+/// the shared `TunBridge` type usable on every target.
+#[cfg(not(target_os = "linux"))]
 impl Device for LinuxTunDevice {
     type RxToken<'a>
         = TunRxToken
@@ -181,33 +257,45 @@ impl Device for LinuxTunDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let mut buf = vec![0u8; self.mtu * 2];
-        let n = self.read_packet(&mut buf).ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.truncate(n);
-        Some((
-            TunRxToken(buf),
-            TunTxToken {
-                fd: self.raw_fd(),
-                mtu: self.mtu,
-            },
-        ))
+        None
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(TunTxToken {
-            fd: self.raw_fd(),
-            mtu: self.mtu,
-        })
+        None
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
+        caps.max_transmission_unit = 1500;
         caps
+    }
+}
+
+/// Placeholder token types for the non-Linux stub (never constructed).
+#[cfg(not(target_os = "linux"))]
+pub struct TunRxToken;
+#[cfg(not(target_os = "linux"))]
+pub struct TunTxToken;
+
+#[cfg(not(target_os = "linux"))]
+impl RxToken for TunRxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        f(&mut [])
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl TxToken for TunTxToken {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        f(&mut buf)
     }
 }
 

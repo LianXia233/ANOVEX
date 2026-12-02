@@ -5,7 +5,7 @@
 //! payload is relayed through the mock outbound and the response is wrapped back into IPv4/TCP
 //! segments. No kernel TUN device or CAP_NET_ADMIN is needed.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,10 @@ use anovex_route::outbound::{
 };
 use async_trait::async_trait;
 use smoltcp::phy::ChecksumCapabilities;
-use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, TcpPacket, TcpRepr, TcpSeqNumber};
+use smoltcp::wire::{
+    IpAddress, IpProtocol, Ipv4Packet, Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, TcpRepr,
+    TcpSeqNumber,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -274,6 +277,171 @@ async fn tun2socks_handshake_and_relay() {
 
     let target = captured.lock().unwrap().clone().unwrap();
     assert_eq!(target, "93.184.216.34:80", "unexpected outbound target");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tcp6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    sport: u16,
+    dport: u16,
+    control: smoltcp::wire::TcpControl,
+    seq: TcpSeqNumber,
+    ack: Option<TcpSeqNumber>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let caps = ChecksumCapabilities::default();
+    let tcp_repr = TcpRepr {
+        src_port: sport,
+        dst_port: dport,
+        control,
+        seq_number: seq,
+        ack_number: ack,
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: Some(1460),
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        payload,
+    };
+    let tcp_len = tcp_repr.buffer_len();
+    let ip_repr = Ipv6Repr {
+        src_addr: Ipv6Address::from(src),
+        dst_addr: Ipv6Address::from(dst),
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp_len,
+        hop_limit: 64,
+    };
+    let mut buf = vec![0u8; ip_repr.buffer_len() + tcp_len];
+    {
+        let mut ip = Ipv6Packet::new_unchecked(&mut buf[..ip_repr.buffer_len()]);
+        ip_repr.emit(&mut ip);
+    }
+    {
+        let mut tcp = TcpPacket::new_unchecked(&mut buf[ip_repr.buffer_len()..]);
+        tcp_repr.emit(
+            &mut tcp,
+            &IpAddress::Ipv6(Ipv6Address::from(src)),
+            &IpAddress::Ipv6(Ipv6Address::from(dst)),
+            &caps,
+        );
+    }
+    buf
+}
+
+fn parse_tcp6(pkt: &[u8]) -> (Ipv6Addr, Ipv6Addr, TcpInfo) {
+    let ip = Ipv6Packet::new_checked(pkt).expect("bad ipv6 header");
+    let caps = ChecksumCapabilities::default();
+    let r = TcpRepr::parse(
+        &TcpPacket::new_checked(ip.payload()).expect("bad tcp header"),
+        &IpAddress::Ipv6(ip.src_addr()),
+        &IpAddress::Ipv6(ip.dst_addr()),
+        &caps,
+    )
+    .expect("bad tcp repr");
+    (
+        Ipv6Addr::from(ip.src_addr()),
+        Ipv6Addr::from(ip.dst_addr()),
+        TcpInfo {
+            control: r.control,
+            seq: r.seq_number.0,
+            ack: r.ack_number.map(|a| a.0),
+            payload: r.payload.to_vec(),
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tun2socks_ipv6_handshake_and_relay() {
+    let dev = MemoryTunDevice::new(1500);
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let outbound = Arc::new(EchoOutbound {
+        target: captured.clone(),
+    });
+    let bridge = TunBridge::new(TunBridgeConfig::default(), outbound, dev.clone());
+    let shutdown = CancellationToken::new();
+    let task = {
+        let s = shutdown.clone();
+        tokio::spawn(async move { bridge.run(s).await })
+    };
+
+    let app = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    let remote = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x34);
+    let sport = 50010u16;
+    let dport = 443u16;
+
+    dev.inject(build_tcp6(
+        app,
+        remote,
+        sport,
+        dport,
+        smoltcp::wire::TcpControl::Syn,
+        TcpSeqNumber(2000),
+        None,
+        b"",
+    ));
+    let synack = loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let out = dev.drain_outbound();
+        if let Some(p) = out.into_iter().find(|p| {
+            if p.len() < 40 || p[0] >> 4 != 6 {
+                return false;
+            }
+            let (_, _, r) = parse_tcp6(p);
+            matches!(r.control, smoltcp::wire::TcpControl::Syn) && r.ack.is_some()
+        }) {
+            break p;
+        }
+    };
+    let (sip, dip, synack_repr) = parse_tcp6(&synack);
+    assert_eq!(sip, remote);
+    assert_eq!(dip, app);
+    let our_isn = synack_repr.seq;
+    let client_ack = synack_repr.ack.unwrap();
+
+    dev.inject(build_tcp6(
+        app,
+        remote,
+        sport,
+        dport,
+        smoltcp::wire::TcpControl::None,
+        TcpSeqNumber(client_ack),
+        Some(TcpSeqNumber(our_isn.wrapping_add(1))),
+        b"",
+    ));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    dev.inject(build_tcp6(
+        app,
+        remote,
+        sport,
+        dport,
+        smoltcp::wire::TcpControl::Psh,
+        TcpSeqNumber(client_ack),
+        Some(TcpSeqNumber(our_isn.wrapping_add(1))),
+        b"PING6",
+    ));
+    let echo = loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let out = dev.drain_outbound();
+        if let Some(p) = out.into_iter().find(|p| {
+            if p.len() < 40 || p[0] >> 4 != 6 {
+                return false;
+            }
+            let (_, _, r) = parse_tcp6(p);
+            !r.payload.is_empty() && r.payload.starts_with(b"ECHO:")
+        }) {
+            break p;
+        }
+    };
+    let (_, _, echo_repr) = parse_tcp6(&echo);
+    assert_eq!(echo_repr.payload, b"ECHO:PING6");
+
+    let target = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(target, "[2001:db8::34]:443");
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

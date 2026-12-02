@@ -1,4 +1,5 @@
 //! Tests use a real temporary resolv.conf and the simulate path, so they work without root.
+#![cfg(target_os = "linux")]
 
 use std::net::SocketAddr;
 

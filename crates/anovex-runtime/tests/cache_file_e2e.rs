@@ -76,7 +76,7 @@ fn tmp_cache_path(tag: &str) -> String {
             std::process::id()
         ))
         .to_string_lossy()
-        .to_string()
+        .replace('\\', "/")
 }
 
 #[tokio::test]
