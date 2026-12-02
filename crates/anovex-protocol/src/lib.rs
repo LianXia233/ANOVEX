@@ -17,6 +17,7 @@ pub mod shadow;
 pub mod shadowtls;
 pub mod ssh;
 pub mod tls_server;
+pub mod tor;
 pub mod transport;
 pub mod trojan;
 pub mod tuic;

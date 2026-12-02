@@ -32,6 +32,7 @@ impl Outbound {
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Ssh(_) => "ssh",
+            OutboundKind::Tor(_) => "tor",
             OutboundKind::Selector(_) => "selector",
             OutboundKind::UrlTest(_) => "urltest",
             OutboundKind::Fallback(_) => "fallback",
@@ -66,6 +67,7 @@ pub enum OutboundKind {
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
     Ssh(SshOutboundOptions),
+    Tor(TorOutboundOptions),
     Selector(GroupOutboundOptions),
     UrlTest(UrlTestOutboundOptions),
     Fallback(GroupOutboundOptions),
@@ -383,6 +385,35 @@ pub struct SshOutboundOptions {
     pub connect_timeout: Option<DurationValue>,
 }
 
+/// Tor outbound options. Mirrors sing-box `option/tor.go`.
+///
+/// `server`/`server_port` point at a Tor SocksPort (default `127.0.0.1:9050`). The remaining
+/// fields are accepted for configuration parity with sing-box; spawning/supervising the Tor
+/// daemon is delegated to an external supervisor and is not part of the proxy data plane.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TorOutboundOptions {
+    /// Tor SocksPort host. Defaults to `127.0.0.1`.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Tor SocksPort. Defaults to `9050`.
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub data_directory: Option<String>,
+    /// `torrc` key/value options (parity with sing-box).
+    #[serde(default)]
+    pub torrc: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupOutboundOptions {
@@ -461,6 +492,7 @@ impl Outbound {
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "ssh" => OutboundKind::Ssh(typed(&context, opts)?),
+            "tor" => OutboundKind::Tor(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
             "urltest" => OutboundKind::UrlTest(typed(&context, opts)?),
             "fallback" => OutboundKind::Fallback(typed(&context, opts)?),
@@ -470,7 +502,7 @@ impl Outbound {
                     context,
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
-                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, ssh, \
+                         direct, block, socks, http, shadowsocks, vmess, vless, trojan, ssh, tor, \
                          anytls, naive, hysteria2, tuic, shadowtls, selector, urltest, fallback, \
                          loadbalance)"
                     ),

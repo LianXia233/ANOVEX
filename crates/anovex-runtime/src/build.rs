@@ -1306,6 +1306,9 @@ fn build_route(
                 .map_err(BuildError::Config)?;
                 Arc::new(ssh)
             }
+            OutboundKind::Tor(opts) => {
+                Arc::new(anovex_protocol::tor::TorOutbound::new(&outbound.tag, opts))
+            }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)
             | OutboundKind::Fallback(_)

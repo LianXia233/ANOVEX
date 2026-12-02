@@ -680,6 +680,23 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::Tor(o) => {
+                    if let Some(server) = &o.server {
+                        if server.is_empty() {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].server", outbound.tag),
+                                "tor server must not be empty",
+                            ));
+                        }
+                    }
+                    if o.server_port.is_some_and(|p| p == 0) {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].server_port", outbound.tag),
+                            "tor server_port must be > 0",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Selector(o) | OutboundKind::Fallback(o) => {
                     validate_group(&o.outbounds, &outbound.tag, &tags)?;
                     if let Some(default) = &o.default {
@@ -1094,6 +1111,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Ssh(o) => o.detour.as_deref(),
+        OutboundKind::Tor(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
         OutboundKind::UrlTest(o) => o.detour.as_deref(),
         OutboundKind::LoadBalance(o) => o.detour.as_deref(),
