@@ -67,7 +67,7 @@ impl Counters {
     pub fn connection_closed(&self) {
         let prev = self
             .connections_active
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(1))
             });
         debug_assert!(prev.is_ok());
