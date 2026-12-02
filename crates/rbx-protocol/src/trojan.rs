@@ -176,6 +176,7 @@ pub struct TrojanOutbound {
     alpn: Vec<String>,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
+    ws: Option<crate::transport::WsConfig>,
 }
 
 impl TrojanOutbound {
@@ -197,7 +198,14 @@ impl TrojanOutbound {
             alpn,
             dialer: DirectDialer::new("trojan-out", timeout),
             timeout,
+            ws: None,
         }
+    }
+
+    /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
+    pub fn with_ws(mut self, config: crate::transport::WsConfig) -> Self {
+        self.ws = Some(config);
+        self
     }
 }
 
@@ -269,7 +277,18 @@ impl TrojanOutbound {
         let tls = connector.connect(server_name, stream).await.map_err(|e| {
             OutboundError::Io(io::Error::other(format!("trojan TLS handshake: {e}")))
         })?;
-        Ok(Box::new(tls))
+        match &self.ws {
+            Some(ws) => {
+                let host = ws.host.clone().unwrap_or_else(|| self.server.host_string());
+                let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
+                    .await
+                    .map_err(|e| {
+                        OutboundError::Io(io::Error::other(format!("trojan WS handshake: {e}")))
+                    })?;
+                Ok(Box::new(stream))
+            }
+            None => Ok(Box::new(tls)),
+        }
     }
 }
 

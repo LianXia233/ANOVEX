@@ -122,6 +122,8 @@ pub struct TrojanInboundOptions {
     pub password: String,
     #[serde(default)]
     pub tls: Option<crate::tls::InboundTlsOptions>,
+    #[serde(default)]
+    pub transport: Option<crate::transport::TransportOptions>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

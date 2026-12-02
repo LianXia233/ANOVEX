@@ -158,7 +158,7 @@ impl Config {
                             )?;
                         }
                     }
-                    validate_transport_vless(o.transport.as_ref(), &inbound.tag)?;
+                    validate_transport_ws(o.transport.as_ref(), &inbound.tag)?;
                     register_listener(
                         &mut listeners,
                         o.listen.as_deref(),
@@ -308,6 +308,7 @@ impl Config {
                             ))
                         }
                     }
+                    validate_transport_ws(o.transport.as_ref(), &inbound.tag)?;
                     register_listener(
                         &mut listeners,
                         o.listen.as_deref(),
@@ -499,7 +500,7 @@ impl Config {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
                     validate_tls(o.tls.as_ref(), &outbound.tag)?;
-                    validate_transport_vless(o.transport.as_ref(), &outbound.tag)?;
+                    validate_transport_ws(o.transport.as_ref(), &outbound.tag)?;
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                     if o.flow
                         .as_deref()
@@ -537,7 +538,7 @@ impl Config {
                             ))
                         }
                     }
-                    validate_transport(o.transport.as_ref(), &outbound.tag)?;
+                    validate_transport_ws(o.transport.as_ref(), &outbound.tag)?;
                     if o.multiplex.is_some() {
                         return Err(ConfigError::unsupported(
                             format!("outbounds[{}]", outbound.tag),
@@ -1161,9 +1162,9 @@ fn validate_tls(tls: Option<&OutboundTlsOptions>, tag: &str) -> Result<(), Confi
     Ok(())
 }
 
-/// VLESS supports the native WebSocket transport in addition to plain TCP. Other protocols
-/// (VMess, Trojan, ...) still go through the strict `validate_transport` and reject WS for now.
-fn validate_transport_vless(
+/// VLESS and Trojan support the native WebSocket transport in addition to plain TCP. Other
+/// protocols (VMess, ...) still go through the strict `validate_transport` and reject WS.
+fn validate_transport_ws(
     transport: Option<&TransportOptions>,
     tag: &str,
 ) -> Result<(), ConfigError> {
@@ -1184,7 +1185,9 @@ fn validate_transport_vless(
         }
         other => Err(ConfigError::unsupported(
             format!("outbounds[{tag}].transport"),
-            format!("transport `{other}` is not implemented for vless in this build (tcp, ws)"),
+            format!(
+                "transport `{other}` is not implemented for this protocol in this build (tcp, ws)"
+            ),
         )),
     }
 }

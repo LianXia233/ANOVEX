@@ -226,14 +226,18 @@ pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildErr
                 let alpn = tls.alpn.clone().unwrap_or_default();
                 let config = rbx_protocol::tls_server::server_config(&cert_pem, &key_pem, &alpn)
                     .map_err(BuildError::Io)?;
-                Arc::new(rbx_protocol::inbound::trojan::TrojanInbound::new(
+                let inbound = rbx_protocol::inbound::trojan::TrojanInbound::new(
                     inbound.tag.clone(),
                     opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
                     opts.listen_port.unwrap_or(0),
                     opts.password.clone(),
                     Some(tokio_rustls::TlsAcceptor::from(config)),
                     Duration::from_secs(10),
-                ))
+                );
+                Arc::new(match ws_config(opts.transport.as_ref()) {
+                    Some(ws) => inbound.with_ws(ws),
+                    None => inbound,
+                })
             }
             InboundKind::Vless(opts) => {
                 let mut users = Vec::with_capacity(opts.users.len());
@@ -740,7 +744,7 @@ fn build_route(
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
-                Arc::new(rbx_protocol::trojan::TrojanOutbound::new(
+                let trojan = rbx_protocol::trojan::TrojanOutbound::new(
                     outbound.tag.clone(),
                     parse_host_addr(&opts.server, port),
                     opts.password.clone(),
@@ -748,7 +752,11 @@ fn build_route(
                     insecure,
                     alpn,
                     Duration::from_secs(10),
-                ))
+                );
+                Arc::new(match ws_config(opts.transport.as_ref()) {
+                    Some(ws) => trojan.with_ws(ws),
+                    None => trojan,
+                })
             }
             OutboundKind::Vless(opts) => {
                 let uuid = rbx_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
