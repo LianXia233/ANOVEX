@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- `dns.client_subnet`（EDNS Client Subnet，RFC 7871）：报文层新增 `set_client_subnet`/`client_subnet`（option code 8，IPv4/IPv6、source/scope 前缀、按前缀截断地址、无 OPT 时自动创建），DnsEngine 按 `dns.client_subnet` 配置在出站查询注入 ECS；报文往返单测 + 真 UDP 上游 E2E。
 - `dns.disable_expire`：缓存条目永不过期，TTL 保持原始值不递减，仅由 LRU 压力或手动清除移除（`DnsCache::with_disable_expire`；get/get_optimistic/purge_expired/快照均遵守）。全局与组缓存接线，单测 + E2E 验证配置驱动。
 - `dns.reverse_mapping` 反向映射：DNS 解析时为 A/AAAA 记录建立 `IP → domain` 的 TTL 有界映射（`anovex-dns/reverse.rs`），DnsEngine 缓存命中与上游响应均记录；`reverse_lookup()` API；Clash `/connections` 与 WS 快照在目标无域名时用反查补全 host。真 UDP 上游 E2E 验证开关语义。
 - HTTP/2 CONNECT 传输（`transport/http2`）：anovex-protocol 新增 `http2.rs`（client 以 authority-form CONNECT 建流、server 校验并桥接原始字节流，无 gRPC 帧）；trojan/vless 入站与出站 `with_http2` + ALPN h2；build.rs `http_transport` 分发与 validate 放开 http2；真实 TLS h2 隧道 e2e。

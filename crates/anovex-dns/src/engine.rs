@@ -31,6 +31,8 @@ pub struct DnsEngineConfig {
     pub counters: Arc<Counters>,
     /// Records `A`/`AAAA` answers as `IP → domain` mappings when enabled (`dns.reverse_mapping`).
     pub reverse_mapping: bool,
+    /// EDNS Client Subnet CIDR (RFC 7871) attached to outgoing queries (`dns.client_subnet`).
+    pub client_subnet: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -53,6 +55,7 @@ pub struct DnsEngine {
     config: DnsEngineConfig,
     audit: Arc<crate::audit::AuditLog>,
     reverse: Arc<crate::reverse::ReverseMapping>,
+    client_subnet: Option<String>,
     optimistic_window: Duration,
     inflight: Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
     health: Mutex<HashMap<String, Health>>,
@@ -63,12 +66,12 @@ pub struct DnsEngine {
 
 impl DnsEngine {
     pub fn new(config: DnsEngineConfig) -> Arc<Self> {
+        let reverse_mapping = config.reverse_mapping;
+        let client_subnet = config.client_subnet.clone();
         Arc::new(Self {
             audit: crate::audit::AuditLog::new(4096),
-            reverse: Arc::new(crate::reverse::ReverseMapping::new(
-                config.reverse_mapping,
-                4096,
-            )),
+            reverse: Arc::new(crate::reverse::ReverseMapping::new(reverse_mapping, 4096)),
+            client_subnet,
             optimistic_window: Duration::from_secs(300),
             config,
             inflight: Mutex::new(HashMap::new()),
@@ -249,7 +252,22 @@ impl DnsEngine {
                 }
             }
         }
-        let outcome = self.dispatch(query, &question, target, meta).await;
+        // Attach EDNS Client Subnet to the query sent upstream. The cache key is derived from
+        // the question only, so the ECS hint does not fragment the cache (matching this core's
+        // keying model); it still reaches the upstream for geo-steered answers.
+        let upstream_query = match &self.client_subnet {
+            Some(cidr) => {
+                let mut q = query.clone();
+                if let Err(e) = q.set_client_subnet(cidr) {
+                    tracing::warn!(error = %e, "failed to apply dns.client_subnet");
+                }
+                q
+            }
+            None => query.clone(),
+        };
+        let outcome = self
+            .dispatch(&upstream_query, &question, target, meta)
+            .await;
         let latency_ms = started.elapsed().as_millis() as u64;
         self.audit.record(crate::audit::QueryRecord {
             name: question.name.to_string(),

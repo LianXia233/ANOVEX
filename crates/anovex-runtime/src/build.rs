@@ -575,6 +575,7 @@ fn build_dns(
         retries: 2,
         counters,
         reverse_mapping: opts.reverse_mapping,
+        client_subnet: opts.client_subnet.clone(),
     });
 
     let dns_server = match opts.listen_port {

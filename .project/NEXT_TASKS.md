@@ -7,6 +7,7 @@
 
 ## P1 - High
 - [x] DNS-016 分流组（`[[dns.groups]]`，组内并发择优 + 独立缓存）
+- [x] DNS-029 `dns.client_subnet`（EDNS Client Subnet，RFC 7871）：Message::set_client_subnet/client_subnet（option code 8，v4/v6 + 前缀长度 + 截断地址），DnsEngine 配置接线在发出查询注入 ECS；单测 + 真 UDP 上游 E2E 验证 CIDR 上线
 - [x] DNS-028 `dns.disable_expire` 缓存永不过期（DnsCache::with_disable_expire；get/get_optimistic/purge_expired/snapshot 全程跳过过期与 TTL 递减；build.rs 全局+组缓存接线；单测+E2E 配置驱动验证）
 - [x] DNS-027 `dns.reverse_mapping` 反向映射（anovex-dns/reverse.rs TTL 有界 IP→domain 表；DnsEngine 缓存命中/上游响应记录；`reverse_lookup()` API；Clash /connections + WS 快照 host 补全；真 UDP 上游 E2E）
 - [x] DNS-026 DNS detour（`dns.servers[].detour`：anovex-common 新增 StreamConnector/BoxedStream 抽象，DirectDialer 与 anovex-route OutboundConnector 实现；DNS TCP/DoT transport 改走 connector；build 顺序调整为出站先于 DNS；真 TCP DNS 上游经 direct 出站 e2e，未知出站/udp detour 拒绝校验）

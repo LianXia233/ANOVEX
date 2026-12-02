@@ -311,6 +311,59 @@ impl Message {
         });
     }
 
+    /// Attaches an EDNS Client Subnet option (RFC 7871, option code 8) to the OPT record,
+    /// creating the OPT record when absent. `cidr` is an IP network such as `1.2.3.0/24` or
+    /// `2001:db8::/32`. The address field carries only `ceil(prefix/8)` bytes per the RFC.
+    pub fn set_client_subnet(&mut self, cidr: &str) -> Result<(), String> {
+        use std::net::IpAddr;
+
+        let net: ipnet::IpNet = cidr
+            .parse()
+            .map_err(|e| format!("invalid client_subnet `{cidr}`: {e}"))?;
+        let prefix = net.prefix_len();
+        let (family, addr): (u16, IpAddr) = match net {
+            ipnet::IpNet::V4(v4) => (1, IpAddr::V4(v4.network())),
+            ipnet::IpNet::V6(v6) => (2, IpAddr::V6(v6.network())),
+        };
+        let octets: Vec<u8> = match addr {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        let addr_len = (prefix as usize).div_ceil(8);
+        let mut data = Vec::with_capacity(4 + addr_len);
+        data.extend_from_slice(&family.to_be_bytes());
+        data.push(prefix);
+        data.push(0); // SCOPE PREFIX-LEN: 0 on queries.
+        data.extend_from_slice(&octets[..addr_len]);
+
+        // Ensure an OPT record exists (default 1232 payload, no DNSSEC).
+        if !self.additionals.iter().any(|r| r.rtype == RecordType::Opt) {
+            self.set_edns(MAX_UDP_PAYLOAD, false);
+        }
+        if let Some(opt) = self
+            .additionals
+            .iter_mut()
+            .find(|r| r.rtype == RecordType::Opt)
+        {
+            if let RData::Opt { options } = &mut opt.rdata {
+                options.retain(|(code, _)| *code != 8);
+                options.push((8, data));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the EDNS Client Subnet option data (code 8) if present.
+    pub fn client_subnet(&self) -> Option<&[u8]> {
+        self.edns().and_then(|opt| match &opt.rdata {
+            RData::Opt { options } => options
+                .iter()
+                .find(|(code, _)| *code == 8)
+                .map(|(_, data)| data.as_slice()),
+            _ => None,
+        })
+    }
+
     /// Extended response code combining the header bits with the EDNS extended bits.
     pub fn response_code(&self) -> ResponseCode {
         let low = self.header.rcode_low().code();
@@ -430,6 +483,37 @@ mod tests {
         let mut m = Message::new_query(0x1234, Name::parse("example.com").unwrap(), RecordType::A);
         m.set_edns(MAX_UDP_PAYLOAD, false);
         m
+    }
+
+    #[test]
+    fn edns_client_subnet_v4_roundtrip() {
+        let mut m = query();
+        m.set_client_subnet("1.2.3.0/24").unwrap();
+        let ecs = m.client_subnet().expect("ECS option present");
+        assert_eq!(ecs.len(), 7); // family(2) + src(1) + scope(1) + 3 address bytes
+        assert_eq!(&ecs[..4], &[0, 1, 24, 0]); // family=1 (IPv4), source=/24, scope=0
+        assert_eq!(&ecs[4..], &[1, 2, 3]);
+
+        // Option survives wire encode/decode.
+        let parsed = Message::parse(&m.to_bytes()).unwrap();
+        assert_eq!(parsed.client_subnet(), Some(ecs));
+    }
+
+    #[test]
+    fn edns_client_subnet_v6_and_creates_opt() {
+        let mut m = Message::new_query(1, Name::parse("v6.example").unwrap(), RecordType::A);
+        assert!(m.edns().is_none());
+        m.set_client_subnet("2001:db8::/32").unwrap();
+        assert!(m.edns().is_some());
+        let ecs = m.client_subnet().unwrap();
+        assert_eq!(&ecs[..4], &[0, 2, 32, 0]); // family=2 (IPv6)
+        assert_eq!(ecs.len(), 8); // 4 + 4 address bytes
+    }
+
+    #[test]
+    fn invalid_client_subnet_is_rejected() {
+        let mut m = query();
+        assert!(m.set_client_subnet("not-a-cidr").is_err());
     }
 
     #[test]

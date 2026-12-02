@@ -232,3 +232,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：cache.rs +1 单测（短 TTL 条目 sleep 后普通缓存淘汰、disable_expire 缓存保留原 TTL 且不 purge）；`disable_expire_e2e.rs` +1（真 UDP 上游，验证 flag 从 config 传到 cache、缓存命中仍工作）。
 - 全量闭环：`cargo test --workspace`（226 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → client_subnet(EDNS)。
+
+## 2026-12-03 dns.client_subnet（EDNS Client Subnet, RFC 7871）
+- 背景：`dns.client_subnet` 仅存在配置层（dns.rs:50），数据面缺失。RData::Opt{options:Vec<(u16,Vec<u8>)>} 已支持 EDNS option 编解码，ECS 即 option code 8。
+- `anovex-dns/message.rs`：新增 `set_client_subnet(cidr)`——解析 ipnet::IpNet，family=1(v4)/2(v6)，data=[family BE][source prefix][scope=0][addr 前 ceil(prefix/8) 字节]；无 OPT 记录时自动 set_edns；替换已有 code 8 option；`client_subnet()` getter 返回 option 8 数据。3 单测（v4 往返、v6+自动建 OPT、非法 CIDR 拒绝）。
+- 接入：DnsEngineConfig 加 `client_subnet: Option<String>`；DnsEngine 存 client_subnet，query() 在 dispatch 前对发出的 query clone 注入 ECS（CacheKey 仅基于 question，不含 ECS，缓存不分片；insert 会移除 OPT，故缓存无 ECS 残留）；build.rs 传 opts.client_subnet。
+- E2E：`client_subnet_e2e.rs` +2（真 UDP 上游捕获 ECS option 验证 family/source/地址；无配置时上游不见 ECS）。
+- 修复：clippy manual_div_ceil（(prefix+7)/8 → div_ceil(8)）。
+- 全量闭环：`cargo test --workspace`（231 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展 → quic 代理传输 → Clash DNS query 端点 DisableReverseMapping 语义。

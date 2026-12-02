@@ -17,7 +17,7 @@
 
 | 功能 | 参考 | Rust 位置 | 实现 | 测试 | 备注 |
 |---|---|---|---|---|---|
-| 报文编解码 | dns/message | anovex-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、扩展 rcode |
+| 报文编解码 | dns/message | anovex-dns/{name,record,message}.rs | IMPLEMENTED | TESTED | 含压缩指针、EDNS、EDNS Client Subnet、扩展 rcode |
 | DNS Cache/负缓存 | dns/cache | cache.rs | IMPLEMENTED | TESTED | LRU + TTL clamp + stale-while-revalidate + disable_expire 永不过期 |
 | DNS detour | dns.servers[].detour | anovex-common/dial.rs + anovex-route/dns_detour.rs + build.rs | IMPLEMENTED | TESTED（真 TCP DNS 上游经出站 e2e） | tcp/tls 经 StreamConnector+OutboundConnector；udp/quic/h3/https 显式拒绝 |
 | DNS 组级 strategy | dns.groups.strategy | anovex-dns/group.rs | IMPLEMENTED | TESTED（真 UDP 双栈上游 e2e） | prefer_* 排序答案，*_only 过滤地址族并回退其它成员；未指定回退全局 strategy |
