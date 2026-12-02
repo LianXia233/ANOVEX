@@ -46,6 +46,7 @@ enum HttpTransport {
     Upgrade(anovex_protocol::transport::HttpUpgradeConfig),
     Http(anovex_protocol::transport::HttpConfig),
     Grpc(anovex_protocol::grpc::GrpcConfig),
+    Http2(anovex_protocol::http2::Http2Config),
 }
 
 fn http_transport(
@@ -78,6 +79,12 @@ fn http_transport(
         anovex_option::transport::TRANSPORT_GRPC => {
             Some(HttpTransport::Grpc(anovex_protocol::grpc::GrpcConfig {
                 service_name: t.service_name.clone().unwrap_or_default(),
+            }))
+        }
+        anovex_option::transport::TRANSPORT_HTTP2 => {
+            Some(HttpTransport::Http2(anovex_protocol::http2::Http2Config {
+                path: t.path.clone().unwrap_or_else(|| "/".into()),
+                host: t.host.clone(),
             }))
         }
         _ => None,
@@ -312,6 +319,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
                     Some(HttpTransport::Http(h)) => inbound.with_http(h),
                     Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                    Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
                     None => inbound,
                 })
             }
@@ -347,6 +355,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     Some(HttpTransport::Upgrade(hu)) => inbound.with_http_upgrade(hu),
                     Some(HttpTransport::Http(h)) => inbound.with_http(h),
                     Some(HttpTransport::Grpc(g)) => inbound.with_grpc(g),
+                    Some(HttpTransport::Http2(h)) => inbound.with_http2(h),
                     None => inbound,
                 })
             }
@@ -936,6 +945,7 @@ fn build_route(
                     Some(HttpTransport::Upgrade(hu)) => trojan.with_http_upgrade(hu),
                     Some(HttpTransport::Http(h)) => trojan.with_http(h),
                     Some(HttpTransport::Grpc(g)) => trojan.with_grpc(g),
+                    Some(HttpTransport::Http2(h)) => trojan.with_http2(h),
                     None => trojan,
                 })
             }
@@ -964,6 +974,7 @@ fn build_route(
                     Some(HttpTransport::Upgrade(hu)) => vless.with_http_upgrade(hu),
                     Some(HttpTransport::Http(h)) => vless.with_http(h),
                     Some(HttpTransport::Grpc(g)) => vless.with_grpc(g),
+                    Some(HttpTransport::Http2(h)) => vless.with_http2(h),
                     None => vless,
                 };
                 Arc::new(vless)

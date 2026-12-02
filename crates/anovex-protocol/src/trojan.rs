@@ -180,6 +180,7 @@ pub struct TrojanOutbound {
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
     http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
+    http2: Option<crate::http2::Http2Config>,
 }
 
 impl TrojanOutbound {
@@ -205,6 +206,7 @@ impl TrojanOutbound {
             http_upgrade: None,
             http: None,
             grpc: None,
+            http2: None,
         }
     }
 
@@ -213,6 +215,7 @@ impl TrojanOutbound {
         self.http_upgrade = None;
         self.http = None;
         self.grpc = None;
+        self.http2 = None;
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
@@ -240,6 +243,13 @@ impl TrojanOutbound {
     pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
         self.clear_transports();
         self.grpc = Some(config);
+        self
+    }
+
+    /// Enables the HTTP/2 CONNECT transport (TLS ALPN `h2`).
+    pub fn with_http2(mut self, config: crate::http2::Http2Config) -> Self {
+        self.clear_transports();
+        self.http2 = Some(config);
         self
     }
 }
@@ -300,7 +310,7 @@ impl TrojanOutbound {
             .server_name
             .clone()
             .unwrap_or_else(|| self.server.host_string());
-        let alpn = if self.grpc.is_some() {
+        let alpn = if self.grpc.is_some() || self.http2.is_some() {
             vec!["h2".to_string()]
         } else {
             self.alpn.clone()
@@ -326,6 +336,16 @@ impl TrojanOutbound {
             let stream = crate::grpc::client_request(tls, service)
                 .await
                 .map_err(|e| OutboundError::Io(io::Error::other(format!("trojan grpc: {e}"))))?;
+            return Ok(stream);
+        }
+        if let Some(h2) = &self.http2 {
+            let config = crate::http2::Http2Config {
+                path: h2.normalized_path().to_string(),
+                host: h2.host.clone().or_else(|| Some(self.server.host_string())),
+            };
+            let stream = crate::http2::client_request(tls, &config)
+                .await
+                .map_err(|e| OutboundError::Io(io::Error::other(format!("trojan http2: {e}"))))?;
             return Ok(stream);
         }
         if let Some(http) = &self.http {

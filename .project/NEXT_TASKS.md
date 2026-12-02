@@ -35,7 +35,8 @@
 - [x] QUIC 系：hysteria2（已实现并 e2e：quinn+h3 认证 status 233 + TCP 0x401 + UDP datagram）
 - [x] QUIC 系：tuic v5 —— 已实现（quinn，TLS exporter 认证 label=UUID/context=password/32B，TCP `[05 01 ADDR]` bi stream，UDP native datagram + Dissociate，心跳，cubic/new_reno/bbr），真实 QUIC server TCP+UDP e2e 验证
 - [x] QUIC 系：tuic `udp_relay_mode=quic`（UoT）—— 已实现（每包一条 client-initiated uni stream，server 回复走 server-initiated uni stream，packet 线格式与 native 一致复用 build/parse_packet_bytes，按 ASSOC_ID 分流，Dissociate 走 uni stream），真实 UoT server UDP e2e 验证
-- [ ] 代理传输：`http2`（h2 裸流）/ `quic`
+- [x] 代理传输：`http2`（h2 裸流 CONNECT）—— 已实现（anovex-protocol/http2.rs：h2 CONNECT authority-form + 原始字节桥接；trojan/vless 入出站 with_http2；build.rs/validate 接线；真实 TLS h2 e2e 验证）
+- [ ] 代理传输：`quic`（待实现）
 - [x] 协议：shadowtls v3（ClientHello session_id HMAC 握手 + ServerHello server_random 提取 + SHA256 KDF/XOR + HMAC-SHA1 链记录层；真实 ShadowTLS v3 server e2e；option/validate/build 全接线）—— 已实现并 e2e
 - [ ] 协议：ssh / tor / wireguard / REALITY / uTLS
 - [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）

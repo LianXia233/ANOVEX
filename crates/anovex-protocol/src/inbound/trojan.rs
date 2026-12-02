@@ -28,6 +28,7 @@ pub struct TrojanInbound {
     http_upgrade: Option<crate::transport::HttpUpgradeConfig>,
     http: Option<crate::transport::HttpConfig>,
     grpc: Option<crate::grpc::GrpcConfig>,
+    http2: Option<crate::http2::Http2Config>,
 }
 
 impl TrojanInbound {
@@ -50,6 +51,7 @@ impl TrojanInbound {
             http_upgrade: None,
             http: None,
             grpc: None,
+            http2: None,
         }
     }
 
@@ -59,6 +61,7 @@ impl TrojanInbound {
         self.http_upgrade = None;
         self.http = None;
         self.grpc = None;
+        self.http2 = None;
     }
 
     /// Enables the WebSocket transport (RFC 6455) layered on top of TLS.
@@ -86,6 +89,13 @@ impl TrojanInbound {
     pub fn with_grpc(mut self, config: crate::grpc::GrpcConfig) -> Self {
         self.clear_transports();
         self.grpc = Some(config);
+        self
+    }
+
+    /// Enables the HTTP/2 CONNECT transport (TLS ALPN `h2`).
+    pub fn with_http2(mut self, config: crate::http2::Http2Config) -> Self {
+        self.clear_transports();
+        self.http2 = Some(config);
         self
     }
 }
@@ -151,7 +161,30 @@ impl TrojanInbound {
             None => Box::new(stream),
         };
 
-        if let Some(grpc) = &self.grpc {
+        if self.http2.is_some() {
+            let mut connection = h2::server::handshake(stream)
+                .await
+                .map_err(|e| InboundError::Protocol(format!("trojan http2 h2: {e}")))?;
+            while let Some(request) = connection.accept().await {
+                let (request, respond) = request
+                    .map_err(|e| InboundError::Protocol(format!("trojan http2 request: {e}")))?;
+                let bridged = match crate::http2::server_request(request, respond) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "trojan http2 rejected a CONNECT stream");
+                        continue;
+                    }
+                };
+                let me = Arc::clone(&self);
+                let stream_ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    if let Err(e) = me.serve_stream(bridged, peer, stream_ctx).await {
+                        tracing::debug!(error = %e, %peer, "trojan http2 stream ended");
+                    }
+                });
+            }
+            return Ok(());
+        } else if let Some(grpc) = &self.grpc {
             let service = if grpc.service_name.is_empty() {
                 "GunService"
             } else {

@@ -206,3 +206,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 测试：anovex-route/dns_detour.rs +1 单测（connector 双向流 echo）；`anovex-runtime/tests/dns_detour_e2e.rs` +2（真 TCP DNS 上游经 direct 出站 detour resolve 成功；未知出站 config 期拒绝 + udp detour build 期拒绝）。
 - 全量闭环：`cargo test --workspace`（216 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
 - 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → DNS detour 的 UDP/HTTPS 扩展。
+
+## 2026-12-03 HTTP/2 CONNECT 传输（transport/http2，h2 裸流）
+- 背景：option 层已有 TRANSPORT_HTTP2 常量且 validate_transport 里与其它未实现传输一起被拒；build.rs http_transport() 遇 http2 返回 None。sing-box 参考副本无 http2 源码，按 HTTP/2 CONNECT 隧道（RFC 8441 风格扩展/经典 CONNECT）自实现。
+- `anovex-protocol/http2.rs`（新增）：Http2Config{path,host}；client_request 在已建 H2 连接上发 CONNECT（authority-form URI，避免 h2 注入 :scheme 导致 malformed headers）、回 200 后 bridge_stream 原始字节（无 gRPC 帧）；server_request 校验 CONNECT 方法+回 200+bridge。bridge 用 tokio duplex + 两个 spawn（本地写→h2 DATA，h2 DATA→本地读）+ flow_control.release_capacity。
+- 接入：trojan.rs 与 vless.rs 出站/入站各加 http2 字段 + with_http2 + clear_transports + ALPN h2 判断 + connect 分支（调用 http2::client_request）/run h2 分派（http2::server_request）；build.rs HttpTransport 枚举加 Http2 + http_transport 分发 + 4 处 match（trojan/vless 出入站）with_http2；validate_transport_ws 放开 TRANSPORT_HTTP2。
+- 关键修复：初版 client 用 path-form URI（`/h2`），h2 自动加 `:scheme` → server 报 `malformed headers: :scheme in CONNECT` + PROTOCOL_ERROR；改为 authority-form（`Uri::builder().authority(...)`），CONNECT 经典隧道无 :scheme/:path，e2e 通过。
+- 测试：http2.rs +1 单测（path 规范化）；`anovex-runtime/tests/http2_e2e.rs` +2（真 TLS h2：SOCKS→trojan-out(http2)→trojan-in(http2)→direct→origin 流量回环；config 解析校验）。
+- 全量闭环：`cargo test --workspace`（219 项通过，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+- 下一步：TUN 数据面 → ssh/tor/wireguard/REALITY/uTLS → quic 代理传输 → DNS detour 的 UDP/HTTPS 扩展。
