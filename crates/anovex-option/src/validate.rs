@@ -526,6 +526,65 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::Tuic(o) => {
+                    require_server(&o.server, &outbound.tag)?;
+                    validate_uuid(&o.uuid, &outbound.tag)?;
+                    if o.password.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "tuic requires a non-empty password",
+                        ));
+                    }
+                    let tls = o.tls.as_ref();
+                    if !tls.map(|t| t.enabled).unwrap_or(false) {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].tls", outbound.tag),
+                            "tuic outbound requires TLS (set tls.enabled = true)",
+                        ));
+                    }
+                    validate_tls(tls, &outbound.tag)?;
+                    if o.udp_over_stream == Some(true) && o.udp_relay_mode.is_some() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "tuic udp_over_stream conflicts with udp_relay_mode",
+                        ));
+                    }
+                    if let Some(mode) = o.udp_relay_mode.as_deref() {
+                        if !matches!(mode, "native" | "quic") {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].udp_relay_mode", outbound.tag),
+                                "tuic udp_relay_mode must be `native` or `quic`",
+                            ));
+                        }
+                        if mode == "quic" {
+                            return Err(ConfigError::unsupported(
+                                format!("outbounds[{}].udp_relay_mode", outbound.tag),
+                                "tuic udp_relay_mode `quic` (UDP over unidirectional stream) is not implemented; use `native`",
+                            ));
+                        }
+                    }
+                    if o.udp_over_stream == Some(true) {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].udp_over_stream", outbound.tag),
+                            "tuic udp_over_stream is not implemented; use udp_relay_mode = \"native\"",
+                        ));
+                    }
+                    if o.zero_rtt_handshake == Some(true) {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].zero_rtt_handshake", outbound.tag),
+                            "tuic zero_rtt_handshake is not implemented",
+                        ));
+                    }
+                    if let Some(cc) = o.congestion_control.as_deref() {
+                        if !matches!(cc, "cubic" | "new_reno" | "bbr") {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].congestion_control", outbound.tag),
+                                "tuic congestion_control must be `cubic`, `new_reno` or `bbr`",
+                            ));
+                        }
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
@@ -983,6 +1042,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Naive(o) => o.detour.as_deref(),
         OutboundKind::AnyTls(o) => o.detour.as_deref(),
         OutboundKind::Hysteria2(o) => o.detour.as_deref(),
+        OutboundKind::Tuic(o) => o.detour.as_deref(),
         OutboundKind::Vless(o) => o.detour.as_deref(),
         OutboundKind::Trojan(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),

@@ -1025,6 +1025,47 @@ fn build_route(
                     .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?,
                 )
             }
+            OutboundKind::Tuic(opts) => {
+                let uuid = anovex_protocol::vless::parse_uuid(&opts.uuid).map_err(|e| {
+                    BuildError::Config(format!("outbound `{}` tuic uuid: {e}", outbound.tag))
+                })?;
+                let tls = opts.tls.as_ref();
+                if !tls.map(|t| t.enabled).unwrap_or(false) {
+                    return Err(BuildError::Config(format!(
+                        "outbound `{}`: tuic requires TLS",
+                        outbound.tag
+                    )));
+                }
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .unwrap_or_else(|| opts.server.clone());
+                let insecure = tls.map(|t| t.insecure).unwrap_or(false);
+                let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let heartbeat = opts
+                    .heartbeat
+                    .map(|d| d.get())
+                    .unwrap_or_else(|| Duration::from_secs(10));
+                let udp_relay_mode = opts
+                    .udp_relay_mode
+                    .clone()
+                    .unwrap_or_else(|| "native".to_string());
+                Arc::new(
+                    anovex_protocol::tuic::TuicOutbound::new(
+                        outbound.tag.clone(),
+                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        server_name,
+                        uuid,
+                        opts.password.clone(),
+                        alpn,
+                        insecure,
+                        udp_relay_mode,
+                        opts.congestion_control.clone(),
+                        heartbeat,
+                        Duration::from_secs(10),
+                    )
+                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?,
+                )
+            }
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)
             | OutboundKind::Fallback(_)

@@ -59,7 +59,8 @@
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage |
-| hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — | tuic/shadowtls/ssh/tor/wireguard 未实现 |
+| tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制 |
+| hysteria / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — | shadowtls/ssh/tor/wireguard 未实现 |
 
 ## 路由/代理组
 

@@ -27,6 +27,7 @@ impl Outbound {
             OutboundKind::Naive(_) => "naive",
             OutboundKind::AnyTls(_) => "anytls",
             OutboundKind::Hysteria2(_) => "hysteria2",
+            OutboundKind::Tuic(_) => "tuic",
             OutboundKind::Vless(_) => "vless",
             OutboundKind::Trojan(_) => "trojan",
             OutboundKind::Selector(_) => "selector",
@@ -58,6 +59,7 @@ pub enum OutboundKind {
     Naive(NaiveOutboundOptions),
     AnyTls(AnyTlsOutboundOptions),
     Hysteria2(Hysteria2OutboundOptions),
+    Tuic(TuicOutboundOptions),
     Vless(VlessOutboundOptions),
     Trojan(TrojanOutboundOptions),
     Selector(GroupOutboundOptions),
@@ -241,6 +243,38 @@ pub struct Hysteria2OutboundOptions {
     pub detour: Option<String>,
 }
 
+/// TUIC v5 (QUIC-based) outbound options. Wire protocol follows the TUIC v5 spec:
+/// authentication via TLS keying-material exporter over a unidirectional stream,
+/// TCP relay over bidirectional streams and UDP relay via QUIC datagrams.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TuicOutboundOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    pub uuid: String,
+    #[serde(default)]
+    pub password: String,
+    /// Congestion control: `cubic` / `new_reno` / `bbr`.
+    #[serde(default)]
+    pub congestion_control: Option<String>,
+    /// UDP relay mode: `native` (QUIC datagram) or `quic` (unidirectional stream).
+    #[serde(default)]
+    pub udp_relay_mode: Option<String>,
+    /// UDP-over-Tunnel stream mode (UoT); conflicts with `udp_relay_mode`.
+    #[serde(default)]
+    pub udp_over_stream: Option<bool>,
+    #[serde(default)]
+    pub zero_rtt_handshake: Option<bool>,
+    /// Heartbeat interval; defaults to 10s when unset.
+    #[serde(default)]
+    pub heartbeat: Option<DurationValue>,
+    #[serde(default)]
+    pub tls: Option<OutboundTlsOptions>,
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VlessOutboundOptions {
@@ -358,6 +392,7 @@ impl Outbound {
             "naive" => OutboundKind::Naive(typed(&context, opts)?),
             "anytls" => OutboundKind::AnyTls(typed(&context, opts)?),
             "hysteria2" => OutboundKind::Hysteria2(typed(&context, opts)?),
+            "tuic" => OutboundKind::Tuic(typed(&context, opts)?),
             "vless" => OutboundKind::Vless(typed(&context, opts)?),
             "trojan" => OutboundKind::Trojan(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
@@ -370,7 +405,7 @@ impl Outbound {
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
                          direct, block, socks, http, shadowsocks, vmess, vless, trojan, anytls, \
-                         naive, hysteria2, selector, urltest, fallback, loadbalance)"
+                         naive, hysteria2, tuic, selector, urltest, fallback, loadbalance)"
                     ),
                 ))
             }

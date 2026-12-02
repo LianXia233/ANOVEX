@@ -15,6 +15,7 @@ pub mod shadow;
 pub mod tls_server;
 pub mod transport;
 pub mod trojan;
+pub mod tuic;
 pub mod vless;
 pub mod vmess;
 

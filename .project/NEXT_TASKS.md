@@ -30,7 +30,7 @@
 
 ## P3 - Low
 - [x] QUIC 系：hysteria2（已实现并 e2e：quinn+h3 认证 status 233 + TCP 0x401 + UDP datagram）
-- [ ] QUIC 系：tuic（DoQ / DoH3 DNS 传输已完成；hysteria2 已实现）
+- [x] QUIC 系：tuic v5 —— 已实现（quinn，TLS exporter 认证 label=UUID/context=password/32B，TCP `[05 01 ADDR]` bi stream，UDP native datagram + Dissociate，心跳，cubic/new_reno/bbr），真实 QUIC server TCP+UDP e2e 验证
 - [ ] 代理传输：`http2`（h2 裸流）/ `quic`
 - [ ] 协议：shadowtls / ssh / tor / wireguard / REALITY / uTLS
 - [ ] API：Clash API 兼容层、v2ray API、连接列表、流式事件、鉴权刷新

@@ -116,3 +116,14 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 
 ### 下一步
 tuic → MRS → Clash API → TUN 数据面。
+
+## 2026-12-02 TUIC v5 出站（QUIC 代理协议）
+- 参考：sing-box `protocol/tuic/{outbound,inbound}.go` + sing-quic/tuic（client.go/packet.go/address.go）+ TUIC v5 SPEC（`tuic-protocol/tuic`）。确认认证 token = TLS exporter(32B, label=UUID_bytes, context=password)；命令头 `[VER=0x05][TYPE][OPT]`；ADDR type 0x00 FQDN(len) / 0x01 IPv4 / 0x02 IPv6 + 2B port。恢复只读参考副本 `/tmp/sing-box-ref`（sparse checkout）。
+- `anovex-protocol::tuic`：quinn 0.11，ALPN `tuic-v5`（可配置）。认证走 uni stream `[05 00][UUID16][TOKEN32]`（fire-and-forget，FIN）；TCP 走 bi stream 首包 `[05 01][ADDR]` 后裸双向转发（`TuicStream` 合成 AsyncRead+AsyncWrite），连接复用+失效重建 2 次重试；UDP native datagram `[05 02][assoc2][pkt2][frag_total][frag_id][size2][ADDR][payload]`，多片按 pkt_id 重组，Drop 时发 Dissociate `[05 03][assoc2]`；心跳 datagram `[05 04]` 由后台 task 周期发送。拥塞控制 cubic(default)/new_reno/bbr 经 `TransportConfig::congestion_controller_factory` 真实应用。握手+认证带 timeout 超时保护。
+- 接入：`OutboundKind::Tuic` + `TuicOutboundOptions`（server/port/uuid/password/congestion_control/udp_relay_mode/udp_over_stream/zero_rtt_handshake/heartbeat/tls/detour），parse/validate（要求 TLS + 合法 UUID + 非空 password；udp_over_stream 与 udp_relay_mode 冲突检查；mode=cubic/new_reno/bbr、udp_relay_mode=native/quic）/build.rs 装配（复用 `vless::parse_uuid`）。
+- 测试：`tuic.rs` 6 项单测（ADDR 往返 v4/v6/domain、datagram 布局/解析/错误 assoc 忽略）+ `anovex-runtime/tests/tuic_e2e.rs`：真实 QUIC TUIC server（server 端用相同 exporter 校验 token，TCP bi stream 转发 + UDP datagram 转发到 UDP echo），SOCKS→tuic-out→origin TCP 全链路 + SOCKS UDP ASSOCIATE→tuic native UDP→echo 全链路 + UUID/password/TLS 校验，共 3 项全部通过。
+- 已知限制（均显式报错，不静默忽略）：`udp_relay_mode="quic"`（UDP over uni stream）、`udp_over_stream=true`、`zero_rtt_handshake=true` 在配置校验层返回 unsupported；native 模式 TCP+UDP 完整。
+- 全量闭环：`cargo test --workspace`（57 组 ok，0 failed）/`clippy -D warnings`/`fmt --check` 全绿。
+
+### 下一步
+MRS → Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。

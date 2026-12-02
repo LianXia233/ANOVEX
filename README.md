@@ -4,14 +4,14 @@
 
 ## 特性（当前真实状态见 `docs/FEATURE_MATRIX.md`）
 
-- 原生 DNS 引擎：报文编解码、LRU + 负缓存、单飞合并、UDP/TCP/DoT/DoH、hosts、fakeip、规则路由、故障切换、内置 DNS 服务端
+- 原生 DNS 引擎：报文编解码、LRU + 负缓存、单飞合并、UDP/TCP/DoT/DoH/DoQ/DoH3、hosts、fakeip、规则路由、故障切换、内置 DNS 服务端
 - 配置系统：TOML、类型化解析、语义校验、环境变量覆盖、热加载 diff、sing-box JSON→TOML 转换
 - 匹配引擎：域名（exact/suffix/keyword/regex）、IP CIDR、端口、规则编译、规则集（inline/local/remote）
 - 数据面：SOCKS5（CONNECT + UDP ASSOCIATE）、HTTP（CONNECT/absolute-form）、mixed、direct 入站；direct/block/SOCKS5/HTTP 出站；路由规则与 selector/urltest/loadbalance 代理组
 - 原生异步探针引擎：DNS/TCP/TLS/HTTP/ICMP 分阶段耗时、并发限流、优先级队列、单飞合并、P50/P95/丢包/抖动
 - CLI：`anovex run|check|convert|probe`；`examples/config.toml` 可直接启动
 
-> 仍在开发中：加密代理协议（Shadowsocks/VMess/VLESS/Trojan/Hysteria 系）、DoQ/DoH3、DNS 接管、TUN、Recovery Engine、REST API。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
+> 已实现并端到端验证：Shadowsocks/VMess/VLESS/Trojan/Naive/AnyTLS/Hysteria2/TUIC v5 出站，DoQ/DoH3 DNS 传输，DNS 接管、Recovery Engine、REST API、SRS/GeoIP/GeoSite 规则数据。仍在开发中：TUN/redirect/tproxy 数据面、Clash API、MRS 规则集、h2 裸流/quic 代理传输、REALITY/uTLS。未实现项在功能矩阵中标记为真实状态，不会伪装完成。
 
 ## 构建
 

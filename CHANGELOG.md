@@ -2,6 +2,11 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- TUIC v5 出站：原生 QUIC（quinn + ALPN tuic-v5）、TLS exporter 认证（label=UUID/context=password/32B）、TCP bi stream `[05 01 ADDR]`、UDP native datagram（assoc/pkt/frag/size/ADDR）+ Dissociate + 心跳；cubic/new_reno/bbr 拥塞控制；真实 QUIC server TCP+UDP 端到端验证
+- Legacy GeoIP/GeoSite 数据库（protobuf wire 解析 → IpMatcher/DomainMatcher，geoip/geosite/source_geoip 规则字段，e2e）
+- SRS 二进制规则集（magic+zlib+varbin，domain succinct trie/IPSet，启动装配 + e2e）
+- DNS over HTTP/3（DoH3，RFC 9250，ALPN h3 + 连接复用 + e2e）与 DNS over QUIC（DoQ）
+- Hysteria2 出站（QUIC + HTTP/3 认证 status 233 + TCP 0x401/UDP datagram + e2e）
 - DNS over HTTPS 服务端（RFC 8484 GET/POST）
 - DNS over TLS 服务端：`dns.tls` + 独立 TLS 监听，长度帧复用 TCP 处理路径，e2e 验证
 - REST API（axum）：/status、/dns/resolve、/dns/purge、/dns/audit，Bearer 鉴权，随 runtime 启停

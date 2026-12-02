@@ -9,7 +9,7 @@
 | 入站 | trojan | 是 | TLS + SHA-224 口令，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vless | 是 | TLS + UUID，CONNECT | IMPLEMENTED / TESTED |
 | 入站 | vmess | 是 | AEAD 认证 + aes-128-gcm 标准分块，TCP | IMPLEMENTED / TESTED |
-| 入站 | hysteria / hysteria2 / tuic | 是（配置） | 无 | PLANNED（依赖 QUIC） |
+| 入站 | hysteria / hysteria2 / tuic | 是（配置） | 无 | PLANNED（入站依赖 QUIC，当前仅 hysteria2/tuic 出站） |
 | 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
 | 入站 | shadowtls / ssh | 是（配置） | 无 | PLANNED |
@@ -25,6 +25,7 @@
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
 | 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP 0x401/UDP datagram | IMPLEMENTED / TESTED |
+| 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native datagram | IMPLEMENTED / TESTED |
 | 出站 | wireguard (endpoint) / tor / ssh / shadowtls | 部分 | 无 | PLANNED |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 / quic / reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 h2 裸流/quinn/REALITY 栈） |
