@@ -5,6 +5,7 @@ pub mod ip;
 pub mod port;
 pub mod rule;
 pub mod ruleset;
+pub mod srs;
 
 use std::net::IpAddr;
 use std::sync::Arc;

@@ -19,7 +19,7 @@ use anovex_dns::group::GroupExchange;
 use anovex_dns::hosts::Hosts;
 use anovex_dns::router::{compile_dns_rules, DnsRouter, Strategy};
 use anovex_dns::server::{DnsServer, DnsServerConfig};
-use anovex_match::ruleset::RuleSetTable;
+use anovex_match::ruleset::{RuleSetLoader, RuleSetTable};
 use anovex_option::dns::{DnsOptions, DnsServer as DnsServerOption};
 use anovex_option::outbound::OutboundKind;
 use anovex_option::{Config, InboundKind};
@@ -165,8 +165,31 @@ pub enum BuildError {
     Io(#[from] std::io::Error),
 }
 
-pub fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
+/// Loads every configured rule set (inline, local file or remote download) into the shared table
+/// before routers and DNS are compiled. Remote sets are cached on disk by `RuleSetLoader`.
+async fn load_rule_sets(config: &Config, table: &Arc<RuleSetTable>) -> Result<(), BuildError> {
+    if config.route.rule_set.is_empty() {
+        return Ok(());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| BuildError::Route(format!("rule set HTTP client: {e}")))?;
+    let cache_dir = std::env::temp_dir().join("anovex-rule-sets");
+    let loader = RuleSetLoader::new(client, cache_dir);
+    for opt in &config.route.rule_set {
+        let set = loader
+            .load(opt)
+            .await
+            .map_err(|e| BuildError::Route(format!("rule set `{}`: {e}", opt.tag)))?;
+        table.insert(Arc::new(set));
+    }
+    Ok(())
+}
+
+pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
     let rule_sets = Arc::new(RuleSetTable::new());
+    load_rule_sets(config, &rule_sets).await?;
 
     let (dns, dns_server) = build_dns(&config.dns, rule_sets.clone(), counters.clone())?;
 

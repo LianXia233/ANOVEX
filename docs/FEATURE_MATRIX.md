@@ -10,8 +10,8 @@
 | 配置解析/校验 | option/*, common/json | crates/anovex-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
 | 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`ANOVEX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
 | 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff + recovery reload) | 部分 | ReloadConfig 恢复动作真实读取/校验/差异/软应用；需重启的变更诚实报错 |
-| 规则集 inline/local/remote | option/rule_set + rule/rule_set | anovex-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline) | 部分 | 缺 SRS binary |
-| 规则集 binary(SRS) | rule/rule_set/binary | — | NOT_SUPPORTED | — | — | 需二进制格式解析，P2 |
+| 规则集 inline/local/remote | option/rule_set + rule/rule_set | anovex-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline/remote 缓存) | 完整 | 启动时经 RuleSetLoader 装配进 RuleSetTable |
+| 规则集 binary(SRS) | rule/rule_set/binary format | anovex-match/srs.rs | IMPLEMENTED | TESTED（真 SRS 字节 + 路由 e2e） | 完整 | sing-box SRS：magic+zlib+varbin；domain succinct trie/IPSet/port/string items；MRS/geosite.dat 未实现 |
 
 ## DNS
 

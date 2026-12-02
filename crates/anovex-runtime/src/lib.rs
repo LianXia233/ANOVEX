@@ -41,7 +41,7 @@ impl Runtime {
             .validate()
             .map_err(|e| BuildError::Config(e.to_string()))?;
         init_logging(config);
-        let built = build::build(config, Arc::new(Counters::default()))?;
+        let built = build::build(config, Arc::new(Counters::default())).await?;
         let shutdown = CancellationToken::new();
         let mut tasks = Vec::new();
 

@@ -12,7 +12,8 @@
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
 - [x] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站（含 UDP）
 - [x] PROTO-003 VMess / VLESS / Trojan 出站（TLS/WS/httpupgrade/http/grpc + UDP 数据面）
-- [ ] DNS-021 DNS over QUIC（DoQ）与 DoH3
+- [x] DNS-021 DNS over QUIC（DoQ，RFC 9250）—— 已实现并 e2e；**DoH3 仍未实现**
+- [ ] DNS-023 DNS over HTTP/3（DoH3，RFC 9250）
 - [x] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
 - [x] REC-001 Recovery Engine（失败分类、退避、熔断、冷却、执行+验证、事件历史）
 - [x] REC-002 把 Recovery 引擎接入 runtime：DNS/出站故障上报与动作执行器（SwitchOutbound/SwitchDnsServer/Restart/ResetPool/FlushCache/Reload 真实执行）
@@ -21,9 +22,16 @@
 ## P2 - Medium
 - [ ] PROBE-004 历史记录与聚合统计（成功率、P50/P95、抖动）
 - [ ] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 缓存策略
-- [ ] MATCH-001 规则集 SRS(binary) 格式解析
-- [ ] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
+- [x] MATCH-001 规则集 SRS(binary) 格式解析 —— 已实现（magic/zlib/varbin/succinct trie/IPSet），启动装配进 RuleSetTable，e2e 验证路由生效
+- [ ] MATCH-002 MRS / geosite.dat / geoip.dat 规则集
+- [x] MATCH-003 进程/用户匹配器数据源（Linux `/proc` socket inode → pid → comm/exe/uid）—— 已实现并 e2e
+- [x] PLAT-001 Linux nftables/iptables DNS 接管（事务式 + 备份 + 回滚）
 
 ## P3 - Low
+- [ ] QUIC 系：hysteria2 / tuic
+- [ ] 代理传输：`http2`（h2 裸流）/ `quic`
+- [ ] 协议：shadowtls / ssh / tor / wireguard / REALITY / uTLS
+- [ ] API：Clash API 兼容层、v2ray API、连接列表、流式事件、鉴权刷新
+- [ ] PLAT：TUN / redirect / tproxy 数据面
 - [ ] 文档补全：docs/* 架构图与协议兼容性说明
 - [ ] benches：DNS 缓存、规则匹配、探针并发调度

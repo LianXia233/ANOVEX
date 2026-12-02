@@ -1,12 +1,12 @@
 # Current Phase
 
-- 当前阶段：Phase 3-6 前半（网络基础 → 探针 → DNS → 基础协议）
-- 阶段目标：让 DNS 引擎与网络测试引擎成为可被 route / outbound / 代理组 / recovery 复用的底层能力，并以真实单测与集成测试验证
-- 当前任务：PROTO-002（shadowsocks/vmess/vless/trojan 数据面）+ DNS-021（DoQ/DoH3）+ PLAT-001（DNS 接管）
+- 当前阶段：Phase 3-6 后段（网络基础 + 探针 + DNS + 多协议数据面 + 多传输 + 恢复接线 + QUIC/进程/SRS 规则集已成型）
+- 阶段目标：在已有 DNS 引擎、网络测试引擎与多协议数据面之上，补齐 QUIC 栈与规则集生态，并向 Clash API / TUN 数据面推进
+- 当前任务：DNS-023（DoH3）→ QUIC 系（hysteria2/tuic）→ MATCH-002（MRS/geosite/geoip）→ Clash API
 - 任务负责人：Agent（MainAgent 直接执行）
-- 当前任务状态：探针引擎与基础协议数据面已完成并通过集成测试；加密协议与平台接管未开始
-- 已完成内容：DNS 引擎全链路；探针引擎；socks/http/mixed/direct 入站；direct/block/socks/http 出站；路由与代理组；runtime 装配与优雅退出；CLI；Recovery 引擎（退避/熔断/验证）；Linux DNS 接管（事务+回滚+CLI）
-- 尚未完成内容：加密代理协议（ss/vmess/vless/trojan/hysteria 系）、DoQ/DoH3、Recovery 与 runtime 接线、REST API、TUN
-- 遇到的问题：`udp + detour` 需要代理侧 UDP 支持（UOT），当前在构建期显式报错而非静默直连
-- 验收标准：`cargo test --workspace` 全绿；探针引擎对真实公网目标产出分阶段耗时且不阻塞 Tokio worker
-- 下一步操作：实现 Shadowsocks AEAD 数据面（含 UDP），再实现 VMess/VLESS/Trojan
+- 当前任务状态：DoQ、Linux /proc 进程/用户匹配、SRS 二进制规则集已完成并通过集成/e2e 测试；DoH3 与后续 QUIC 协议未开始
+- 已完成内容：DNS 引擎全链路（含 DoQ）；探针引擎；socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls 入站；direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls 出站；路由与代理组；传输 tcp/ws/httpupgrade/http/grpc；UDP（SS/VLESS/Trojan/VMess UoT）；runtime 装配与优雅退出；CLI；Recovery 引擎真实接线；Linux DNS 接管（事务+回滚+CLI）；REST API；SRS 二进制规则集（启动装配+e2e）
+- 尚未完成内容：DoH3、hysteria2/tuic、h2 裸流/quic 代理传输、shadowtls/ssh/tor/wireguard/REALITY、MRS/geosite/geoip、Clash API/v2ray API、TUN/redirect/tproxy 数据面、DNS 组 strategy/detour 与持久化
+- 遇到的问题：`udp + detour` 需要代理侧 UDP 支持（UOT），当前在构建期显式报错而非静默直连；平台数据面动作因 TUN 缺失诚实失败
+- 验收标准：`cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all --check` 通过；各模块 e2e 真实验证
+- 下一步操作：实现 DoH3（RFC 9250，h3 crate + quinn），接入配置/校验/构建/DNS 引擎，并做真实 h3 server e2e

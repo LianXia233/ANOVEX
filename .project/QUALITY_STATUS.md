@@ -1,11 +1,12 @@
 # Quality Status
 
 - 编译：`cargo build --workspace` 通过（dev profile）
-- 测试：`cargo test --workspace` 通过，72 项；含 5 项端到端（socks 隧道、HTTP absolute-form、路由拒绝、mixed 双协议、socks 出站链路）
-- 实际运行：`cargo run -p anovex-cli -- run -c examples/config.toml` 成功启动 DNS 服务端 + 两个入站并输出 ready
-- Clippy：未跑 `-D warnings`（存在未使用依赖告警，需清理）
-- 格式：未跑 `cargo fmt --check`
-- 集成测试：5 项数据面 e2e；DNS 服务端仅启动验证，未做真实查询 e2e
+- 测试：`cargo test --workspace` 全部通过，约 160 项；含 UDP/WS/httpupgrade/grpc/http/recovery/DoQ/SRS/进程匹配等端到端测试
+- 实际运行：`cargo run -p anovex-cli -- run -c examples/config.toml` 成功启动 DNS 服务端 + 入站并输出 ready；`anovex check`/`convert`/`probe`/`takeover --simulate` 可用
+- Clippy：`cargo clippy --workspace --all-targets -- -D warnings` 通过（严格模式无告警）
+- 格式：`cargo fmt --all --check` 通过
+- 集成测试：多协议数据面 + 多传输 + UDP + DoQ + SRS + 进程匹配 e2e；DNS 服务端 DoT/DoH 有真实查询 e2e
 - 基准测试：无
-- 已知告警：anovex-runtime 等骨架 crate 有未使用依赖；anovex-dns 的 hex 未使用
 - 覆盖率：未度量
+- CI：GitHub Actions `actions/checkout@v5` + `dtolnay/rust-toolchain@stable`，clippy 严格模式通过；Dependabot 打开告警为 0
+- 已知缺口：见 `HANDOFF.md` 第 4 节（DoH3/hysteria2/tuic/h2 裸流/quic/REALITY/Clash API/TUN 等未实现，属功能缺口而非质量回归）

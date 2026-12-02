@@ -297,19 +297,19 @@ impl RuleSetLoader {
                     tag: tag.into(),
                     message: "local rule set requires `path`".into(),
                 })?;
-                if opt.effective_format() == FORMAT_BINARY {
-                    return Err(RuleSetError::Invalid {
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .map_err(|source| RuleSetError::Io {
                         tag: tag.into(),
-                        message: "binary SRS rule sets are not implemented".into(),
-                    });
+                        source,
+                    })?;
+                if opt.effective_format() == FORMAT_BINARY {
+                    return crate::srs::parse_srs(tag, &bytes);
                 }
-                let text =
-                    tokio::fs::read_to_string(path)
-                        .await
-                        .map_err(|source| RuleSetError::Io {
-                            tag: tag.into(),
-                            source,
-                        })?;
+                let text = String::from_utf8(bytes).map_err(|e| RuleSetError::Invalid {
+                    tag: tag.into(),
+                    message: format!("rule set is not valid UTF-8: {e}"),
+                })?;
                 parse_source(tag, &text)
             }
             RULESET_REMOTE => {
@@ -317,25 +317,20 @@ impl RuleSetLoader {
                     tag: tag.into(),
                     message: "remote rule set requires `url`".into(),
                 })?;
-                if opt.effective_format() == FORMAT_BINARY {
-                    return Err(RuleSetError::Invalid {
-                        tag: tag.into(),
-                        message: "binary SRS rule sets are not implemented".into(),
-                    });
-                }
-                let cache_path = self.cache_path(tag);
+                let binary = opt.effective_format() == FORMAT_BINARY;
+                let cache_path = self.cache_path(tag, binary);
                 let downloaded = self.download(url).await;
                 match downloaded {
-                    Ok(text) => {
-                        if let Err(e) = self.write_cache(&cache_path, &text).await {
+                    Ok(bytes) => {
+                        if let Err(e) = self.write_cache(&cache_path, &bytes).await {
                             tracing::warn!(tag, error = %e, "failed to write rule set cache");
                         }
-                        parse_source(tag, &text)
+                        self.parse_bytes(tag, &bytes, binary)
                     }
-                    Err(e) => match tokio::fs::read_to_string(&cache_path).await {
-                        Ok(text) => {
+                    Err(e) => match tokio::fs::read(&cache_path).await {
+                        Ok(bytes) => {
                             tracing::warn!(tag, url, error = %e, "download failed, using cached rule set");
-                            parse_source(tag, &text)
+                            self.parse_bytes(tag, &bytes, binary)
                         }
                         Err(_) => Err(e),
                     },
@@ -353,7 +348,23 @@ impl RuleSetLoader {
         EMPTY.get_or_init(RuleSetTable::new)
     }
 
-    fn cache_path(&self, tag: &str) -> PathBuf {
+    fn parse_bytes(
+        &self,
+        tag: &str,
+        bytes: &[u8],
+        binary: bool,
+    ) -> Result<CompiledRuleSet, RuleSetError> {
+        if binary {
+            return crate::srs::parse_srs(tag, bytes);
+        }
+        let text = std::str::from_utf8(bytes).map_err(|e| RuleSetError::Invalid {
+            tag: tag.into(),
+            message: format!("rule set is not valid UTF-8: {e}"),
+        })?;
+        parse_source(tag, text)
+    }
+
+    fn cache_path(&self, tag: &str, binary: bool) -> PathBuf {
         let safe: String = tag
             .chars()
             .map(|c| {
@@ -364,10 +375,11 @@ impl RuleSetLoader {
                 }
             })
             .collect();
-        self.cache_dir.join(format!("{safe}.json"))
+        let ext = if binary { "srs" } else { "json" };
+        self.cache_dir.join(format!("{safe}.{ext}"))
     }
 
-    async fn download(&self, url: &str) -> Result<String, RuleSetError> {
+    async fn download(&self, url: &str) -> Result<Vec<u8>, RuleSetError> {
         let response = self
             .client
             .get(url)
@@ -388,18 +400,15 @@ impl RuleSetLoader {
             tag: url.to_string(),
             message: e.to_string(),
         })?;
-        String::from_utf8(bytes.to_vec()).map_err(|e| RuleSetError::Download {
-            tag: url.to_string(),
-            message: format!("response is not UTF-8: {e}"),
-        })
+        Ok(bytes.to_vec())
     }
 
-    async fn write_cache(&self, path: &Path, text: &str) -> std::io::Result<()> {
+    async fn write_cache(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, text).await?;
+        tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, path).await
     }
 }

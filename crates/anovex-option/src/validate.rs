@@ -1309,12 +1309,6 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
                     "format must be `source` or `binary`",
                 ));
             }
-            if format == FORMAT_BINARY {
-                return Err(ConfigError::unsupported(
-                    format!("route.rule_set[{}]", set.tag),
-                    "binary SRS rule sets are not implemented; use `format = \"source\"`",
-                ));
-            }
         }
         RULESET_REMOTE => {
             if set.url.is_none() {
@@ -1326,10 +1320,11 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
             if let Some(url) = &set.url {
                 validate_url(url, &format!("route.rule_set[{}].url", set.tag))?;
             }
-            if set.effective_format() == FORMAT_BINARY {
-                return Err(ConfigError::unsupported(
-                    format!("route.rule_set[{}]", set.tag),
-                    "binary SRS rule sets are not implemented; use `format = \"source\"`",
+            let format = set.effective_format();
+            if format != FORMAT_SOURCE && format != FORMAT_BINARY {
+                return Err(ConfigError::invalid(
+                    format!("route.rule_set[{}].format", set.tag),
+                    "format must be `source` or `binary`",
                 ));
             }
         }

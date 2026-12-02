@@ -70,3 +70,29 @@ crates/anovex-{common,option,match,dns}/**、Cargo.toml（workspace）
 ## 2026-12-02 DoH 服务端
 - `anovex-dns::doh`：RFC 8484 GET（base64url）/POST（application/dns-message），接入 DnsEngine 路由与审计；配置 `dns.doh_listen*`/`doh_path`，Runtime 同步绑定；e2e 覆盖 POST 与 GET。
 - workspace 112 项测试通过，clippy 无 error。
+
+## 2026-12-02 传输层与 UDP 数据面
+- 原生传输：`transport.rs` 新增 WS（RFC 6455）、`httpupgrade`（V2Ray 101）、`http`（V2Ray HTTP/1.1 streaming）、`grpc`（Hunk framing over h2）；接入 VLESS/Trojan 入站出站，e2e 验证。修复 WS header 大小写、`ReadState` 跨 Pending 丢帧、gRPC h2 connection 提前 drop 等问题。VMess 按既有契约仍拒绝 WS。
+- UDP 数据面：`OutboundUdp` 抽象 + SOCKS/Shadowsocks UDP 关联改造；Shadowsocks AEAD UDP、VLESS UoT、Trojan UoT、VMess UDP AEAD chunk stream 全部 e2e。修复 SOCKS reply 发错地址、Trojan header off-by-one、VMess chunk stream 超时破坏状态等问题。
+- 恢复动作真实接线：SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 均真实执行与验证。
+
+## 2026-12-02 仓库重命名为 ANOVEX
+- GitHub 远程 `LianXia233/rustbox` → `LianXia233/ANOVEX`；源码 crate 前缀 `rbx-*` → `anovex-*`；CLI 二进制 `anovex`；环境变量前缀 `RBX_` → `ANOVEX_`。
+- remote URL 保持干净，token 仅内存临时使用，不落盘/不入仓/不入 remote。
+
+## 2026-12-02 DNS over QUIC（DoQ）
+- `anovex-dns::client::quic`：quinn 0.11 客户端，ALPN `doq`、2 字节 BE 长度前缀、每查询一条双向 stream、连接复用与失效重建；`reset_pool()` 删除缓存连接。
+- 接入配置/校验/构建/DNS 引擎；真实 quinn server e2e 验证。
+
+## 2026-12-02 Linux /proc 进程/用户匹配
+- `anovex-platform::process`：socket inode → pid → comm/exe/uid 只读反查，缓存；修复 TCP state 判断（01=ESTABLISHED，0A=LISTEN）。
+- `route.find_process` 开关开启后注入 TCP/UDP 路由上下文，`process_name`/`process_path`/`user_id` 规则真实命中；`/proc` 反查 + user_id 路由 e2e 验证。
+
+## 2026-12-02 SRS 二进制规则集
+- `anovex-match::srs`：原生 sing-box SRS 解码（magic `SRS` + version + zlib + uvarint/varbin、rule item、domain succinct trie、IPSet range→CIDR、port/string/process item → `CompiledRule`）。
+- `ruleset.rs` binary local/remote 加载与 `.srs`/`.json` 缓存路径；`validate.rs` 允许 binary；runtime `build()` 改 async，新增 `load_rule_sets()` 启动时装配 `route.rule_set`。
+- 测试：`anovex-match/tests/srs.rs` 5 项单元测试、`anovex-runtime/tests/srs_e2e.rs` 本地 `.srs` 经 `format="binary"` 加载并真实影响 SOCKS 路由，全部通过。
+- 全量闭环：`cargo test --workspace`（约 160 项）/`clippy -D warnings`/`fmt --check` 全绿。
+
+### 下一步
+DoH3（h3 crate + quinn，RFC 9250）→ hysteria2/tuic → MRS/geosite/geoip → Clash API → TUN 数据面。

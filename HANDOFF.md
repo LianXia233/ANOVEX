@@ -26,7 +26,7 @@
 ### 3.1 配置与匹配
 - TOML 全量结构、枚举校验、重复 tag、端口冲突、监听地址注册、TLS 证书存在性、duration 单位、规则语义校验。
 - 域名/IP/CIDR/端口/网络/入站/进程/用户字段匹配器（进程/用户数据源已通过 Linux `/proc` 接入，见缺口；接口/网络类型仍 PLANNED）。
-- 规则集加载与缓存（文本/JSON 形式）；SRS/MRS 二进制未实现。
+- 规则集加载与缓存（inline/local/remote + 磁盘缓存）；SRS 二进制（sing-box `common/srs` 格式：magic `SRS` + zlib + varbin，含 domain succinct trie / IPSet / port / string items）已实现并在启动时装配进 `RuleSetTable`，e2e 验证路由生效。MRS/geosite.dat/geoip.dat 未实现。
 - 配置热加载 diff（`load.rs`）+ ReloadConfig 恢复动作真实读取/校验/差异/软应用。
 
 ### 3.2 DNS
@@ -74,7 +74,7 @@
 - `udp + detour` 构建期返回 Unsupported（折衷，记录在 DEBT/BLOCKERS）。
 
 ### 4.3 规则/平台/API
-- 二进制规则集 SRS/MRS/geosite.dat/geoip.dat 未实现。
+- ~~二进制规则集 SRS~~ **已实现并 e2e 验证**（`anovex-match/srs.rs`，接入 `format = "binary"` 与 RuleSetLoader）。MRS/geosite.dat/geoip.dat 未实现。
 - ~~进程名、用户匹配器缺少数据源~~ **已实现**：`route.find_process` 开启后，Linux `/proc` socket inode → pid → comm/exe/uid 只读反查，注入 TCP/UDP 路由上下文，`process_name`/`process_path`/`user_id` 规则真实命中（真实 /proc 反查 + user_id 路由 e2e 验证）。接口/网络类型匹配器仍缺数据源。
 - Clash API / v2ray API 未实现；REST API 仅上述 4 个端点，无连接列表、无流式事件、无鉴权刷新。
 - 恢复引擎的 SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 已真实执行并验证；仅 ReapplyRoutes/ReapplyFirewall/RecreateInterface 因 TUN/平台数据面缺失诚实失败。
@@ -108,7 +108,7 @@ cargo fmt --all --check
 1. ~~UDP 抽象 + Shadowsocks/Trojan/VLESS/VMess UDP~~ **已完成**（`OutboundUdp` + SOCKS/SS UDP 改造，e2e 验证）。
 2. ~~传输层 WebSocket（RFC 6455）+ httpupgrade + HTTP/1.1 + gRPC~~ **已接入 VLESS/Trojan 并 e2e 验证**。VMess 按既有契约仍拒绝 WS。剩余 `http2`(h2 裸流)/`quic`（代理传输）。
 3. ~~进程/用户匹配器数据源（Linux `/proc`）~~ **已实现并 e2e 验证**（接口/网络类型匹配器仍 PLANNED）。
-4. 二进制规则集 SRS/MRS。
+4. ~~二进制规则集 SRS~~ **已实现并 e2e 验证**（MRS/geosite.dat/geoip.dat 未实现）。
 5. ~~恢复动作真实接线~~ **已完成**（SwitchDnsServer/SwitchOutbound/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证）。
 6. QUIC 栈（quinn）→ ~~DoQ~~ **已实现并 e2e 验证** → DoH3 → hysteria2 / tuic。
 7. shadowtls / ssh / tor / wireguard / REALITY（需协议规范与相应 crypto）。
