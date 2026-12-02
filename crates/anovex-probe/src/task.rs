@@ -44,6 +44,8 @@ pub enum Check {
     Tls,
     Http,
     Icmp,
+    /// HTTP download + upload throughput measurement (bytes/sec).
+    Throughput,
 }
 
 impl Check {
@@ -54,6 +56,7 @@ impl Check {
             Check::Tls => "tls",
             Check::Http => "http",
             Check::Icmp => "icmp",
+            Check::Throughput => "throughput",
         }
     }
 }
@@ -79,6 +82,8 @@ pub struct ProbeRequest {
     pub expect_status: Option<u16>,
     /// Read at most this many body bytes (throughput measurement).
     pub payload_bytes: Option<usize>,
+    /// Number of bytes to POST for upload throughput measurement.
+    pub upload_bytes: Option<usize>,
     /// Lower value runs earlier in the priority queue.
     pub priority: u8,
 }
@@ -97,6 +102,7 @@ impl ProbeRequest {
             insecure: false,
             expect_status: None,
             payload_bytes: None,
+            upload_bytes: None,
             priority: 5,
         }
     }
@@ -159,6 +165,23 @@ impl ProbeRequest {
         self
     }
 
+    pub fn upload_bytes(mut self, bytes: usize) -> Self {
+        self.upload_bytes = Some(bytes);
+        self
+    }
+
+    /// Enables download + upload throughput measurement over HTTP(S). `download` is the number
+    /// of body bytes to read; `upload` is the number of bytes to POST.
+    pub fn throughput(mut self, download: usize, upload: usize) -> Self {
+        self.checks = vec![Check::Dns, Check::Tcp, Check::Http, Check::Throughput];
+        if !self.port.is_some() {
+            self.port = Some(80);
+        }
+        self.payload_bytes = Some(download);
+        self.upload_bytes = Some(upload);
+        self
+    }
+
     pub fn has(&self, check: Check) -> bool {
         self.checks.contains(&check)
     }
@@ -174,7 +197,9 @@ impl ProbeRequest {
     }
 
     pub fn protocol_label(&self) -> &'static str {
-        if self.has(Check::Tls) {
+        if self.has(Check::Throughput) {
+            "throughput"
+        } else if self.has(Check::Tls) {
             "tls"
         } else if self.has(Check::Http) {
             "http"
@@ -190,7 +215,7 @@ impl ProbeRequest {
     /// Stable key used to coalesce identical concurrent probes.
     pub fn dedupe_key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.target.display(),
             self.effective_port(),
             self.checks
@@ -203,6 +228,8 @@ impl ProbeRequest {
             self.sni.clone().unwrap_or_default(),
             self.http_path.clone().unwrap_or_default(),
             self.expect_status.unwrap_or(0),
+            self.payload_bytes.unwrap_or(0),
+            self.upload_bytes.unwrap_or(0),
         )
     }
 }
@@ -213,6 +240,8 @@ pub struct StageTimings {
     pub tcp_ms: Option<f64>,
     pub tls_ms: Option<f64>,
     pub ttfb_ms: Option<f64>,
+    /// Time spent transferring the HTTP body (after headers). Feeds throughput calculation.
+    pub transfer_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -247,6 +276,10 @@ pub struct ProbeReport {
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
     pub samples: Vec<Sample>,
+    /// HTTP download throughput in bytes/sec (from the fastest successful attempt).
+    pub download_bps: Option<f64>,
+    /// HTTP upload throughput in bytes/sec (from the fastest successful attempt).
+    pub upload_bps: Option<f64>,
     pub error: Option<String>,
     pub timestamp_ms: u64,
 }
@@ -268,6 +301,8 @@ impl ProbeReport {
             p50_ms: None,
             p95_ms: None,
             samples: Vec::new(),
+            download_bps: None,
+            upload_bps: None,
             error: None,
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

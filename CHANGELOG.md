@@ -2,6 +2,7 @@
 
 ## [0.1.0] - 2026-12-02（开发中，未发布）
 ### Added
+- 探针 HTTP 吞吐测量（PROBE-003）：`Check::Throughput` + `ProbeRequest::throughput(download, upload)`；GET body 读取耗时与独立连接 POST payload 写入耗时分别换算 bytes/sec，`StageTimings.transfer_ms`、`ProbeReport.download_bps/upload_bps`；真本地 HTTP server（大 body 下载 + POST 上传）e2e（2 项）。
 - 性能基准（criterion）：`anovex-dns/benches/dns_cache.rs`（插入/热查/乐观过期/LRU 压力/disable_expire）、`anovex-match/benches/rule_match.rs`（大域名集/正则/规则集匹配）、`anovex-probe/benches/probe_sched.rs`（报告聚合 P50/P95/丢包/抖动 + 调度辅助）；`harness=false` 声明，`cargo bench` 实测输出纳秒/微秒级数据。
 - 架构文档：`docs/ARCHITECTURE.md`（Mermaid 模块分层/连接数据流/DNS detour 流/出站协议矩阵/客观受限项/基准命令）；README 与 FEATURE_MATRIX 同步（hysteria v1 上游已移除）。
 - DNS detour HTTPS 扩展（`dns.servers[].detour` + `type = "https"`）：DoH 查询经指定出站的 TCP 流隧道中转（对齐 sing-box `dialer`-based DoH）。anovex-dns 新增 `client/https_detour.rs`——`HttpsDetourTransport` 基于 `StreamConnector` 建 TCP（经出站）+ tokio-rustls TLS（ALPN h2、SNI/insecure）+ h2 client 执行 RFC 8484 POST/GET，解析响应体为 DNS Message；build.rs 放开 https detour，按 detour 有无选择 detour 版或 reqwest 版；quic/h3 detour 仍显式拒绝。3 项 E2E（真 TLS h2 DoH server 经 direct 出站全链路 + 未知出站/不支持传输拒绝）。

@@ -18,6 +18,8 @@ pub struct Attempt {
     pub resolved_ip: Option<IpAddr>,
     pub family: Option<&'static str>,
     pub total: Duration,
+    pub download_bps: Option<f64>,
+    pub upload_bps: Option<f64>,
 }
 
 impl Attempt {
@@ -30,6 +32,8 @@ impl Attempt {
             resolved_ip: None,
             family: None,
             total: elapsed,
+            download_bps: None,
+            upload_bps: None,
         }
     }
 }
@@ -87,22 +91,59 @@ pub async fn run_once(engine: &ProbeEngine, req: &ProbeRequest, seq: u16) -> Att
                 resolved_ip: Some(ip),
                 family: Some(family),
                 total: started.elapsed(),
+                download_bps: None,
+                upload_bps: None,
             };
         }
 
         if !req.has(Check::Tls) {
+            if req.has(Check::Throughput) {
+                match download_check(req, &mut stream, deadline).await {
+                    Ok((outcome, download_bps)) => {
+                        let upload_bps =
+                            match upload_check(engine, req, addr, deadline, timeout, None).await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    last_error = Some(e);
+                                    continue;
+                                }
+                            };
+                        let elapsed = started.elapsed();
+                        timings.ttfb_ms = Some(ms(outcome.ttfb));
+                        timings.transfer_ms = Some(ms(outcome.body_read));
+                        return Attempt {
+                            timings,
+                            status_code: Some(outcome.status),
+                            success: true,
+                            error: None,
+                            resolved_ip: Some(ip),
+                            family: Some(family),
+                            total: elapsed,
+                            download_bps: Some(download_bps),
+                            upload_bps: Some(upload_bps),
+                        };
+                    }
+                    Err(e) => {
+                        last_error = Some(e);
+                        continue;
+                    }
+                }
+            }
             match http_check(req, &mut stream, deadline).await {
-                Ok((status, ttfb, _total, _body)) => {
+                Ok(outcome) => {
                     let elapsed = started.elapsed();
-                    timings.ttfb_ms = Some(ms(ttfb));
+                    timings.ttfb_ms = Some(ms(outcome.ttfb));
+                    timings.transfer_ms = Some(ms(outcome.body_read));
                     return Attempt {
                         timings,
-                        status_code: Some(status),
+                        status_code: Some(outcome.status),
                         success: true,
                         error: None,
                         resolved_ip: Some(ip),
                         family: Some(family),
                         total: elapsed,
+                        download_bps: None,
+                        upload_bps: None,
                     };
                 }
                 Err(e) => {
@@ -134,18 +175,61 @@ pub async fn run_once(engine: &ProbeEngine, req: &ProbeRequest, seq: u16) -> Att
                 }
                 Ok(Ok(mut tls_stream)) => {
                     timings.tls_ms = Some(ms(tls_started.elapsed()));
+                    if req.has(Check::Throughput) {
+                        match download_check(req, &mut tls_stream, deadline).await {
+                            Ok((outcome, download_bps)) => {
+                                let upload_bps = match upload_check(
+                                    engine,
+                                    req,
+                                    addr,
+                                    deadline,
+                                    timeout,
+                                    Some(&server_name),
+                                )
+                                .await
+                                {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        last_error = Some(e);
+                                        continue;
+                                    }
+                                };
+                                timings.ttfb_ms = Some(ms(outcome.ttfb));
+                                timings.transfer_ms = Some(ms(outcome.body_read));
+                                let elapsed = started.elapsed();
+                                return Attempt {
+                                    timings,
+                                    status_code: Some(outcome.status),
+                                    success: true,
+                                    error: None,
+                                    resolved_ip: Some(ip),
+                                    family: Some(family),
+                                    total: elapsed.max(outcome.total),
+                                    download_bps: Some(download_bps),
+                                    upload_bps: Some(upload_bps),
+                                };
+                            }
+                            Err(e) => {
+                                last_error = Some(e);
+                                continue;
+                            }
+                        }
+                    }
                     match http_check(req, &mut tls_stream, deadline).await {
-                        Ok((status, ttfb, total, _body)) => {
-                            timings.ttfb_ms = Some(ms(ttfb));
+                        Ok(outcome) => {
+                            timings.ttfb_ms = Some(ms(outcome.ttfb));
+                            timings.transfer_ms = Some(ms(outcome.body_read));
                             let elapsed = started.elapsed();
                             return Attempt {
                                 timings,
-                                status_code: Some(status),
+                                status_code: Some(outcome.status),
                                 success: true,
                                 error: None,
                                 resolved_ip: Some(ip),
                                 family: Some(family),
-                                total: elapsed.max(total),
+                                total: elapsed.max(outcome.total),
+                                download_bps: None,
+                                upload_bps: None,
                             };
                         }
                         Err(e) => {
@@ -164,6 +248,8 @@ pub async fn run_once(engine: &ProbeEngine, req: &ProbeRequest, seq: u16) -> Att
                                 resolved_ip: Some(ip),
                                 family: Some(family),
                                 total: elapsed,
+                                download_bps: None,
+                                upload_bps: None,
                             };
                         }
                     }
@@ -186,7 +272,7 @@ async fn http_check<S>(
     req: &ProbeRequest,
     stream: &mut S,
     deadline: tokio::time::Instant,
-) -> Result<(u16, Duration, Duration, usize), ProbeError>
+) -> Result<crate::http::HttpOutcome, ProbeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -221,14 +307,95 @@ where
                     outcome.status
                 )));
             }
-            Ok((
-                outcome.status,
-                outcome.ttfb,
-                outcome.total,
-                outcome.body_bytes,
-            ))
+            Ok(outcome)
         }
         Ok(Err(e)) => Err(e),
+    }
+}
+
+/// Runs a throughput probe: GET download on `stream`, then POST upload on a fresh connection.
+/// A separate connection is required because HTTP/1.1 servers typically close after the GET's
+/// `Connection: close`; reusing the socket would fail with a broken pipe. Throughput is
+/// bytes / transfer-seconds so connect and header latency are excluded.
+async fn download_check<S>(
+    req: &ProbeRequest,
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> Result<(crate::http::HttpOutcome, f64), ProbeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let path = req.http_path.clone().unwrap_or_else(|| "/".to_string());
+    let host = match &req.target {
+        Target::Host(h) => h.clone(),
+        Target::Ip(ip) => ip.to_string(),
+        Target::Socket(s) => s.ip().to_string(),
+    };
+    let download = req.payload_bytes.unwrap_or(64 * 1024);
+    let outcome = tokio::time::timeout_at(
+        deadline,
+        crate::http::get(stream, &host, req.effective_port(), &path, download),
+    )
+    .await
+    .map_err(|_| ProbeError::Http("download timed out".into()))??;
+    let bps = if outcome.body_read.as_secs_f64() > 0.0 {
+        outcome.body_bytes as f64 / outcome.body_read.as_secs_f64()
+    } else {
+        0.0
+    };
+    Ok((outcome, bps))
+}
+
+/// POSTs `upload` bytes on a fresh connection (optionally TLS) and returns bytes/sec of payload
+/// write time. `tls_name = Some(_)` triggers a TLS handshake with that SNI.
+async fn upload_check(
+    engine: &ProbeEngine,
+    req: &ProbeRequest,
+    addr: SocketAddr,
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+    tls_name: Option<&str>,
+) -> Result<f64, ProbeError> {
+    let upload = req.upload_bytes.unwrap_or(0);
+    if upload == 0 {
+        return Ok(0.0);
+    }
+    let path = req.http_path.clone().unwrap_or_else(|| "/".to_string());
+    let host = match &req.target {
+        Target::Host(h) => h.clone(),
+        Target::Ip(ip) => ip.to_string(),
+        Target::Socket(s) => s.ip().to_string(),
+    };
+    let tcp = tokio::time::timeout_at(deadline, dial_tcp(addr, timeout, None))
+        .await
+        .map_err(|_| ProbeError::Timeout(timeout))?
+        .map_err(ProbeError::Io)?;
+    let payload = vec![0x5Au8; upload];
+    let outcome = if let Some(name) = tls_name {
+        let tls =
+            tokio::time::timeout_at(deadline, engine.tls().handshake(tcp, name, req.insecure))
+                .await
+                .map_err(|_| ProbeError::Timeout(timeout))??;
+        let mut tls = tls;
+        tokio::time::timeout_at(
+            deadline,
+            crate::http::post(&mut tls, &host, req.effective_port(), &path, &payload, 512),
+        )
+        .await
+        .map_err(|_| ProbeError::Http("upload timed out".into()))??
+    } else {
+        let mut tcp = tcp;
+        tokio::time::timeout_at(
+            deadline,
+            crate::http::post(&mut tcp, &host, req.effective_port(), &path, &payload, 512),
+        )
+        .await
+        .map_err(|_| ProbeError::Http("upload timed out".into()))??
+    };
+    if outcome.upload_write.as_secs_f64() > 0.0 {
+        Ok(upload as f64 / outcome.upload_write.as_secs_f64())
+    } else {
+        Ok(0.0)
     }
 }
 
@@ -260,12 +427,15 @@ async fn run_icmp(
                 tcp_ms: None,
                 tls_ms: None,
                 ttfb_ms: None,
+                transfer_ms: None,
             },
             status_code: None,
             success: true,
             error: None,
             resolved_ip: Some(target_ip),
             family: Some(if target_ip.is_ipv4() { "ipv4" } else { "ipv6" }),
+            download_bps: None,
+            upload_bps: None,
             total: outcome.rtt,
         },
     }

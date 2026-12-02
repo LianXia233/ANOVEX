@@ -15,8 +15,8 @@
 - [x] DNS-028 DNS detour HTTPS 扩展（anovex-dns/client/https_detour.rs：HttpsDetourTransport 基于 StreamConnector 建 TCP（经出站）+ tokio-rustls TLS ALPN h2 + h2 client 执行 RFC 8484 POST/GET；build.rs 放开 https detour 按 detour 有无选择 HttpsDetourTransport 或 reqwest HttpsTransport；quic/h3 仍显式拒绝；真 TLS h2 DoH server 经 direct 出站 e2e）
 - [x] DNS-025 DNS 组级 strategy（`[[dns.groups]].strategy`：prefer_ipv4/prefer_ipv6 排序答案，ipv4_only/ipv6_only 过滤地址族并回退其它成员；未指定时回退全局 dns.strategy；e2e 真 UDP 上游验证）
 - [x] DNS-024 `experimental.cache_file` 缓存持久化（统一 JSON 容器：DNS 响应缓存 + FakeIP 分配表 + cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 与 TTL 钳制；重启恢复与 cache_id 失效 e2e）
-- [ ] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（连续采样，RTT 与 HTTP 延迟严格分离）
-- [ ] PROBE-003 HTTP 下载/上传吞吐测试
+- [x] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（icmp.rs ping socket + task.rs finalize 的 packet_loss/jitter，RTT 分阶段测量与 HTTP 延迟分离）
+- [x] PROBE-003 HTTP 下载/上传吞吐测试（Check::Throughput + ProbeRequest.throughput(download,upload)，GET body 读耗时与独立连接 POST payload 写耗时 → bytes/sec；ProbeReport.download_bps/upload_bps；真本地 HTTP server 大 body 下载 + POST 上传 e2e）
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
 - [x] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站（含 UDP）
 - [x] PROTO-003 VMess / VLESS / Trojan 出站（TLS/WS/httpupgrade/http/grpc + UDP 数据面）
@@ -28,8 +28,8 @@
 - [x] PLAT-001 Linux iptables/nftables DNS 接管（事务式 + 备份 + 回滚 + simulate）
 
 ## P2 - Medium
-- [ ] PROBE-004 历史记录与聚合统计（成功率、P50/P95、抖动）
-- [ ] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 缓存策略
+- [x] PROBE-004 历史记录与聚合统计（ProbeEngine.history()/last_report() + ProbeStats.success_rate/avg_p50_ms/avg_jitter_ms，task.finalize 的 P50/P95/丢包/抖动）
+- [x] DNS-022 DNS 请求合并指标（coalesced 计数）与 per-server 统计（engine.rs coalesced 单飞合并 + audit.rs UpstreamStat per-upstream queries/failures/cache_hits/latency）
 - [x] MATCH-001 规则集 SRS(binary) 格式解析 —— 已实现（magic/zlib/varbin/succinct trie/IPSet），启动装配进 RuleSetTable，e2e 验证路由生效
 - [x] MATCH-002a legacy geosite.dat / geoip.dat（v2ray protobuf → IpMatcher/DomainMatcher，规则 geoip/geosite/source_geoip 字段，e2e）
 - [x] MATCH-002b ~~MRS~~ 已撤销：核实 sing-box 权威源码（`constant/rule.go`）仅定义 `source`/`binary` 两种规则集格式，**MRS 不存在于参考项目**，属早期文档误记。ANOVEX 已完整实现 source(JSON)+binary(SRS)，对齐参考项目全部格式；不实现伪需求。

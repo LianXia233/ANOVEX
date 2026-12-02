@@ -240,6 +240,8 @@ impl ProbeEngine {
                 report.resolved_ip = attempt.resolved_ip;
                 report.address_family = attempt.family;
                 report.total_ms = Some(attempt.total.as_secs_f64() * 1000.0);
+                report.download_bps = attempt.download_bps;
+                report.upload_bps = attempt.upload_bps;
                 report.success = true;
             }
             None => {

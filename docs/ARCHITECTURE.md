@@ -131,6 +131,9 @@ sing-box 核心无对应语义，当前显式 501，不计入协议复刻范围�
 
 ## 6. 性能基准
 
+探针引擎还支持 HTTP 下载/上传吞吐测量（`Check::Throughput`）：GET body 读取耗时与独立连接
+POST payload 写入耗时分别换算为 bytes/sec，写入 `ProbeReport.download_bps/upload_bps`。
+
 `benches/` 下提供 criterion 基准，覆盖 DNS 缓存插入/热查/乐观过期/LRU 压力、`DomainMatcher`
 与 `CompiledRuleSet` 规则匹配、探针报告聚合（P50/P95/丢包/抖动）与调度辅助。
 
