@@ -25,7 +25,8 @@
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
 | 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
 | 出站 | wireguard (endpoint) / tor / ssh / shadowtls | 部分 | 无 | PLANNED |
-| 传输 | tcp / tls / ws / http / http2 / grpc / quic / reality | 配置类型 | 无 | PLANNED |
+| 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
+| 传输 | http2 / quic / reality | 配置类型 | 无 | NOT_SUPPORTED（校验期显式拒绝；需 h2 裸流/quinn/REALITY 栈） |
 | 已移除（参考项目不再支持） | shadowsocksr、wireguard outbound、dns outbound | — | — | NOT_SUPPORTED（对齐参考） |
 
 说明：sing-box 已移除 shadowsocksr / wireguard outbound / dns outbound，本项目的转换工具会对其给出明确错误或警告，不静默丢弃。

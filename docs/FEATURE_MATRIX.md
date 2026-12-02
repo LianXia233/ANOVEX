@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|---|
 | 配置解析/校验 | option/*, common/json | crates/rbx-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
 | 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`RBX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
-| 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff） | IN_PROGRESS | TESTED(diff) | 部分 | 只有 diff，无应用/回滚 |
+| 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff + recovery reload) | 部分 | ReloadConfig 恢复动作真实读取/校验/差异/软应用；需重启的变更诚实报错 |
 | 规则集 inline/local/remote | option/rule_set + rule/rule_set | rbx-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline) | 部分 | 缺 SRS binary |
 | 规则集 binary(SRS) | rule/rule_set/binary | — | NOT_SUPPORTED | — | — | 需二进制格式解析，P2 |
 
@@ -46,10 +46,15 @@
 | block 出站 | outbound/block | rbx-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
 | SOCKS5 出站 | outbound/socks | rbx-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
 | HTTP CONNECT 出站 | outbound/http | rbx-protocol/outbound_clients.rs | IMPLEMENTED | 未集成测试 |
-| shadowsocks（AEAD） | protocol/shadow.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| trojan（TLS） | protocol/trojan.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| vless（TLS，vision 显式拒绝） | protocol/vless.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| vmess（AEAD，alter_id=0） | protocol/vmess.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
+| shadowsocks（AEAD） | protocol/shadow.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| trojan（TLS） | protocol/trojan.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
+| vless（TLS，vision 显式拒绝） | protocol/vless.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
+| vmess（AEAD，alter_id=0） | protocol/vmess.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| 传输：WebSocket(RFC6455) | transport/v2raywebsocket | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
+| 传输：HTTP Upgrade | transport/v2rayhttpupgrade | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
+| 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
+| 传输：gRPC(Hunk over h2) | transport/v2raygrpc | grpc.rs | IMPLEMENTED | TESTED（lib + VLESS/Trojan e2e） |
+| 传输：http2 / quic | transport/http2,quic | — | NOT_SUPPORTED | 需 h2 裸流/quinn 栈；显式拒绝 |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | rbx-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria / tuic / shadowtls / ssh / tor / wireguard | protocol/* | — | PLANNED | — |
@@ -73,6 +78,7 @@
 |---|---|---|
 | 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
 | Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
+| 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）依赖未实现的 TUN 数据面，诚实失败 |
 | TUN | inbound/tun | NOT_SUPPORTED（构建期明确报错；需 CAP_NET_ADMIN + TUN 设备） |
 | DNS 接管 CLI | 自研 | `rustbox takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |

@@ -3,19 +3,19 @@
 ## P0 - Critical
 - [x] PROBE-001 探针引擎骨架（分阶段计时、Semaphore、取消、优先级队列、单飞合并、历史统计）
 - [x] RT-001 rbx-runtime：装配 DNS/探针/路由/入站，启动即绑定，Ctrl-C 优雅退出
-- [ ] CFG-001 配置热加载实际生效路径（当前只有 diff，无应用/回滚）
+- [x] CFG-001 配置热加载实际生效（ReloadConfig 恢复动作：读取/校验/diff/软应用；需重启变更诚实报错）
 
 ## P1 - High
 - [x] DNS-016 分流组（`[[dns.groups]]`，组内并发择优 + 独立缓存）
 - [ ] PROBE-002 ICMP/TCP Ping、丢包与抖动统计（连续采样，RTT 与 HTTP 延迟严格分离）
 - [ ] PROBE-003 HTTP 下载/上传吞吐测试
 - [x] PROTO-001 direct/block 出站 + socks/http/mixed/direct 入站数据面（TCP + UDP associate）+ socks/http 出站
-- [ ] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站
-- [ ] PROTO-003 VMess / VLESS / Trojan 出站（含 TLS/WS 传输）
+- [x] PROTO-002 Shadowsocks AEAD（aes-128-gcm/aes-256-gcm/chacha20-ietf-poly1305）出站与入站（含 UDP）
+- [x] PROTO-003 VMess / VLESS / Trojan 出站（TLS/WS/httpupgrade/http/grpc + UDP 数据面）
 - [ ] DNS-021 DNS over QUIC（DoQ）与 DoH3
-- [ ] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
+- [x] ROUTE-001 路由引擎接线：rule → outbound 选择，DNS 规则与网络规则解耦
 - [x] REC-001 Recovery Engine（失败分类、退避、熔断、冷却、执行+验证、事件历史）
-- [ ] REC-002 把 Recovery 引擎接入 runtime：DNS/出站故障上报与动作执行器
+- [x] REC-002 把 Recovery 引擎接入 runtime：DNS/出站故障上报与动作执行器（SwitchOutbound/SwitchDnsServer/Restart/ResetPool/FlushCache/Reload 真实执行）
 - [x] PLAT-001 Linux iptables/nftables DNS 接管（事务式 + 备份 + 回滚 + simulate）
 
 ## P2 - Medium
