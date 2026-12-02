@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use rbx_common::addr::SocksAddr;
 use rbx_common::stats::Counters;
 use rbx_dns::engine::DnsEngine;
-use rbx_route::outbound::OutboundTarget;
+use rbx_route::outbound::{OutboundTarget, OutboundUdp};
 use rbx_route::router::{decision_outbound, RouteContext};
 use rbx_route::Router;
 use tokio::net::TcpStream;
@@ -135,6 +135,25 @@ pub async fn open_udp(
         port: target.port(),
     };
     Ok(outbound.connect_udp(&ob_target).await?)
+}
+
+/// Selects the outbound for a UDP flow and opens a full `OutboundUdp` session. The network is
+/// fixed to `udp`; the destination is supplied per datagram by the association.
+pub async fn open_udp_session(
+    ctx: &InboundContext,
+    target: &SocksAddr,
+    source: SocketAddr,
+) -> Result<Box<dyn OutboundUdp>, InboundError> {
+    let route_ctx = RouteContext {
+        domain: target.domain(),
+        dest: target.as_socket_addr(),
+        source: Some(source),
+        inbound: Some(&ctx.tag),
+        network: "udp",
+        ..Default::default()
+    };
+    let outbound = decision_outbound(ctx.router.select(&route_ctx))?;
+    Ok(outbound.connect_udp_session().await?)
 }
 
 /// Reads an HTTP header block, returning the raw bytes including the terminating CRLFCRLF.

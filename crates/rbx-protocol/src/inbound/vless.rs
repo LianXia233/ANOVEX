@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rbx_common::addr::SocksAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -135,18 +136,90 @@ impl VlessInbound {
             header.extend_from_slice(&rest);
         }
 
-        let (uuid, _cmd, target) = parse_request(&header)
+        let (uuid, cmd, target) = parse_request(&header)
             .map_err(|e| InboundError::Protocol(format!("vless header: {e}")))?;
         if !self.users.contains(&uuid) {
             // Access denied: close without the response envelope, which is how clients detect it.
             return Err(InboundError::Protocol("vless unknown user".into()));
         }
 
-        let mut remote = open_tcp(&ctx, &target, peer, "tcp").await?;
-        // Response envelope with no addons, then opaque payload.
+        // Response envelope with no addons, sent before payload for both TCP and UDP modes.
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
+
+        if cmd == crate::vless::CMD_UDP {
+            return self.handle_udp(stream, peer, ctx).await;
+        }
+
+        let mut remote = open_tcp(&ctx, &target, peer, "tcp").await?;
         tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+        Ok(())
+    }
+
+    /// Handles a VLESS UDP-over-TCP session: reads length-prefixed UDP packets, dispatches each
+    /// through a shared OutboundUdp session, and relays replies back as encoded packets.
+    async fn handle_udp(
+        &self,
+        stream: Box<dyn rbx_route::outbound::OutboundStream>,
+        peer: SocketAddr,
+        ctx: Arc<InboundContext>,
+    ) -> Result<(), InboundError> {
+        use tokio::io::AsyncReadExt;
+        let session = match super::open_udp_session(&ctx, &SocksAddr::unspecified_v4(0), peer).await
+        {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::debug!(error = %e, "vless udp outbound has no UDP support");
+                return Ok(());
+            }
+        };
+
+        let (mut reader_half, mut writer_half) = tokio::io::split(stream);
+        let reader_session = Arc::clone(&session);
+        let reader = tokio::spawn(async move {
+            let mut reply_buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader_session.recv_from(&mut reply_buf).await {
+                    Ok((n, source)) if n > 0 => {
+                        let packet = crate::vless::encode_udp_packet(&source, &reply_buf[..n]);
+                        if writer_half.write_all(&packet).await.is_err()
+                            || writer_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let mut len_bytes = [0u8; 2];
+        loop {
+            if reader_half.read_exact(&mut len_bytes).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_bytes) as usize;
+            if !(3..=64 * 1024).contains(&len) {
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if reader_half.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let mut full = Vec::with_capacity(2 + len);
+            full.extend_from_slice(&len_bytes);
+            full.extend_from_slice(&body);
+            match crate::vless::decode_udp_packet(&full) {
+                Ok((target, payload)) => {
+                    let payload = payload.to_vec();
+                    if let Err(e) = session.send_to(&payload, &target).await {
+                        tracing::debug!(target = %target, error = %e, "vless udp send failed");
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "invalid vless udp packet"),
+            }
+        }
+        reader.abort();
         Ok(())
     }
 }

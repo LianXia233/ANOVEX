@@ -112,6 +112,35 @@ pub trait Outbound: Send + Sync {
             self.tag()
         )))
     }
+
+    /// Opens a full UDP session that can carry datagrams for multiple absolute targets (proxy
+    /// associations, UDP-over-TCP tunnels, ...). Unlike `connect_udp`, which exposes a bare
+    /// `UdpSocket`, this abstraction lets proxy outbounds frame each datagram themselves.
+    /// Default implementation reports `NotSupported` so existing outbounds stay source-compatible.
+    async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
+        Err(OutboundError::NotSupported(format!(
+            "{} does not support UDP sessions",
+            self.tag()
+        )))
+    }
+}
+
+/// A UDP association able to exchange datagrams with arbitrary absolute targets. One session
+/// maps to one underlying transport (a UDP socket for direct/Shadowsocks, a framed TCP stream for
+/// UDP-over-TCP protocols such as Trojan/VLESS/VMess).
+#[async_trait]
+pub trait OutboundUdp: Send + Sync {
+    /// Sends one datagram to `target`.
+    async fn send_to(
+        &self,
+        data: &[u8],
+        target: &rbx_common::addr::SocksAddr,
+    ) -> Result<(), OutboundError>;
+    /// Receives the next datagram, returning its payload length and source address.
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, rbx_common::addr::SocksAddr), OutboundError>;
 }
 
 pub type OutboundRegistry = Arc<RwLock<HashMap<String, Arc<dyn Outbound>>>>;

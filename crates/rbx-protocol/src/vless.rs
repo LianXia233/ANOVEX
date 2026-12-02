@@ -69,12 +69,6 @@ pub fn parse_request(buf: &[u8]) -> io::Result<([u8; 16], u8, SocksAddr)> {
             format!("vless cmd {cmd}"),
         ));
     }
-    if cmd == CMD_UDP {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "vless UDP is not implemented yet",
-        ));
-    }
     if rest.len() < 3 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -129,6 +123,74 @@ pub fn header_length(prefix: &[u8]) -> io::Result<usize> {
         }
     };
     Ok(atyp_idx + 1 + head_extra + addr_len)
+}
+
+/// Encodes one VLESS UDP-over-TCP packet: `length(2,BE) + port(2,BE) + atyp + addr + payload`.
+pub fn encode_udp_packet(target: &SocksAddr, payload: &[u8]) -> Vec<u8> {
+    let addr = crate::shadow::encode_target(target); // atyp + addr + port(BE)
+                                                     // VLESS puts the port before the address; drop the port tail from the encoded address.
+    let atyp_addr = &addr[..addr.len() - 2];
+    let mut body = Vec::with_capacity(2 + atyp_addr.len() + payload.len());
+    body.extend_from_slice(&target.port().to_be_bytes());
+    body.extend_from_slice(atyp_addr);
+    body.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes one VLESS UDP-over-TCP packet from a length-prefixed buffer.
+pub fn decode_udp_packet(buf: &[u8]) -> io::Result<(SocksAddr, &[u8])> {
+    if buf.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short vless udp packet",
+        ));
+    }
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if buf.len() < 2 + len || len < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated vless udp packet",
+        ));
+    }
+    let body = &buf[2..2 + len];
+    let port = u16::from_be_bytes([body[0], body[1]]);
+    let atyp = body[2];
+    // body = port(2) + atyp(1) + addr + payload
+    let addr_len = match atyp {
+        1 => 4,
+        4 => 16,
+        3 => {
+            if body.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short vless domain udp",
+                ));
+            }
+            1 + body[3] as usize
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vless udp address type {other}"),
+            ))
+        }
+    };
+    let addr_field_end = 3 + addr_len; // index just after atyp + addr
+    if body.len() < addr_field_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated vless udp address",
+        ));
+    }
+    // Build a SOCKS-style atyp+addr+port buffer for decode_target.
+    let mut encoded = Vec::with_capacity(addr_field_end + 2);
+    encoded.extend_from_slice(&body[2..addr_field_end]);
+    encoded.extend_from_slice(&port.to_be_bytes());
+    let target = crate::shadow::decode_target(&encoded)?;
+    Ok((target, &body[addr_field_end..]))
 }
 
 fn is_version_flow(flow: Option<&str>) -> Result<(), &'static str> {
@@ -186,6 +248,46 @@ impl VlessOutbound {
     }
 }
 
+/// A VLESS UDP-over-TCP session: the CMD_UDP stream carries length-prefixed UDP packets.
+struct VlessUdpSession {
+    stream: tokio::sync::Mutex<Box<dyn OutboundStream>>,
+}
+
+#[async_trait]
+impl rbx_route::outbound::OutboundUdp for VlessUdpSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let packet = encode_udp_packet(target, data);
+        let mut s = self.stream.lock().await;
+        s.write_all(&packet).await.map_err(OutboundError::Io)?;
+        s.flush().await.map_err(OutboundError::Io)?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let mut s = self.stream.lock().await;
+        let mut len_bytes = [0u8; 2];
+        s.read_exact(&mut len_bytes)
+            .await
+            .map_err(OutboundError::Io)?;
+        let len = u16::from_be_bytes(len_bytes) as usize;
+        if !(3..=64 * 1024).contains(&len) {
+            return Err(OutboundError::Invalid(
+                "invalid vless udp packet length".into(),
+            ));
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).await.map_err(OutboundError::Io)?;
+        let mut full = Vec::with_capacity(2 + len);
+        full.extend_from_slice(&len_bytes);
+        full.extend_from_slice(&body);
+        let (target, payload) = decode_udp_packet(&full)
+            .map_err(|e| OutboundError::Invalid(format!("vless udp decode: {e}")))?;
+        let take = buf.len().min(payload.len());
+        buf[..take].copy_from_slice(&payload[..take]);
+        Ok((take, target))
+    }
+}
+
 #[async_trait]
 impl Outbound for VlessOutbound {
     fn tag(&self) -> &str {
@@ -205,6 +307,27 @@ impl Outbound for VlessOutbound {
             (Some(addr), None) => SocksAddr::Ip(addr.ip(), target.port),
             (None, None) => return Err(OutboundError::Invalid("vless needs a destination".into())),
         };
+        let mut stream = self.open_transport().await?;
+        exchange_header(&mut stream, &self.uuid, CMD_CONNECT, &socks_target).await?;
+        Ok(stream)
+    }
+
+    async fn connect_udp_session(
+        &self,
+    ) -> Result<Box<dyn rbx_route::outbound::OutboundUdp>, OutboundError> {
+        let mut stream = self.open_transport().await?;
+        // CMD_UDP carries an unspecified placeholder target; each datagram carries its own.
+        let placeholder = SocksAddr::unspecified_v4(0);
+        exchange_header(&mut stream, &self.uuid, CMD_UDP, &placeholder).await?;
+        Ok(Box::new(VlessUdpSession {
+            stream: tokio::sync::Mutex::new(stream),
+        }))
+    }
+}
+
+impl VlessOutbound {
+    /// Opens the transport beneath the VLESS header: TCP dial → TLS → optional WebSocket.
+    async fn open_transport(&self) -> Result<Box<dyn OutboundStream>, OutboundError> {
         let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
             .await
             .map_err(|_| {
@@ -238,20 +361,14 @@ impl Outbound for VlessOutbound {
                     .host
                     .clone()
                     .unwrap_or_else(|| host_from_server_addr(&self.server));
-                let mut stream =
-                    crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
-                        .await
-                        .map_err(|e| {
-                            OutboundError::Io(io::Error::other(format!("vless WS handshake: {e}")))
-                        })?;
-                exchange_header(&mut stream, &self.uuid, &socks_target).await?;
+                let stream = crate::transport::client_handshake(tls, &ws.path, &host, &ws.headers)
+                    .await
+                    .map_err(|e| {
+                        OutboundError::Io(io::Error::other(format!("vless WS handshake: {e}")))
+                    })?;
                 Ok(Box::new(stream))
             }
-            None => {
-                let mut stream = tls;
-                exchange_header(&mut stream, &self.uuid, &socks_target).await?;
-                Ok(Box::new(stream))
-            }
+            None => Ok(Box::new(tls)),
         }
     }
 }
@@ -268,13 +385,14 @@ fn host_from_server_addr(server: &SocksAddr) -> String {
 async fn exchange_header<S>(
     stream: &mut S,
     uuid: &[u8; 16],
+    cmd: u8,
     target: &SocksAddr,
 ) -> Result<(), OutboundError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     stream
-        .write_all(&build_request(uuid, CMD_CONNECT, target))
+        .write_all(&build_request(uuid, cmd, target))
         .await
         .map_err(OutboundError::Io)?;
     stream.flush().await.map_err(OutboundError::Io)?;

@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use rbx_common::addr::SocksAddr;
+
 use super::socks::listen_addr;
-use super::{open_tcp, Inbound, InboundContext, InboundError};
-use crate::trojan::{parse_request, CMD_CONNECT};
+use super::{open_tcp, open_udp_session, Inbound, InboundContext, InboundError};
+use crate::trojan::{decode_udp_packet, encode_udp_packet, parse_request, CMD_CONNECT, CMD_UDP};
 
 pub struct TrojanInbound {
     tag: String,
@@ -105,21 +107,25 @@ impl TrojanInbound {
             None => Box::new(stream),
         };
 
+        // Header layout: SHA224(hex, 56) CRLF(2) cmd(1) atyp(1) addr port CRLF(2).
+        // Read the fixed 59 bytes (hash + CRLF + cmd), then the address type at index 59.
         let mut header = Vec::with_capacity(128);
         let mut prefix = [0u8; 59];
         tokio::time::timeout(self.handshake_timeout, stream.read_exact(&mut prefix))
             .await
             .map_err(|_| InboundError::Protocol("trojan header timed out".into()))??;
         header.extend_from_slice(&prefix);
-        let atyp = prefix[58];
-        let rest_len = match atyp {
-            1 => 6,  // 4 addr + 2 port
-            4 => 18, // 16 addr + 2 port
+        let mut atyp_byte = [0u8; 1];
+        stream.read_exact(&mut atyp_byte).await?;
+        header.push(atyp_byte[0]);
+        let addr_len = match atyp_byte[0] {
+            1 => 4,  // IPv4
+            4 => 16, // IPv6
             3 => {
                 let mut len = [0u8; 1];
                 stream.read_exact(&mut len).await?;
                 header.push(len[0]);
-                1 + len[0] as usize + 2
+                len[0] as usize
             }
             other => {
                 return Err(InboundError::Protocol(format!(
@@ -127,20 +133,84 @@ impl TrojanInbound {
                 )))
             }
         };
-        let mut rest = vec![0u8; rest_len + 2];
+        // addr bytes + port(2) + trailing CRLF(2)
+        let mut rest = vec![0u8; addr_len + 2 + 2];
         stream.read_exact(&mut rest).await?;
         header.extend_from_slice(&rest);
-        let target = parse_request(&header, &self.password)
+        let (cmd, target) = parse_request(&header, &self.password)
             .map_err(|e| InboundError::Protocol(format!("trojan header: {e}")))?;
-        let (cmd, target) = target;
+        if cmd == CMD_UDP {
+            return self.handle_udp(stream, peer, ctx).await;
+        }
         if cmd != CMD_CONNECT {
             return Err(InboundError::Unsupported(format!(
-                "trojan command {cmd} is not implemented (CONNECT only)"
+                "trojan command {cmd} is not implemented"
             )));
         }
 
         let mut remote = open_tcp(&ctx, &target, peer, "tcp").await?;
         tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+        Ok(())
+    }
+
+    async fn handle_udp(
+        &self,
+        stream: Box<dyn rbx_route::outbound::OutboundStream>,
+        peer: SocketAddr,
+        ctx: Arc<InboundContext>,
+    ) -> Result<(), InboundError> {
+        let session = match open_udp_session(&ctx, &SocksAddr::unspecified_v4(0), peer).await {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                tracing::debug!(error = %e, "trojan udp outbound has no UDP support");
+                return Ok(());
+            }
+        };
+        let (mut reader_half, mut writer_half) = tokio::io::split(stream);
+        let reader_session = Arc::clone(&session);
+        let reader = tokio::spawn(async move {
+            let mut reply_buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader_session.recv_from(&mut reply_buf).await {
+                    Ok((n, source)) if n > 0 => {
+                        let packet = encode_udp_packet(&source, &reply_buf[..n]);
+                        if writer_half.write_all(&packet).await.is_err()
+                            || writer_half.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let mut len_bytes = [0u8; 2];
+        loop {
+            if reader_half.read_exact(&mut len_bytes).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_bytes) as usize;
+            if !(3..=64 * 1024).contains(&len) {
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if reader_half.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let mut full = Vec::with_capacity(2 + len);
+            full.extend_from_slice(&len_bytes);
+            full.extend_from_slice(&body);
+            match decode_udp_packet(&full) {
+                Ok((target, payload)) => {
+                    let payload = payload.to_vec();
+                    if let Err(e) = session.send_to(&payload, &target).await {
+                        tracing::debug!(target = %target, error = %e, "trojan udp send failed");
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "invalid trojan udp packet"),
+            }
+        }
+        reader.abort();
         Ok(())
     }
 }

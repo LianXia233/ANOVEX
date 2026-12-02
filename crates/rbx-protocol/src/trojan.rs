@@ -13,9 +13,11 @@ use async_trait::async_trait;
 use rbx_common::addr::SocksAddr;
 use rbx_common::dial::{Dialer, DirectDialer};
 use rbx_dns::tls_client::TlsClientOptions;
-use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget};
+use rbx_route::outbound::{
+    Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
+};
 use sha2::{Digest, Sha224};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const CMD_CONNECT: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x03;
@@ -64,6 +66,94 @@ pub fn parse_request(header: &[u8], password: &str) -> io::Result<(u8, SocksAddr
     let cmd = header[58];
     let target = crate::shadow::decode_target(&header[59..])?;
     Ok((cmd, target))
+}
+
+/// Encodes one Trojan UDP-over-TCP packet: `length(2,BE) + atyp+addr+port + payload + CRLF`.
+/// `length` counts everything after the 2-byte length prefix, including the trailing CRLF.
+pub fn encode_udp_packet(target: &SocksAddr, payload: &[u8]) -> Vec<u8> {
+    let addr = crate::shadow::encode_target(target); // atyp + addr + port(BE)
+    let mut body = Vec::with_capacity(addr.len() + payload.len() + 2);
+    body.extend_from_slice(&addr);
+    body.extend_from_slice(payload);
+    body.extend_from_slice(b"\r\n");
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes one Trojan UDP-over-TCP packet from a length-prefixed buffer.
+pub fn decode_udp_packet(buf: &[u8]) -> io::Result<(SocksAddr, &[u8])> {
+    if buf.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short trojan udp packet",
+        ));
+    }
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    if len < 3 || buf.len() < 2 + len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated trojan udp packet",
+        ));
+    }
+    let body = &buf[2..2 + len];
+    if body.len() < 2 || &body[body.len() - 2..] != b"\r\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan udp missing CRLF",
+        ));
+    }
+    let content = &body[..body.len() - 2];
+    let target = crate::shadow::decode_target(content)?;
+    let addr_len = crate::shadow::encode_target(&target).len();
+    if content.len() < addr_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan udp missing payload",
+        ));
+    }
+    Ok((target, &content[addr_len..]))
+}
+
+/// A Trojan UDP-over-TCP session carrying length-prefixed UDP packets on a CMD_UDP stream.
+struct TrojanUdpSession {
+    stream: tokio::sync::Mutex<Box<dyn OutboundStream>>,
+}
+
+#[async_trait]
+impl OutboundUdp for TrojanUdpSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let packet = encode_udp_packet(target, data);
+        let mut s = self.stream.lock().await;
+        s.write_all(&packet).await.map_err(OutboundError::Io)?;
+        s.flush().await.map_err(OutboundError::Io)?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let mut s = self.stream.lock().await;
+        let mut len_bytes = [0u8; 2];
+        s.read_exact(&mut len_bytes)
+            .await
+            .map_err(OutboundError::Io)?;
+        let len = u16::from_be_bytes(len_bytes) as usize;
+        if !(3..=64 * 1024).contains(&len) {
+            return Err(OutboundError::Invalid(
+                "invalid trojan udp packet length".into(),
+            ));
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).await.map_err(OutboundError::Io)?;
+        let mut full = Vec::with_capacity(2 + len);
+        full.extend_from_slice(&len_bytes);
+        full.extend_from_slice(&body);
+        let (target, payload) = decode_udp_packet(&full)
+            .map_err(|e| OutboundError::Invalid(format!("trojan udp decode: {e}")))?;
+        let take = buf.len().min(payload.len());
+        buf[..take].copy_from_slice(&payload[..take]);
+        Ok((take, target))
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -132,6 +222,27 @@ impl Outbound for TrojanOutbound {
                 return Err(OutboundError::Invalid("trojan needs a destination".into()))
             }
         };
+        let mut tls = self.open_transport().await?;
+        let header = request_header(&self.password, CMD_CONNECT, &socks_target);
+        tls.write_all(&header).await.map_err(OutboundError::Io)?;
+        tls.flush().await.map_err(OutboundError::Io)?;
+        Ok(tls)
+    }
+
+    async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
+        let mut tls = self.open_transport().await?;
+        let placeholder = SocksAddr::unspecified_v4(0);
+        let header = request_header(&self.password, CMD_UDP, &placeholder);
+        tls.write_all(&header).await.map_err(OutboundError::Io)?;
+        tls.flush().await.map_err(OutboundError::Io)?;
+        Ok(Box::new(TrojanUdpSession {
+            stream: tokio::sync::Mutex::new(tls),
+        }))
+    }
+}
+
+impl TrojanOutbound {
+    async fn open_transport(&self) -> Result<Box<dyn OutboundStream>, OutboundError> {
         let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
             .await
             .map_err(|_| {
@@ -155,13 +266,9 @@ impl Outbound for TrojanOutbound {
         let connector = tokio_rustls::TlsConnector::from(config);
         let server_name = rbx_dns::tls_client::server_name(&name)
             .map_err(|e| OutboundError::Invalid(format!("trojan SNI: {e}")))?;
-        let mut tls = connector.connect(server_name, stream).await.map_err(|e| {
+        let tls = connector.connect(server_name, stream).await.map_err(|e| {
             OutboundError::Io(io::Error::other(format!("trojan TLS handshake: {e}")))
         })?;
-
-        let header = request_header(&self.password, CMD_CONNECT, &socks_target);
-        tls.write_all(&header).await.map_err(OutboundError::Io)?;
-        tls.flush().await.map_err(OutboundError::Io)?;
         Ok(Box::new(tls))
     }
 }

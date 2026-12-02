@@ -1,6 +1,5 @@
 //! SOCKS5 inbound: RFC 1928 + RFC 1929 username/password, CONNECT and UDP ASSOCIATE.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use super::{open_tcp, open_udp, peer_of, secure_eq, Inbound, InboundContext, InboundError};
+use super::{open_tcp, peer_of, secure_eq, Inbound, InboundContext, InboundError};
 
 const MAX_UDP_PACKET: usize = 64 * 1024;
 
@@ -311,11 +310,49 @@ async fn udp_associate(
     .await?;
     let socket = Arc::new(socket);
 
-    let idle = ctx.udp_timeout.max(Duration::from_secs(1));
-    let associations: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let mut buf = vec![0u8; MAX_UDP_PACKET];
+    // One outbound UDP session carries datagrams for every destination, which is what proxy
+    // transports (Shadowsocks, ... ) require. A reader task forwards replies back to the client.
+    let session = match super::open_udp_session(ctx, &requested, peer).await {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            tracing::debug!(error = %e, "udp associate outbound has no UDP support");
+            return Ok(());
+        }
+    };
 
+    // SOCKS UDP replies must go to the address that actually sent the datagram, which is often
+    // a different ephemeral port than the TCP control connection's peer.
+    let udp_client: Arc<tokio::sync::Mutex<Option<SocketAddr>>> =
+        Arc::new(tokio::sync::Mutex::new(if peer.ip().is_unspecified() {
+            None
+        } else {
+            Some(peer)
+        }));
+    let reader_session = Arc::clone(&session);
+    let reader_sock = Arc::clone(&socket);
+    let reader_client = Arc::clone(&udp_client);
+    let reader = tokio::spawn(async move {
+        let mut reply_buf = vec![0u8; MAX_UDP_PACKET];
+        loop {
+            match reader_session.recv_from(&mut reply_buf).await {
+                Ok((n, source)) if n > 0 => {
+                    let client = reader_client.lock().await;
+                    let Some(client) = *client else {
+                        continue;
+                    };
+                    let header = encode_udp_header(&source);
+                    let mut packet = Vec::with_capacity(header.len() + n);
+                    packet.extend_from_slice(&header);
+                    packet.extend_from_slice(&reply_buf[..n]);
+                    let _ = reader_sock.send_to(&packet, client).await;
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let idle = ctx.udp_timeout.max(Duration::from_secs(1));
+    let mut buf = vec![0u8; MAX_UDP_PACKET];
     loop {
         let received = tokio::time::timeout(idle, socket.recv_from(&mut buf)).await;
         let (len, from) = match received {
@@ -323,72 +360,24 @@ async fn udp_associate(
             Ok(Err(e)) => return Err(InboundError::Io(e)),
             Ok(Ok(v)) => v,
         };
-        if from != peer && peer.ip() != IpAddr::V4(Ipv4Addr::UNSPECIFIED) && from.ip() != peer.ip()
-        {
+        if peer.ip() != IpAddr::V4(Ipv4Addr::UNSPECIFIED) && from.ip() != peer.ip() {
             tracing::debug!(%from, "dropping udp packet from unexpected peer");
             continue;
         }
+        *udp_client.lock().await = Some(from);
         match parse_udp_header(&buf[..len]) {
             Ok((dest, payload, frag)) => {
                 if frag != 0 {
                     continue;
                 }
-                let dest_addr = match dest.as_socket_addr() {
-                    Some(addr) => addr,
-                    None => {
-                        tracing::debug!(target = %dest.host_string(), "domain udp targets are not supported yet");
-                        continue;
-                    }
-                };
-                let assoc = {
-                    let mut map = associations.lock().await;
-                    if let Some(existing) = map.get(&dest_addr) {
-                        Arc::clone(existing)
-                    } else {
-                        match open_udp(ctx, &dest, peer).await {
-                            Ok(sock) => {
-                                let sock = Arc::new(sock);
-                                let reader_sock = Arc::clone(&sock);
-                                let tx_sock = Arc::clone(&socket);
-                                let key = dest_addr;
-                                tokio::spawn(async move {
-                                    let mut reply_buf = vec![0u8; MAX_UDP_PACKET];
-                                    loop {
-                                        match reader_sock.recv(&mut reply_buf).await {
-                                            Ok(n) if n > 0 => {
-                                                let header = encode_udp_header(&SocksAddr::new_ip(
-                                                    key.ip(),
-                                                    key.port(),
-                                                ));
-                                                let mut packet =
-                                                    Vec::with_capacity(header.len() + n);
-                                                packet.extend_from_slice(&header);
-                                                packet.extend_from_slice(&reply_buf[..n]);
-                                                if tx_sock.send_to(&packet, peer).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            _ => break,
-                                        }
-                                    }
-                                });
-                                map.insert(dest_addr, Arc::clone(&sock));
-                                sock
-                            }
-                            Err(e) => {
-                                tracing::debug!(target = %dest_addr, error = %e, "udp associate target failed");
-                                continue;
-                            }
-                        }
-                    }
-                };
-                if let Err(e) = assoc.send(payload).await {
-                    tracing::debug!(target = %dest_addr, error = %e, "udp send failed");
+                if let Err(e) = session.send_to(payload, &dest).await {
+                    tracing::debug!(target = %dest, error = %e, "udp send failed");
                 }
             }
             Err(e) => tracing::debug!(error = %e, "invalid socks udp packet"),
         }
     }
+    reader.abort();
     Ok(())
 }
 

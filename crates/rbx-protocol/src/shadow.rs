@@ -18,10 +18,14 @@ use async_trait::async_trait;
 use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
+use rand::RngCore;
 use rbx_common::addr::SocksAddr;
 use rbx_common::dial::{Dialer, DirectDialer};
-use rbx_route::outbound::{Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget};
+use rbx_route::outbound::{
+    Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
+};
 use sha1::Sha1;
+use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -540,6 +544,89 @@ pub fn decode_target(buf: &[u8]) -> io::Result<SocksAddr> {
     }
 }
 
+/// Encodes a Shadowsocks UDP datagram: `salt || AEAD(subkey, nonce=0, target || payload)`.
+pub fn encode_udp_datagram(key: &SsKey, target: &SocksAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let salt_len = key.method().key_len();
+    let mut salt = vec![0u8; salt_len];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let subkey = key.subkey(&salt);
+    let mut plain = encode_target(target);
+    plain.extend_from_slice(payload);
+    let nonce = [0u8; 12];
+    let cipher = seal(key.method(), &subkey, &nonce, &plain)?;
+    let mut out = Vec::with_capacity(salt.len() + cipher.len());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&cipher);
+    Ok(out)
+}
+
+/// Decodes a Shadowsocks UDP datagram, returning its target and payload.
+pub fn decode_udp_datagram(key: &SsKey, datagram: &[u8]) -> io::Result<(SocksAddr, Vec<u8>)> {
+    let salt_len = key.method().key_len();
+    if datagram.len() < salt_len + TAG_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short shadowsocks udp datagram",
+        ));
+    }
+    let (salt, cipher) = datagram.split_at(salt_len);
+    let subkey = key.subkey(salt);
+    let nonce = [0u8; 12];
+    let plain = open(key.method(), &subkey, &nonce, cipher)?;
+    let target = decode_target(&plain)?;
+    // decode_target consumed only the address; recover the payload offset by re-encoding.
+    let addr_len = encode_target(&target).len();
+    if plain.len() < addr_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shadowsocks udp missing payload",
+        ));
+    }
+    Ok((target, plain[addr_len..].to_vec()))
+}
+
+/// Shadowsocks UDP session backed by an unconnected socket to the server. Each datagram is
+/// independently salted and AEAD-sealed with the shared key.
+pub struct SsUdpSession {
+    socket: tokio::net::UdpSocket,
+    server: SocketAddr,
+    key: Arc<SsKey>,
+}
+
+impl SsUdpSession {
+    pub async fn connect(server: SocketAddr, key: Arc<SsKey>) -> io::Result<Self> {
+        let bind = match server {
+            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+            SocketAddr::V6(_) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0)),
+        };
+        let socket = tokio::net::UdpSocket::bind(bind).await?;
+        Ok(Self {
+            socket,
+            server,
+            key,
+        })
+    }
+}
+
+#[async_trait]
+impl OutboundUdp for SsUdpSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let datagram = encode_udp_datagram(&self.key, target, data).map_err(OutboundError::Io)?;
+        self.socket.send_to(&datagram, self.server).await?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let mut wire = vec![0u8; 64 * 1024];
+        let (n, _from) = self.socket.recv_from(&mut wire).await?;
+        let (target, payload) =
+            decode_udp_datagram(&self.key, &wire[..n]).map_err(OutboundError::Io)?;
+        let take = buf.len().min(payload.len());
+        buf[..take].copy_from_slice(&payload[..take]);
+        Ok((take, target))
+    }
+}
+
 pub struct ShadowsocksOutbound {
     tag: String,
     server: SocksAddr,
@@ -598,5 +685,13 @@ impl Outbound for ShadowsocksOutbound {
             .await
             .map_err(OutboundError::Io)?;
         Ok(Box::new(stream))
+    }
+
+    async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
+        let server = crate::outbound::resolve_socks_addr(&self.server, None).await?;
+        let session = SsUdpSession::connect(server, self.key.clone())
+            .await
+            .map_err(OutboundError::Io)?;
+        Ok(Box::new(session))
     }
 }

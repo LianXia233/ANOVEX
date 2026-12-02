@@ -1,18 +1,22 @@
 //! Shadowsocks inbound: terminates AEAD Shadowsocks connections and forwards them through the
 //! router, so rustbox can act as a Shadowsocks server without any external core.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rbx_route::outbound::OutboundStream;
-use tokio::net::TcpListener;
+use rbx_common::addr::SocksAddr;
+use rbx_route::outbound::{OutboundStream, OutboundUdp};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 use super::socks::listen_addr;
-use super::{open_tcp, Inbound, InboundContext, InboundError};
-use crate::shadow::{SsKey, SsStream};
+use super::{open_tcp, open_udp_session, Inbound, InboundContext, InboundError};
+use crate::shadow::{decode_udp_datagram, encode_udp_datagram, SsKey, SsStream};
+
+const MAX_UDP_PACKET: usize = 64 * 1024;
 
 pub struct ShadowsocksInbound {
     tag: String,
@@ -62,7 +66,29 @@ impl Inbound for ShadowsocksInbound {
                 addr: addr.to_string(),
                 source,
             })?;
-        tracing::info!(tag = %self.tag, %addr, "shadowsocks inbound listening");
+        let udp_bind = match addr.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
+        };
+        let udp = UdpSocket::bind(udp_bind)
+            .await
+            .map_err(|source| InboundError::Bind {
+                addr: udp_bind.to_string(),
+                source,
+            })?;
+        let udp = Arc::new(udp);
+        tracing::info!(tag = %self.tag, %addr, "shadowsocks inbound listening (tcp+udp)");
+
+        let udp_shutdown = shutdown.clone();
+        let udp_ctx = ctx.clone();
+        let udp_key = self.key.clone();
+        let udp_tag = self.tag.clone();
+        tokio::spawn(async move {
+            if let Err(e) = Self::udp_loop(udp, udp_ctx, udp_key, udp_tag, udp_shutdown).await {
+                tracing::debug!(error = %e, "shadowsocks udp loop ended");
+            }
+        });
+
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -80,6 +106,81 @@ impl Inbound for ShadowsocksInbound {
                 }
             }
         });
+        Ok(())
+    }
+}
+
+impl ShadowsocksInbound {
+    async fn udp_loop(
+        socket: Arc<UdpSocket>,
+        ctx: Arc<InboundContext>,
+        key: Arc<SsKey>,
+        tag: String,
+        shutdown: CancellationToken,
+    ) -> Result<(), InboundError> {
+        // One outbound session per (client peer, target) pair; a reader task per session
+        // relays decrypted replies back to the originating client as encrypted datagrams.
+        type UdpSession = Arc<Box<dyn OutboundUdp>>;
+        type SessionMap = Arc<tokio::sync::Mutex<HashMap<(SocketAddr, SocksAddr), UdpSession>>>;
+        let sessions: SessionMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let mut buf = vec![0u8; MAX_UDP_PACKET];
+        loop {
+            let (len, from) = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                recv = socket.recv_from(&mut buf) => recv.map_err(InboundError::Io)?,
+            };
+            let (target, payload) = match decode_udp_datagram(&key, &buf[..len]) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!(error = %e, "invalid shadowsocks udp datagram");
+                    continue;
+                }
+            };
+            let cache_key = (from, target.clone());
+            let session = {
+                let mut map = sessions.lock().await;
+                if let Some(existing) = map.get(&cache_key) {
+                    Arc::clone(existing)
+                } else {
+                    let session = match open_udp_session(&ctx, &target, from).await {
+                        Ok(s) => Arc::new(s),
+                        Err(e) => {
+                            tracing::debug!(target = %target, error = %e, "ss udp route failed");
+                            continue;
+                        }
+                    };
+                    let reader_session = Arc::clone(&session);
+                    let reader_socket = Arc::clone(&socket);
+                    let reader_key = key.clone();
+                    let reader_target = target.clone();
+                    let reader_from = from;
+                    let reader_tag = tag.clone();
+                    tokio::spawn(async move {
+                        let mut reply = vec![0u8; MAX_UDP_PACKET];
+                        loop {
+                            match reader_session.recv_from(&mut reply).await {
+                                Ok((n, _source)) if n > 0 => {
+                                    if let Ok(wire) = encode_udp_datagram(
+                                        &reader_key,
+                                        &reader_target,
+                                        &reply[..n],
+                                    ) {
+                                        let _ = reader_socket.send_to(&wire, reader_from).await;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        tracing::debug!(tag = %reader_tag, "ss udp session ended");
+                    });
+                    map.insert(cache_key, Arc::clone(&session));
+                    session
+                }
+            };
+            if let Err(e) = session.send_to(&payload, &target).await {
+                tracing::debug!(target = %target, error = %e, "ss udp send failed");
+            }
+        }
         Ok(())
     }
 }
