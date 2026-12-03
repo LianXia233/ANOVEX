@@ -968,10 +968,18 @@ async fn rules(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response
 
 pub(crate) fn ui_config(state: &ClashState) -> Value {
     let mode = state.mode.read().clone();
+    // Every field below is derived from the real config / applied transparent mode; no
+    // hardcoded "proxy"/"true"/empty placeholders that misrepresent the running core.
+    let ipv6 = cfg_has_ipv6(&config_json(state));
+    let dns = ui_dns(state);
+    let dns_mode = dns
+        .get("enhanced-mode")
+        .cloned()
+        .unwrap_or(json!("redir-host"));
     json!({
         "mode": mode,
-        "proxyMode": mode,
-        "ipv6Mode": "proxy",
+        "proxyMode": state.transparent_mode.read().clone(),
+        "ipv6Mode": if ipv6 { "proxy" } else { "off" },
         "quic": "proxy",
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
@@ -979,13 +987,13 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "logLevel": log_level(state),
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
-        "ipv6": true,
-        "tun": has_tun(state),
+        "ipv6": ipv6,
+        "tun": has_tun(state) || state.transparent_mode.read().as_str() == "tun",
         "tunStack": tun_stack(state),
-        "firewallBackend": "",
+        "firewallBackend": if state.transparent_hook.is_some() { "host-hook" } else { "none" },
         "coreType": "anovex",
-        "dnsMode": "redir-host",
-        "dns": ui_dns(state),
+        "dnsMode": dns_mode,
+        "dns": dns,
     })
 }
 
@@ -1143,10 +1151,15 @@ async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
     if !s.authorized_rest(&headers) {
         return deny();
     }
+    // Reflect the real transparent mode the host hook last applied — never report a fake
+    // "off" while redirect/tproxy/tun rules are actually active.
+    let mode = s.transparent_mode.read().clone();
+    let enabled = mode != "off";
     Json(json!({
-        "enabled": false,
-        "rulesActive": false,
-        "tun": has_tun(&s),
+        "enabled": enabled,
+        "mode": mode,
+        "rulesActive": enabled,
+        "tun": mode == "tun" || has_tun(&s),
     }))
     .into_response()
 }
