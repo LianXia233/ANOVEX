@@ -556,7 +556,8 @@ tls.enabled = true
         "tuic with empty password rejected"
     );
 
-    // Unsupported-but-typed options must fail explicitly, never be silently ignored.
+    // Both typed options below used to be rejected as unsupported. They are now
+    // implemented on the outbound (UoT + 0-RTT) and must parse and validate.
     let unsupported = r#"
 [[inbounds]]
 tag = "in"
@@ -585,8 +586,8 @@ tls.enabled = true
 
     let zero_rtt = unsupported.replace("udp_relay_mode = \"quic\"", "zero_rtt_handshake = true");
     assert!(
-        Config::parse_str(&zero_rtt).is_err(),
-        "tuic zero_rtt_handshake rejected explicitly"
+        Config::parse_str(&zero_rtt).is_ok(),
+        "tuic outbound zero_rtt_handshake must be accepted (0-RTT implemented)"
     );
 }
 
