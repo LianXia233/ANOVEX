@@ -141,11 +141,11 @@ rules:
     let client = reqwest::Client::new();
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        "x-flclash-secret",
+        "x-anovex-secret",
         reqwest::header::HeaderValue::from_static("import-secret"),
     );
     let version: serde_json::Value = client
-        .get(format!("http://127.0.0.1:{webui_port}/flclash/api/version"))
+        .get(format!("http://127.0.0.1:{webui_port}/anovex/api/version"))
         .headers(headers.clone())
         .send()
         .await
@@ -156,13 +156,13 @@ rules:
     assert!(!version["version"].as_str().unwrap_or("").is_empty());
 
     let webui = client
-        .get(format!("http://127.0.0.1:{webui_port}/flclash/"))
+        .get(format!("http://127.0.0.1:{webui_port}/anovex/"))
         .send()
         .await
         .expect("webui reachable");
     assert!(webui.status().is_success());
     let html = webui.text().await.unwrap();
-    assert!(html.contains("FlClash") || html.contains("app.js"));
+    assert!(html.contains("ANOVEX") || html.contains("app.js"));
 
     runtime.shutdown();
     runtime.wait().await;
@@ -193,7 +193,7 @@ final = "direct"
     let cfg = Config::parse_str(text).expect("config parses");
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let response = reqwest::get(format!(
-        "http://{}/flclash/api/version",
+        "http://{}/anovex/api/version",
         anovex_option::config::DEFAULT_WEBUI_CONTROLLER
     ))
     .await

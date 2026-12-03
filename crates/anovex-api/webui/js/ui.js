@@ -1,7 +1,7 @@
-/* FlClash WebUI — shared UI primitives: dom helpers, toasts, sheets,
+/* ANOVEX WebUI — shared UI primitives: dom helpers, toasts, sheets,
  * switches, charts, counters, press ripple. View files stay lean by
  * consuming these. */
-window.FlClashUI = (function () {
+window.ANOVEXUI = (function () {
   'use strict';
 
   function $(selector, root) {
@@ -172,7 +172,7 @@ window.FlClashUI = (function () {
     document.getElementById('sheet-title').textContent = title;
     const body = document.getElementById('sheet-body');
     body.innerHTML = html;
-    window.FlClashIcons.mount(body);
+    window.ANOVEXIcons.mount(body);
 
     document.documentElement.classList.toggle('is-mobile-sheet', isMobileViewport());
     backdrop.hidden = false;
@@ -358,8 +358,8 @@ window.FlClashUI = (function () {
   }
 
   function empty(text, glyph) {
-    const iconHtml = (window.FlClashIcons && typeof window.FlClashIcons.svg === 'function')
-      ? window.FlClashIcons.svg(glyph || 'info', 28)
+    const iconHtml = (window.ANOVEXIcons && typeof window.ANOVEXIcons.svg === 'function')
+      ? window.ANOVEXIcons.svg(glyph || 'info', 28)
       : '';
     return '<div class="empty">' +
       '<div class="empty-stage">' +

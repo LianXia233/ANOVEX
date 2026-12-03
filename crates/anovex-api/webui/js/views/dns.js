@@ -10,8 +10,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   const TABS = ['全部', 'A', 'AAAA', '代理', '其他', '直连', '缓存'];
 
@@ -155,6 +155,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.dns = dnsQuery;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.dns = dnsQuery;
 })();

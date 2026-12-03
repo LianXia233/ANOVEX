@@ -39,6 +39,9 @@ enum Command {
     Run {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
+        /// Supervise the core and restart it when the WebUI applies a new profile/config.
+        #[arg(long)]
+        supervise: bool,
     },
     /// Validate a configuration and print a summary.
     Check {
@@ -102,7 +105,7 @@ fn main() -> Result<()> {
         .context("failed to build Tokio runtime")?;
     runtime.block_on(async move {
         match cli.command {
-            Command::Run { config } => run(config).await,
+            Command::Run { config, supervise } => run(config, supervise).await,
             Command::Check { config } => check(config),
             Command::Convert {
                 input,
@@ -132,7 +135,34 @@ fn main() -> Result<()> {
     })
 }
 
-async fn run(path: PathBuf) -> Result<()> {
+async fn run(path: PathBuf, supervise: bool) -> Result<()> {
+    let absolute = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    std::env::set_var("ANOVEX_CONFIG_PATH", &absolute);
+
+    // Supervisor mode: re-spawn ourselves as the actual core process and restart it when the
+    // child exits with code 75 (config/profile apply requested by the WebUI).
+    if supervise && std::env::var("ANOVEX_SUPERVISED").as_deref() != Ok("1") {
+        let exe = std::env::current_exe().context("locating the anovex binary")?;
+        loop {
+            let status = std::process::Command::new(&exe)
+                .arg("run")
+                .arg("--config")
+                .arg(&absolute)
+                .env("ANOVEX_SUPERVISED", "1")
+                .env("ANOVEX_CONFIG_PATH", &absolute)
+                .status()
+                .context("spawning the supervised core")?;
+            match status.code() {
+                Some(75) => {
+                    eprintln!("anovex: configuration changed, restarting core");
+                    continue;
+                }
+                Some(code) => std::process::exit(code),
+                None => std::process::exit(1),
+            }
+        }
+    }
+
     let config = load::load_file(&path).with_context(|| format!("loading {}", path.display()))?;
     let runtime = Runtime::start(&config)
         .await

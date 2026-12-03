@@ -1,4 +1,4 @@
-//! Real semantics for the Clash/FlClash "system management" endpoints.
+//! Real semantics for the Clash/ANOVEX "system management" endpoints.
 //!
 //! Earlier revisions of this API answered these routes with a structured 501 because the
 //! ANOVEX core had no state behind them. This module gives each route a genuine, observable
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::{deny, resolved_host, ClashState, VERSION};
+use super::{deny, resolved_host, ClashState};
 
 // ---------------------------------------------------------------------------
 // Auth manager
@@ -139,7 +139,8 @@ impl SystemState {
     fn merged_config(&self) -> Value {
         let base = self.config.clone();
         let mixin = self.mixin.read().clone();
-        merge_json(base, mixin)
+        let overlay = mixin.get("overlay").cloned().unwrap_or_else(|| json!({}));
+        merge_json(base, overlay)
     }
 }
 
@@ -168,7 +169,7 @@ fn merge_json(mut base: Value, overlay: Value) -> Value {
 
 fn authorized(s: &ClashState, headers: &HeaderMap) -> bool {
     let token = headers
-        .get("x-flclash-secret")
+        .get("x-anovex-secret")
         .and_then(|v| v.to_str().ok())
         .or_else(|| {
             headers
@@ -210,47 +211,6 @@ async fn config_backup(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> 
     Json(s.system.merged_config()).into_response()
 }
 
-async fn core_info(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    Json(json!({
-        "name": "anovex",
-        "version": VERSION,
-        "active": true,
-        "available": ["anovex"],
-    }))
-    .into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct CoreSwitch {
-    name: String,
-}
-
-async fn core_switch(
-    State(s): State<Arc<ClashState>>,
-    headers: HeaderMap,
-    Json(body): Json<CoreSwitch>,
-) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    if body.name == "anovex" {
-        Json(json!({"ok": true, "active": "anovex"})).into_response()
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": format!("core `{}` is not available; the only embedded core is `anovex`", body.name),
-                "available": ["anovex"],
-            })),
-        )
-            .into_response()
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct ModePatch {
     mode: String,
@@ -264,26 +224,56 @@ async fn patch_config(
     if !authorized(&s, &headers) {
         return deny();
     }
-    let mode = match body.mode.as_str() {
-        "direct" | "global" | "rule" => body.mode.clone(),
-        other => {
-            let message = format!("unknown mode `{}`", other);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": message})),
-            )
-                .into_response();
+    match super::apply_mode(&s, &body.mode) {
+        Ok(()) => Json(json!({"ok": true, "mode": body.mode})).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
+}
+
+async fn config_put(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&s, &headers) {
+        return deny();
+    }
+    match super::webui_ext::apply_config_patch(&s, &body) {
+        Ok(result) => {
+            if result.get("restartRequired") == Some(&json!(false)) {
+                return Json(result).into_response();
+            }
+            super::webui_ext::restart_response(&s, result)
         }
-    };
-    *s.mode.write() = mode.clone();
-    Json(json!({"ok": true, "mode": mode})).into_response()
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
 }
 
 async fn mixin_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !authorized(&s, &headers) {
         return deny();
     }
-    Json(s.system.mixin.read().clone()).into_response()
+    let mixin = s.system.mixin.read().clone();
+    let text = mixin
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if mixin.is_null() || mixin.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+                String::new()
+            } else {
+                mixin.to_string()
+            }
+        });
+    Json(json!({"text": text, "enabled": !text.trim().is_empty(), "mixin": mixin})).into_response()
 }
 
 async fn mixin_set(
@@ -294,16 +284,38 @@ async fn mixin_set(
     if !authorized(&s, &headers) {
         return deny();
     }
-    *s.system.mixin.write() = body.clone();
-    Json(json!({"ok": true, "mixin": body})).into_response()
+    let text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    // The WebUI edits the overlay as text (YAML or TOML); parse it so the backup view and
+    // future applies see a real overlay instead of an opaque string.
+    let overlay = match &text {
+        Some(text) if !text.trim().is_empty() => parse_overlay(text),
+        Some(_) => json!({}),
+        None => body.clone(),
+    };
+    let text_value = text.unwrap_or_else(|| overlay.to_string());
+    let stored = json!({"text": text_value, "overlay": overlay});
+    *s.system.mixin.write() = stored.clone();
+    Json(json!({"ok": true, "mixin": stored})).into_response()
+}
+
+fn parse_overlay(text: &str) -> Value {
+    if let Ok(table) = toml::from_str::<toml::Table>(text) {
+        if let Ok(value) = serde_json::to_value(&table) {
+            return value;
+        }
+    }
+    serde_yaml::from_str::<Value>(text).unwrap_or_else(|_| json!({}))
 }
 
 async fn mixin_delete(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !authorized(&s, &headers) {
         return deny();
     }
-    *s.system.mixin.write() = json!({});
-    Json(json!({"ok": true, "mixin": {}})).into_response()
+    *s.system.mixin.write() = json!({"text": "", "overlay": {}});
+    Json(json!({"ok": true, "mixin": {"text": "", "overlay": {}}})).into_response()
 }
 
 async fn acl_list(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
@@ -383,84 +395,6 @@ async fn acl_delete(
     Json(json!({"ok": removed > 0, "removed": removed})).into_response()
 }
 
-async fn profile_list(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    let profiles = s.system.profiles.read();
-    let items: Vec<&Profile> = profiles.values().collect();
-    Json(json!({"profiles": items})).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct ProfileSave {
-    name: String,
-    /// Optional config overlay; when omitted the live config snapshot is stored.
-    #[serde(default)]
-    config: Option<Value>,
-}
-
-async fn profile_save(
-    State(s): State<Arc<ClashState>>,
-    headers: HeaderMap,
-    Json(body): Json<ProfileSave>,
-) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    if body.name.is_empty() || body.name.len() > 128 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "profile name must be 1..128 chars"})),
-        )
-            .into_response();
-    }
-    let config = body.config.unwrap_or_else(|| s.system.merged_config());
-    let profile = Profile {
-        name: body.name.clone(),
-        created_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        config,
-    };
-    s.system
-        .profiles
-        .write()
-        .insert(body.name.clone(), profile.clone());
-    Json(json!({"ok": true, "profile": profile})).into_response()
-}
-
-async fn profile_get(
-    State(s): State<Arc<ClashState>>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    match s.system.profiles.read().get(&name).cloned() {
-        Some(profile) => Json(profile).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "profile not found"})),
-        )
-            .into_response(),
-    }
-}
-
-async fn profile_delete(
-    State(s): State<Arc<ClashState>>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    if !authorized(&s, &headers) {
-        return deny();
-    }
-    let removed = s.system.profiles.write().remove(&name).is_some();
-    Json(json!({"ok": removed})).into_response()
-}
-
 /// Annotate the connection snapshot with the ACL action that matches each connection.
 pub(crate) fn acl_action_for(
     state: &ClashState,
@@ -476,20 +410,23 @@ pub(crate) fn acl_action_for(
         .map(|rule| rule.action.clone())
 }
 
-/// Build the system-management sub-router. Mounted under `/flclash/api` by `clash::router`.
+/// Build the system-management sub-router. Mounted under `/anovex/api` by `clash::router`.
 pub fn router() -> AxumRouter<Arc<ClashState>> {
     AxumRouter::new()
         .route("/auth/status", get(auth_status))
         .route("/auth/refresh", post(auth_refresh))
         .route("/configs/backup", get(config_backup))
-        .route("/core", get(core_info).post(core_switch))
-        .route("/config", axum::routing::patch(patch_config))
+        .route(
+            "/config",
+            axum::routing::patch(patch_config).put(config_put),
+        )
         .route(
             "/mixin",
-            get(mixin_get).post(mixin_set).delete(mixin_delete),
+            get(mixin_get)
+                .post(mixin_set)
+                .put(mixin_set)
+                .delete(mixin_delete),
         )
         .route("/acl", get(acl_list).post(acl_add))
         .route("/acl/{id}", axum::routing::delete(acl_delete))
-        .route("/profiles", get(profile_list).post(profile_save))
-        .route("/profiles/{name}", get(profile_get).delete(profile_delete))
 }

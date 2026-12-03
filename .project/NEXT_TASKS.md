@@ -45,7 +45,7 @@
 - [x] 协议：shadowtls v3（ClientHello session_id HMAC 握手 + ServerHello server_random 提取 + SHA256 KDF/XOR + HMAC-SHA1 链记录层；真实 ShadowTLS v3 server e2e；option/validate/build 全接线）—— 已实现并 e2e
 - [x] 协议：ssh 出站 —— 已实现（anovex-protocol/ssh.rs：russh 0.65，password/private-key 认证、host key 固定校验、client_version；direct-tcpip channel 复用；UDP 显式不支持对齐 sing-box；build/option/validate 全接线，真 SSH server e2e）
 - [x] 协议：tor / wireguard / REALITY / uTLS（tor SocksPort 隧道 + .onion 透传；wireguard Noise_IKpsk2+ChaCha20-Poly1305 纯 Rust，SHA-256 变体；REALITY/uTLS 手写 TLS1.3 三指纹 + 握手认证 + 密钥调度）
-- [x] API：Clash 兼容 API + 内置 FlClash WebUI（`/flclash/`，REST+WS，连接级观测/强关，X-FlClash-Secret 鉴权，浏览器实测）
+- [x] API：Clash 兼容 API + 内置 ANOVEX WebUI（`/anovex/`，REST+WS，连接级观测/强关，X-ANOVEX-Secret 鉴权，浏览器实测）
 - [x] API：v2ray StatsService gRPC API（`experimental.v2ray_api`，GetStats/QueryStats/ListStats，手写 protobuf over h2，按 inbound/outbound tag 统计真实流量，reset 语义，e2e）—— 已实现并 e2e
 - [x] API：鉴权刷新（POST /auth/refresh 轮换 secret，旧 token 失效）+ 系统管理端点真语义（/configs/backup 导出配置、/mixin 覆盖合并、/core 报告唯一核心并校验切换、PATCH /config 改 mode、/profiles CRUD、/acl 规则强关活连接）
 - [x] PLAT：TUN 数据面（tun2socks userspace 栈 + LinuxTunDevice/MemoryTunDevice，真 IPv4/TCP 握手与出站桥接 e2e；redirect/tproxy 需内核 netfilter + CAP_NET_ADMIN，特权环境可用）
@@ -55,7 +55,7 @@
 ## P3 - Low（2026-12-03 接手补充）
 - [x] CFG-002 Mihomo/Clash YAML → TOML 转换器（`anovex-option/src/mihomo.rs`）：端口/TUN、10 类代理、4 类代理组、13 类规则、DNS 段、merge key；不支持项逐条 warning
 - [x] CFG-003 CLI 配置迁移：`convert --format auto|singbox|mihomo` + `import <url|file>`（http(s) 订阅 UA、base64 解码、强制校验后写盘）
-- [x] UI-001 内置 WebUI 高位端口：`DEFAULT_WEBUI_CONTROLLER = 127.0.0.1:9090`，clash_api 未配地址时默认绑定，`/flclash/` 静态页 + API e2e
+- [x] UI-001 内置 WebUI 高位端口：`DEFAULT_WEBUI_CONTROLLER = 127.0.0.1:9090`，clash_api 未配地址时默认绑定，`/anovex/` 静态页 + API e2e
 - [x] CFG-004 配置字段诚实边界：`reject_ignored_fields` 拒绝已解析未实现的出站/入站/route/TUN 字段；loadbalance 仅 round-robin；出站 network 仅 tcp
 - [x] PLAT-003 Windows/Android 交叉编译：CI cross-compile 矩阵；ICMP/进程反查 cfg 扩至 Android；本机两目标 `cargo check` 通过
 - [x] DNS-032 AtomDNS 能力对齐 + 内置 WebUI 接线：`[dns.prewarm]` 预热接线 runtime、`[dns.optimistic] interval` 配置化、审计 top_domains 域名排名、Clash API `/dns/upstreams`、`/dns/queries` 视图形状对齐、WebUI「DNS 引擎」视图、按客户端分流 e2e（source_ip_cidr）—— 已实现并 e2e

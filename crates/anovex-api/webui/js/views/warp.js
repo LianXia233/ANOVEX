@@ -3,7 +3,7 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
+  const ui = window.ANOVEXUI;
 
   function esc(text) {
     return String(text == null ? '' : text)
@@ -16,7 +16,7 @@
     node.className = isError ? 'row-desc is-error' : 'row-desc';
   }
 
-  window.FlClashViews.warp = function (ctx) {
+  window.ANOVEXViews.warp = function (ctx) {
     const api = ctx.api;
     const root = document.createElement('div');
     root.className = 'view page';
@@ -77,7 +77,7 @@
             '<button class="btn" data-act="download" type="button">下载 TOML</button></span></div>' +
       '</section>';
 
-    window.FlClashIcons.mount(root);
+    window.ANOVEXIcons.mount(root);
 
     const $ = function (selector) { return ui.$(selector, root); };
     const statusNode = $('[data-role="status"]');

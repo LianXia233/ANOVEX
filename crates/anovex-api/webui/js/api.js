@@ -1,9 +1,9 @@
-/* FlClash WebUI — API client. One method per backend contract endpoint. */
-window.FlClashAPI = (function () {
+/* ANOVEX WebUI — API client. One method per backend contract endpoint. */
+window.ANOVEXAPI = (function () {
   'use strict';
 
-  const cfg = window.FlClashConfig;
-  const mock = window.FlClashMock;
+  const cfg = window.ANOVEXConfig;
+  const mock = window.ANOVEXMock;
 
   /* One prompt at a time: REST, WebSocket and binary transfers all funnel
    * through the same 401 handler, so a parallel burst asks only once. */
@@ -12,17 +12,17 @@ window.FlClashAPI = (function () {
     ask: function (reason) {
       if (auth.pending) return auth.pending;
       const flow = new Promise(function (resolve) {
-        if (!window.FlClashUI || !window.FlClashUI.promptSecret) {
+        if (!window.ANOVEXUI || !window.ANOVEXUI.promptSecret) {
           resolve(false);
           return;
         }
-        window.FlClashUI.promptSecret(reason).then(function (secret) {
+        window.ANOVEXUI.promptSecret(reason).then(function (secret) {
           if (!secret) {
             resolve(false);
             return;
           }
           cfg.secret = secret;
-          try { window.sessionStorage.setItem('flclash.secret', secret); } catch (error) { /* ignore */ }
+          try { window.sessionStorage.setItem('anovex.secret', secret); } catch (error) { /* ignore */ }
           resolve(true);
         });
       });
@@ -31,7 +31,7 @@ window.FlClashAPI = (function () {
       return flow;
     }
   };
-  window.FlClashAuth = auth;
+  window.ANOVEXAuth = auth;
 
   function url(path) {
     return cfg.apiBase.replace(/\/$/, '') + path;
@@ -59,7 +59,7 @@ window.FlClashAPI = (function () {
     }, options || {});
 
     init.headers = Object.assign({}, init.headers);
-    if (cfg.secret) init.headers['X-FlClash-Secret'] = cfg.secret;
+    if (cfg.secret) init.headers['X-ANOVEX-Secret'] = cfg.secret;
     if (init.body && typeof init.body !== 'string') {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(init.body);
@@ -81,8 +81,8 @@ window.FlClashAPI = (function () {
     if (response.status === 404 && attempt < 1) {
       /* Served by uhttpd on :80: every API path 404s here. Move to the API
        * port once and retry, so the same page works from either origin. */
-      const alt = (window.FlClashConfig && window.FlClashConfig.fallbackApiBase)
-        ? window.FlClashConfig.fallbackApiBase() : '';
+      const alt = (window.ANOVEXConfig && window.ANOVEXConfig.fallbackApiBase)
+        ? window.ANOVEXConfig.fallbackApiBase() : '';
       if (alt && alt !== cfg.apiBase) {
         cfg.apiBase = alt;
         return request(path, options, attempt + 1);
@@ -95,7 +95,7 @@ window.FlClashAPI = (function () {
          * up after two attempts so a typos-heavy phone keyboard still works. */
         if (attempt < 2) {
           cfg.secret = '';
-          try { window.sessionStorage.removeItem('flclash.secret'); } catch (error) { /* ignore */ }
+          try { window.sessionStorage.removeItem('anovex.secret'); } catch (error) { /* ignore */ }
           const ok = await auth.ask(attempt === 0
             ? '请输入 WebUI 登录密钥。'
             : '密钥错误，请重新输入。');
@@ -200,7 +200,7 @@ window.FlClashAPI = (function () {
       return live('systemProxy', '/system/proxy');
     },
 
-    /* Core management lives on the same origin as the WebUI (flclash-api).
+    /* Core management lives on the same origin as the WebUI (anovex-api).
      * The rpcd ubus object remains for LuCI-side callers, but the WebUI must
      * not depend on a cross-origin /ubus that this origin does not serve. */
     coreInfo: function () {
@@ -338,7 +338,7 @@ window.FlClashAPI = (function () {
     backupUpload: async function (bytes, retried) {
       if (cfg.mock && mock && typeof mock.backupUpload === 'function') return mock.backupUpload(bytes);
       const headers = { 'Content-Type': 'application/gzip', Accept: 'application/json' };
-      if (cfg.secret) headers['X-FlClash-Secret'] = cfg.secret;
+      if (cfg.secret) headers['X-ANOVEX-Secret'] = cfg.secret;
       let response;
       try {
         response = await fetch(url('/backup/upload'), {
@@ -349,7 +349,7 @@ window.FlClashAPI = (function () {
       }
       if (response.status === 401) {
         if (!retried && await auth.ask('密钥错误，请重新输入。'))
-          return window.FlClashAPI.backupUpload(bytes, true);
+          return window.ANOVEXAPI.backupUpload(bytes, true);
         const denied = new Error('密钥错误'); denied.status = 401; denied.auth = true; throw denied;
       }
       const payload = await response.json().catch(function () { return {}; });
@@ -360,7 +360,7 @@ window.FlClashAPI = (function () {
     // secret never travels in a URL (no logs / history leakage).
     backupDownload: async function (name, retried) {
       const headers = { Accept: 'application/gzip' };
-      if (cfg.secret) headers['X-FlClash-Secret'] = cfg.secret;
+      if (cfg.secret) headers['X-ANOVEX-Secret'] = cfg.secret;
       let response;
       try {
         response = await fetch(url('/backup/download/' + encodeURIComponent(name)), {
@@ -371,7 +371,7 @@ window.FlClashAPI = (function () {
       }
       if (response.status === 401) {
         if (!retried && await auth.ask('密钥错误，请重新输入。'))
-          return window.FlClashAPI.backupDownload(name, true);
+          return window.ANOVEXAPI.backupDownload(name, true);
         const denied = new Error('密钥错误'); denied.status = 401; denied.auth = true; throw denied;
       }
       if (!response.ok) throw new Error('下载失败 (' + response.status + ')');

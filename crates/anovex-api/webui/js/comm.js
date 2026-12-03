@@ -1,4 +1,4 @@
-/* FlClash WebUI — unified communication layer.
+/* ANOVEX WebUI — unified communication layer.
  *
  * Responsibilities (nothing else in the UI may open a socket or poll on
  * its own):
@@ -15,11 +15,11 @@
  *               is hidden.
  *   Tasks     — id → promise bridge for long-running operations.
  */
-window.FlClashComm = (function () {
+window.ANOVEXComm = (function () {
   'use strict';
 
-  const cfg = window.FlClashConfig || {};
-  const api = window.FlClashAPI;
+  const cfg = window.ANOVEXConfig || {};
+  const api = window.ANOVEXAPI;
 
   const PROTOCOL = 1;
   const RECONNECT_BASE = 1000;
@@ -155,8 +155,8 @@ window.FlClashComm = (function () {
     if (isNetworkError(error)) {
       if (!state.offline) {
         state.offline = true;
-        if (window.FlClashUI && window.FlClashUI.toast) {
-          window.FlClashUI.toast('后端不可达: ' + meta.lastError, 'error');
+        if (window.ANOVEXUI && window.ANOVEXUI.toast) {
+          window.ANOVEXUI.toast('后端不可达: ' + meta.lastError, 'error');
         }
       }
     }
@@ -231,7 +231,7 @@ window.FlClashComm = (function () {
   }
 
   function wsUrl() {
-    const base = String(cfg.apiBase || '/flclash/api').replace(/\/+$/, '');
+    const base = String(cfg.apiBase || '/anovex/api').replace(/\/+$/, '');
     let path = base + '/ws';
     if (/^http(s)?:\/\//i.test(base)) {
       return base.replace(/^http/i, 'ws') + '/ws';
@@ -250,9 +250,9 @@ window.FlClashComm = (function () {
    * permanently falls back to REST polling. */
   let authAsking = false;
   function requestAuth(reason) {
-    if (authAsking || !window.FlClashAuth) return;
+    if (authAsking || !window.ANOVEXAuth) return;
     authAsking = true;
-    window.FlClashAuth.ask(reason).then(function (ok) {
+    window.ANOVEXAuth.ask(reason).then(function (ok) {
       authAsking = false;
       if (!ok) {
         closedByAuth = true;
@@ -344,7 +344,7 @@ window.FlClashComm = (function () {
           requestAuth('密钥错误，请重新输入 WebUI 登录密钥。');
         } else {
           meta.lastError = 'WebSocket 认证失败';
-          if (window.FlClashUI) window.FlClashUI.toast('实时通道认证失败，已回退到轮询', 'error');
+          if (window.ANOVEXUI) window.ANOVEXUI.toast('实时通道认证失败，已回退到轮询', 'error');
         }
         return;
       }
@@ -487,9 +487,9 @@ window.FlClashComm = (function () {
     emit('profiles');
     emit('tasks');
     emit('meta');
-    if (data.reason === 'gap' && window.FlClashUI && Date.now() - lastGapToast > 60000) {
+    if (data.reason === 'gap' && window.ANOVEXUI && Date.now() - lastGapToast > 60000) {
       lastGapToast = Date.now();
-      window.FlClashUI.toast('实时数据已重新同步', 'ok');
+      window.ANOVEXUI.toast('实时数据已重新同步', 'ok');
     }
   }
 

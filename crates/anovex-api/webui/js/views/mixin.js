@@ -4,8 +4,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   const SAMPLE = '# 混入示例：覆盖/追加到订阅生成的配置\n# mode: rule\n# dns:\n#   ipv6: true\n# rules:\n#   - DOMAIN-SUFFIX,example.com,节点选择\n';
 
@@ -125,6 +125,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.mixin = mixin;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.mixin = mixin;
 })();

@@ -4,8 +4,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function settings(ctx) {
     const api = ctx.api;
@@ -127,7 +127,7 @@
     };
 
     /* Vendor presets are just textarea prefill; the exact servers are
-     * persisted in flclash.dns UCI by the backend, so subscription updates
+     * persisted in anovex.dns UCI by the backend, so subscription updates
      * cannot overwrite them. */
     const DNS_PRESETS = {
       ali: [
@@ -404,8 +404,8 @@
       });
     }
     const onThemeChange = function (event) { paintThemeSeg(event.detail); };
-    document.addEventListener('flclash:theme', onThemeChange);
-    ctx.onTeardown(function () { document.removeEventListener('flclash:theme', onThemeChange); });
+    document.addEventListener('anovex:theme', onThemeChange);
+    ctx.onTeardown(function () { document.removeEventListener('anovex:theme', onThemeChange); });
 
     ui.$('[data-act="dashcards"]', root).addEventListener('click', function () {
       if (ctx.openLayoutEditor) ctx.openLayoutEditor();
@@ -521,6 +521,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.settings = settings;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.settings = settings;
 })();

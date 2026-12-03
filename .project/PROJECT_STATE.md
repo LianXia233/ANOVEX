@@ -19,7 +19,7 @@
   - DNS 报文/缓存（LRU、负缓存、乐观刷新(窗口可配)、单飞、disable_expire、cache_file 持久化、prewarm 预热）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping/按客户端分流(source_ip_cidr)、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（专用直连引擎 + 出站注入 + 国内 DoH 回退）、审计/上游统计/域名排名 + Clash API /dns/upstreams + WebUI「DNS 引擎」视图（anovex-dns）
   - Linux/Android /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
   - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP（anovex-protocol）
-  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 FlClash WebUI（默认高位端口 9090）
+  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
 - 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；urltest 仅测端点 TCP 延迟（未 through-tunnel）；接口/网络类型匹配器缺数据源；REALITY 认证 tag 为自定义 HMAC；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/REALITY-over-VLESS/rule-providers/逻辑规则（显式 warning）
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面
 - 最近更新日期：2026-12-03

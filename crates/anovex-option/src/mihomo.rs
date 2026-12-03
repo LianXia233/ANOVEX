@@ -379,9 +379,9 @@ pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
         clash.insert("secret".into(), tstr(secret));
     }
     if map_get(&root, "external-ui").is_some() {
-        result.warnings.push(
-            "external-ui is ignored: anovex ships its own built-in WebUI at /flclash/".into(),
-        );
+        result
+            .warnings
+            .push("external-ui is ignored: anovex ships its own built-in WebUI at /anovex/".into());
     }
     experimental.insert("clash_api".into(), Toml::Table(clash));
     out.insert("experimental".into(), Toml::Table(experimental));

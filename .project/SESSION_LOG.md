@@ -5,7 +5,7 @@
 - 实现：
   - `anovex-option/src/mihomo.rs`（新，约 1500 行）：`mihomo_to_toml` 把 Clash/Mihomo YAML 转为 ANOVEX TOML。端口→mixed/socks 入站、tun→TUN 入站、代理（ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh）、proxy-groups（select/url-test/fallback/load-balance）、规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/NETWORK/DST-PORT/SRC-PORT/MATCH）、DNS（nameserver/fallback/proxy-server-nameserver/nameserver-policy/fake-ip）、TLS 与 ws/httpupgrade/http/grpc/h2 传输；`resolve_merge` 处理 YAML `<<`；不支持项（SSR/snell/hysteria v1/REALITY-over-VLESS/rule-providers/逻辑规则）逐条 warning。
   - CLI：`convert --format auto|singbox|mihomo` 自动识别；`import <url|file>` 拉取 http(s) 订阅（UA 声明）、base64 解码、转换、强制校验后写盘（默认 config.toml）。
-  - WebUI：`DEFAULT_WEBUI_CONTROLLER = "127.0.0.1:9090"`、`WEBUI_PATH = "/flclash/"`；`[experimental.clash_api]` 未配 `external_controller` 时默认绑定 9090，runtime 接线。
+  - WebUI：`DEFAULT_WEBUI_CONTROLLER = "127.0.0.1:9090"`、`WEBUI_PATH = "/anovex/"`；`[experimental.clash_api]` 未配 `external_controller` 时默认绑定 9090，runtime 接线。
   - 诚实边界：validate 新增 `reject_ignored_fields`，拒绝已解析未实现的出站/入站/route/TUN 字段；TUN stack 仅 gvisor/userspace；loadbalance 仅 round-robin；出站 network 仅 tcp。
   - 跨平台：ICMP 与进程反查 cfg 扩至 Android；CI 新增 cross-compile 矩阵（windows-gnu、aarch64-linux-android）；本机两目标 `cargo check --workspace` 通过（NDK 26.1 clang wrapper）。
 - 测试：mihomo 单测 5 项、validate 字段拒绝单测 5 项、`mihomo_import_e2e`（YAML→TOML→runtime→SOCKS 隧道→WebUI API/静态页；默认 9090 端口绑定）2 项；全量 `cargo test --workspace -j 2` 324 项通过。
@@ -14,7 +14,7 @@
 - 脱敏检查：沙箱无 gitleaks，已用等效文本模式扫描本次全部待推送差异（凭据关键字 / 私钥 / 邮箱 / 手机号）；命中项均为测试占位值（test-secret、ss-pass、import-secret、change-me）与字段名，无真实凭据。
 
 ## 2026-12-03 DNS-032 AtomDNS 能力对齐 + 内置 WebUI DNS 引擎接线
-- 需求：DNS 能力对齐 https://github.com/jasonxtt/atomdns（不使用其 WebUI，把 DNS 能力接到内置 FlClash WebUI 上）。
+- 需求：DNS 能力对齐 https://github.com/jasonxtt/atomdns（不使用其 WebUI，把 DNS 能力接到内置 ANOVEX WebUI 上）。
 - 差距核查（对照 docs/reference-analysis/ATOMDNS_ANALYSIS.md 与代码）：多实例缓存/cache_file/DoQ/DoH3/ECS/组 strategy 此前已关闭；本轮关闭 requery 预热未接线、乐观窗口固定 300s、审计无排名、API 无 /dns/upstreams、WebUI 查询日志视图与后端形状不一致、按客户端分流缺 e2e。
 - 实现：
   - `anovex-option/dns.rs`：`[dns.prewarm] PrewarmOptions{domains,interval(默认300s)}` + validate（domains 非空、interval>0）。
@@ -188,15 +188,15 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 结论：MRS 属早期基于错误信息的文档误记。ANOVEX 已完整实现 source(JSON)+binary(SRS) 两种格式，已对齐参考项目全部规则集格式。不应凭空实现一个参考项目不存在的格式（违反「只参考 sing-box」「不支持显式报错」「不伪装功能」硬约束）。
 - 行动：系统性修正 NEXT_TASKS/CURRENT_PHASE/PROJECT_STATE/SESSION_LOG/README/HANDOFF/FEATURE_MATRIX/ATOMDNS_ANALYSIS 中所有 MRS 描述，标记为已撤销（非缺陷）。MATCH-002b 由 pending 改为 completed(撤销)。下一优先级调整为 Clash API 兼容层。
 
-## 2026-12-02 Clash 兼容 API + 内置 FlClash WebUI + 连接级观测
-- 参考：sing-box `experimental/clashapi/{server,proxies,connections,common}.go`；WebUI 搬运自 `LianXia233/luci-app-flclash` 的 `luci-app-flclash/root/www/flclash/`（纯前端，include_dir 编译进二进制；不搬运 LuCI Lua/ubus 与 flclash-api 后端）。后台子代理完整梳理 WebUI 契约（REST 字段 + 单一 `/ws` 带内认证/订阅协议 + X-FlClash-Secret）。
+## 2026-12-02 Clash 兼容 API + 内置 ANOVEX WebUI + 连接级观测
+- 参考：sing-box `experimental/clashapi/{server,proxies,connections,common}.go`；WebUI 搬运自 `LianXia233/luci-app-anovex` 的 `luci-app-anovex/root/www/anovex/`（纯前端，include_dir 编译进二进制；不搬运 LuCI Lua/ubus 与 anovex-api 后端）。后台子代理完整梳理 WebUI 契约（REST 字段 + 单一 `/ws` 带内认证/订阅协议 + X-ANOVEX-Secret）。
 - `anovex-common/connection`：ConnectionTracker（活跃连接表 + 全局上下行原子计数 + close/close_all）、TrackedStream<S>（包装 OutboundStream，AsyncRead/Write 计数字节、强关 abort、Drop 自动注销 ConnectionGuard）、ConnectionId（UUID 形）、ConnectionView（Clash /connections 字段）；`anovex-route/outbound`：TrackedUdpSession 包装 OutboundUdp 计数字节。
 - 数据面接线：`InboundContext` 加 `connections: Arc<ConnectionTracker>`；`open_tcp`/`open_udp_session` 共享 helper 统一注册 + 包装，所有入站协议自动获得观测；build.rs 建 tracker 放入 Built 与 InboundContext。
 - 代理组控制：`Outbound` trait 加 `group_info()`/`select_member()` 默认方法；Selector/Fallback 可手动选择，UrlTest/LoadBalance 只暴露信息。
-- `anovex-api/clash`：ClashState（tracker/router/dns/mode/ports/secret/shutdown）；REST 端点 status/version/memory/proxies/connections(GET+DELETE)/rules/config/proxy/providers/logs/tasks/dns(config/resolve/flush/queries)/proxies(select/delay)；`/ws` 实现 hello/auth.required/auth/subscribe/unsubscribe/ping/pong/sync + status/traffic/proxies/connections/logs.append 推送（4400/4401 关闭码）；未实现端点（core 切换/订阅 profiles/backup/ACL/mixin/v2ray API）显式 501 不伪装。DNS resolve/flush/queries 复用真实 DnsEngine。WebUI 静态资源 `/flclash/`、`/flclash/{*path}`，未知 `/flclash/api/*` 兜底 501。
+- `anovex-api/clash`：ClashState（tracker/router/dns/mode/ports/secret/shutdown）；REST 端点 status/version/memory/proxies/connections(GET+DELETE)/rules/config/proxy/providers/logs/tasks/dns(config/resolve/flush/queries)/proxies(select/delay)；`/ws` 实现 hello/auth.required/auth/subscribe/unsubscribe/ping/pong/sync + status/traffic/proxies/connections/logs.append 推送（4400/4401 关闭码）；未实现端点（core 切换/订阅 profiles/backup/ACL/mixin/v2ray API）显式 501 不伪装。DNS resolve/flush/queries 复用真实 DnsEngine。WebUI 静态资源 `/anovex/`、`/anovex/{*path}`，未知 `/anovex/api/*` 兜底 501。
 - Runtime：`experimental.clash_api.external_controller` 启用独立 Clash server，构造 ClashState（注入 built.connections/router/dns、从 config.inbounds 提取端口）。
 - 测试：`anovex-runtime/tests/clash_api_e2e.rs` 3 项 e2e —— REST 鉴权/状态/版本/代理组/静态 WebUI/selector 切换、WS hello+subscribe+三路快照、真实 SOCKS 流量→/connections 记录字节→API DELETE 强关。全 workspace 187 项通过、clippy/fmt 全绿。
-- 浏览器实测：Chromium 打开 `/flclash/`，仪表盘/上传下载/出站模式/系统代理/虚拟网卡/内网IP/配置/服务状态/内存/RSS/实时连接/策略组全部正常渲染真实数据（中文界面、Material Symbols 图标正常）；修复 `/api/tasks` 404（补 tasks 端点）。
+- 浏览器实测：Chromium 打开 `/anovex/`，仪表盘/上传下载/出站模式/系统代理/虚拟网卡/内网IP/配置/服务状态/内存/RSS/实时连接/策略组全部正常渲染真实数据（中文界面、Material Symbols 图标正常）；修复 `/api/tasks` 404（补 tasks 端点）。
 - 下一步：TUN 数据面（tun2socks/redirect/tproxy）→ tuic UoT → v2ray API。
 
 ## 2026-12-02 ShadowTLS v3 出站

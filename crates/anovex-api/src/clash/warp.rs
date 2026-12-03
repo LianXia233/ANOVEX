@@ -1,6 +1,6 @@
 //! Cloudflare WARP control API for the WebUI.
 //!
-//! Endpoints are mounted under `/flclash/api/warp/*`. Registration and key
+//! Endpoints are mounted under `/anovex/api/warp/*`. Registration and key
 //! rotation call the Cloudflare device API through the protocol crate; account
 //! files are written with mode 0600 and never leaked to logs. The generated
 //! `[[outbounds]]` TOML can be pasted into a profile or applied through the
