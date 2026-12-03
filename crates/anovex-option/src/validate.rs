@@ -118,6 +118,23 @@ impl Config {
                 InboundKind::Direct(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                 }
+                InboundKind::Redirect(o) | InboundKind::Tproxy(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "udp",
+                        &inbound.tag,
+                    )?;
+                }
                 InboundKind::Vless(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if o.users.is_empty() {

@@ -24,6 +24,7 @@ pub mod mixed;
 pub mod naive;
 pub mod shadow;
 pub mod socks;
+pub mod transparent;
 pub mod trojan;
 pub mod tuic;
 pub mod tun;

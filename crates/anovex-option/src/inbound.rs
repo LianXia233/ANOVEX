@@ -29,6 +29,21 @@ pub enum InboundKind {
     Hysteria2(Hysteria2InboundOptions),
     Tuic(TuicInboundOptions),
     Tun(TunInboundOptions),
+    Redirect(TransparentInboundOptions),
+    Tproxy(TransparentInboundOptions),
+}
+
+/// Options shared by the `redirect` and `tproxy` transparent inbounds. Netfilter rule
+/// installation is intentionally external; these options only control the listener.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransparentInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub udp_timeout: Option<DurationValue>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -387,12 +402,14 @@ impl Inbound {
             "hysteria2" => InboundKind::Hysteria2(typed(&kind, opts)?),
             "tuic" => InboundKind::Tuic(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
+            "redirect" => InboundKind::Redirect(typed(&kind, opts)?),
+            "tproxy" => InboundKind::Tproxy(typed(&kind, opts)?),
             other => {
                 return Err(ConfigError::unsupported(
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tuic, tun)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tuic, tun, redirect, tproxy)"
                     ),
                 ))
             }
@@ -451,6 +468,14 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Shadowsocks(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Redirect(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::Tproxy(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

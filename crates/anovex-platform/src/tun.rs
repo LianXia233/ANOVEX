@@ -113,7 +113,7 @@ mod linux {
             let rc = unsafe {
                 libc::ioctl(
                     file.as_raw_fd(),
-                    TUNSETIFF as libc::c_ulong,
+                    TUNSETIFF as libc::Ioctl,
                     &mut req as *mut Ifreq,
                 )
             };

@@ -16,7 +16,8 @@
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
 | 入站 | shadowtls / ssh | 否 | 无 | PLANNED（shadowtls v3 / ssh 仅出站已实现） |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
-| 入站 | tun / redirect / tproxy | 是（配置） | tun2socks userspace 栈：IPv4/IPv6 TCP 终止 + UDP OutboundUdp session；LinuxTunDevice/MemoryTunDevice | IMPLEMENTED / TESTED（真 IPv4/IPv6 TCP 握手 + UDP 往返 e2e；redirect/tproxy 仍需内核 netfilter + CAP_NET_ADMIN，非 Linux 显式 Unsupported） |
+| 入站 | tun | 是（配置） | tun2socks userspace 栈：IPv4/IPv6 TCP 终止 + UDP OutboundUdp session；LinuxTunDevice/MemoryTunDevice | IMPLEMENTED / TESTED（真 IPv4/IPv6 TCP 握手 + UDP 往返 e2e；真内核 TUN 需 CAP_NET_ADMIN，非 Linux 显式 Unsupported） |
+| 入站 | redirect / tproxy | 是（配置） | 透明代理监听：REDIRECT 用 SO_ORIGINAL_DST 恢复 TCP 目标，TPROXY 用 IP_TRANSPARENT + IP_RECVORIGDSTADDR；转发到 router 后与所有出站一致 | IMPLEMENTED / TESTED（redirect TCP 真 iptables REDIRECT 端到端验证；tproxy IP_TRANSPARENT 绑定验证；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成且单测覆盖。边界：TPROXY 需内核 xt_TPROXY 模块，REDIRECT UDP 在部分内核/nftables 组合下目标恢复不可用） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
 | 出站 | socks / http | 是 | SOCKS5 / CONNECT 客户端 | IMPLEMENTED / TESTED（socks 链路） |
 | 出站 | shadowsocks | 是 | AEAD TCP（同上） | IMPLEMENTED / TESTED |

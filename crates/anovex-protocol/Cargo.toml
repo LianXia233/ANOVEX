@@ -44,6 +44,7 @@ h3.workspace = true
 h3-quinn.workspace = true
 rustls-pemfile.workspace = true
 socket2.workspace = true
+libc.workspace = true
 ipnet.workspace = true
 russh.workspace = true
 smoltcp.workspace = true

@@ -149,6 +149,7 @@ anovex takeover --simulate
 
 - **跨平台范围**：工作区支持在 **Linux 与 Windows** 上完整编译与测试（CI 包含 `windows-portability` 任务）；Linux 专属能力（真内核 TUN、`redirect` / `tproxy` netfilter、`/etc/resolv.conf` 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 平台会显式返回 `Unsupported`，不静默降级。
 - **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
+- **透明代理入站**：`redirect` / `tproxy` 已实现（TCP 走 `SO_ORIGINAL_DST` / TPROXY 本地地址恢复目标，UDP 走 `IP_RECVORIGDSTADDR`），但**内核转发规则需另行安装**（`anovex_platform::transparent::plan_rules` 生成 iptables/nft 命令）；TPROXY 需要内核 `xt_TPROXY` 模块，部分 nftables 环境下 REDIRECT UDP 无法恢复原始目标。非 Linux 平台显式返回 `Unsupported`。
 - **REALITY 兼容性**：`REALITY` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通。
 
 ---

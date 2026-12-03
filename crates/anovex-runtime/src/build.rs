@@ -619,6 +619,21 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     mtu,
                 ))
             }
+            InboundKind::Redirect(opts) | InboundKind::Tproxy(opts) => {
+                let transparent_kind = if matches!(inbound.kind, InboundKind::Redirect(_)) {
+                    anovex_protocol::inbound::transparent::TransparentKind::Redirect
+                } else {
+                    anovex_protocol::inbound::transparent::TransparentKind::Tproxy
+                };
+                Arc::new(
+                    anovex_protocol::inbound::transparent::TransparentInbound::new(
+                        inbound.tag.clone(),
+                        transparent_kind,
+                        opts.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+                        opts.listen_port.unwrap_or(0),
+                    ),
+                )
+            }
         };
         inbound_tags.push(inbound.tag.clone());
         inbounds.push(object);
