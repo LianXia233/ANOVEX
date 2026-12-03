@@ -95,7 +95,12 @@ pub(crate) async fn handle(
     ctx: &InboundContext,
 ) -> Result<(), InboundError> {
     let peer = peer_of(&stream);
-    let head = read_headers(&mut stream, 64 * 1024).await?;
+    let head = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        read_headers(&mut stream, 64 * 1024),
+    )
+    .await
+    .map_err(|_| InboundError::Protocol("http header timeout".into()))??;
     let text = String::from_utf8_lossy(&head).to_string();
     let mut lines = text.split("\r\n");
     let request_line = lines

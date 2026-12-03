@@ -367,13 +367,18 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
 }
 
 pub(crate) fn local_ip() -> String {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|sock| {
-            sock.connect("8.8.8.8:80")?;
-            sock.local_addr()
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|sock| {
+                    sock.connect("8.8.8.8:80")?;
+                    sock.local_addr()
+                })
+                .map(|addr| addr.ip().to_string())
+                .unwrap_or_default()
         })
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_default()
+        .clone()
 }
 
 fn inbound_flag(state: &ClashState, predicate: impl Fn(&str, &Value) -> bool) -> bool {
@@ -393,6 +398,26 @@ pub(crate) fn has_tun(state: &ClashState) -> bool {
     inbound_flag(state, |kind, _| kind == "tun")
 }
 
+pub(crate) fn tun_stack(state: &ClashState) -> String {
+    config_json(state)
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .and_then(|list| {
+            list.iter().find_map(|inbound| {
+                let kind = inbound.get("type").and_then(|v| v.as_str())?;
+                if kind == "tun" {
+                    inbound
+                        .get("stack")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| "mixed".to_string())
+}
+
 pub(crate) fn allow_lan(state: &ClashState) -> bool {
     inbound_flag(state, |_, inbound| {
         matches!(
@@ -400,6 +425,21 @@ pub(crate) fn allow_lan(state: &ClashState) -> bool {
             "0.0.0.0" | "::" | "[::]"
         )
     })
+}
+
+pub(crate) fn allow_insecure(state: &ClashState) -> bool {
+    config_json(state)
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter().any(|ob| {
+                ob.get("tls")
+                    .and_then(|t| t.get("insecure"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn log_level(state: &ClashState) -> String {
@@ -458,19 +498,21 @@ fn status_snapshot(state: &ClashState) -> Value {
             .and_then(|v| v.as_str())
             .unwrap_or("检测中"),
     });
+    let mode = state.mode.read().clone();
+    let dns_queries = state.dns.as_ref().map(|d| d.audit().total()).unwrap_or(0);
     let groups = proxy_groups(state);
     json!({
         "running": true,
         "version": VERSION,
         "uptime": state.uptime(),
-        "mode": state.mode.read().clone(),
+        "mode": mode,
         "authGeneration": state.auth.generation(),
         "traffic": traffic_snapshot(state),
         "memory": memory_snapshot(),
         "stats": {
             "connections": views.len(),
-            "requests": 0,
-            "dns": logbuf::total(),
+            "requests": views.len(),
+            "dns": dns_queries,
         },
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
@@ -487,14 +529,15 @@ fn status_snapshot(state: &ClashState) -> Value {
         "systemProxy": false,
         "tun": has_tun(state),
         "allowLan": allow_lan(state),
+        "allowInsecure": allow_insecure(state),
         "ipv6": true,
         "logLevel": log_level(state),
         "coreType": "anovex",
         "coreVersion": VERSION,
         "dnsMode": "redir-host",
-        "tunStack": "mixed",
+        "tunStack": tun_stack(state),
         "firewallBackend": "",
-        "proxyMode": "rule",
+        "proxyMode": mode,
         "ipv6Mode": "proxy",
         "quic": "proxy",
         "dns": ui_dns(state),
@@ -799,9 +842,10 @@ async fn rules(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response
 }
 
 pub(crate) fn ui_config(state: &ClashState) -> Value {
+    let mode = state.mode.read().clone();
     json!({
-        "mode": state.mode.read().clone(),
-        "proxyMode": "rule",
+        "mode": mode,
+        "proxyMode": mode,
         "ipv6Mode": "proxy",
         "quic": "proxy",
         "mixedPort": state.mixed_port,
@@ -809,9 +853,10 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "httpPort": state.http_port,
         "logLevel": log_level(state),
         "allowLan": allow_lan(state),
+        "allowInsecure": allow_insecure(state),
         "ipv6": true,
         "tun": has_tun(state),
-        "tunStack": "mixed",
+        "tunStack": tun_stack(state),
         "firewallBackend": "",
         "coreType": "anovex",
         "dnsMode": "redir-host",

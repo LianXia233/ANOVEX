@@ -611,7 +611,11 @@ fn parse_vmess(line: &str) -> Option<Table> {
     ob.insert("server".into(), tstr(server.clone()));
     ob.insert("server_port".into(), tint(port));
     ob.insert("uuid".into(), tstr(uuid));
-    ob.insert("security".into(), tstr("aes-128-gcm"));
+    let security = match js.get("scy").and_then(|v| v.as_str()).unwrap_or("") {
+        "" | "auto" => "aes-128-gcm",
+        other => other,
+    };
+    ob.insert("security".into(), tstr(security));
     ob.insert(
         "alter_id".into(),
         tint(
@@ -745,8 +749,19 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
         }
         "hysteria2" => {
             ob.insert("password".into(), tstr(username));
-            if let Some(obfs) = query.get("obfs").filter(|v| !v.is_empty()) {
-                ob.insert("obfs".into(), tstr(obfs.clone()));
+            let obfs_pw = query
+                .get("obfs-password")
+                .or_else(|| query.get("obfs_password"))
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .or_else(|| {
+                    query
+                        .get("obfs")
+                        .filter(|v| !v.is_empty() && *v != "salamander" && *v != "none")
+                        .cloned()
+                });
+            if let Some(pw) = obfs_pw {
+                ob.insert("obfs".into(), tstr(pw));
             }
         }
         "tuic" => {
@@ -762,16 +777,14 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
         _ => {}
     }
 
+    let security = query.get("security").map(|s| s.to_ascii_lowercase());
     let insecure = parse_bool(query.get("allowInsecure").or_else(|| query.get("insecure")));
     let sni = query
         .get("sni")
         .or_else(|| query.get("peer"))
         .or_else(|| query.get("servername"))
         .cloned();
-    if kind != "vless"
-        || query.get("security").map(|s| s == "tls").unwrap_or(false)
-        || sni.is_some()
-    {
+    if kind != "vless" || security.as_deref() == Some("tls") || sni.is_some() {
         let mut tls = Table::new();
         tls.insert("enabled".into(), tbool(true));
         tls.insert(
@@ -815,7 +828,12 @@ fn parse_ss(line: &str) -> Option<Table> {
     let (method, password, host, port) = if let Some((cred, netloc)) = raw.rsplit_once('@') {
         let decoded = decode_base64_text(cred).unwrap_or_else(|| percent_decode(cred));
         let (method, password) = decoded.split_once(':')?;
-        let (host, port) = split_host_port(netloc)?;
+        let host_port = netloc
+            .split('?')
+            .next()
+            .unwrap_or(netloc)
+            .trim_end_matches('/');
+        let (host, port) = split_host_port(host_port)?;
         (method.to_string(), password.to_string(), host, port)
     } else {
         let decoded = decode_base64_text(raw)?;
@@ -935,6 +953,36 @@ mod tests {
         );
         assert!(
             converted.toml.contains("tag = \"ss (2)\""),
+            "{}",
+            converted.toml
+        );
+    }
+
+    #[test]
+    fn subscription_parses_vmess_scy_hy2_obfs_and_ss_plugin_query() {
+        let cred = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw");
+        let vmess_json = serde_json::json!({
+            "add": "127.0.0.1",
+            "port": "443",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "scy": "auto",
+            "ps": "VMess-Auto"
+        });
+        let vmess_b64 = base64::engine::general_purpose::STANDARD.encode(vmess_json.to_string());
+        let text = format!(
+            "ss://{cred}@127.0.0.1:1080/?plugin=v2ray-plugin#SS-Plugin\n\
+             hysteria2://secret@127.0.0.1:8443?obfs=salamander&obfs-password=salam-pw&sni=hy2.example#HY2\n\
+             vmess://{vmess_b64}\n"
+        );
+        let converted = convert_subscription(&text).expect("mixed protocols convert");
+        assert_eq!(converted.nodes, 3);
+        assert!(
+            converted.toml.contains("obfs = \"salam-pw\""),
+            "{}",
+            converted.toml
+        );
+        assert!(
+            converted.toml.contains("security = \"aes-128-gcm\""),
             "{}",
             converted.toml
         );

@@ -16,7 +16,7 @@
 
     /* Generic switches are saved in one batch. Remember the value from
      * before the user's edit so a failed save can roll it back. */
-    const switchKeys = ['allowLan', 'ipv6', 'tun', 'dnsEnable'];
+    const switchKeys = ['allowLan', 'ipv6', 'allowInsecure', 'tun', 'dnsEnable'];
     let pendingSwitch = {};
     let serviceBusy = false;
     function paintSaveDirty() {
@@ -41,6 +41,8 @@
             '<button class="switch" role="switch" aria-checked="false" aria-label="allowLan" data-cfg="allowLan" type="button"><span class="thumb"></span></button></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">IPv6</div><div class="row-desc">解析并代理 IPv6 流量</div></div>' +
             '<button class="switch" role="switch" aria-checked="false" aria-label="ipv6" data-cfg="ipv6" type="button"><span class="thumb"></span></button></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">允许不安全连接</div><div class="row-desc">跳过出站节点 TLS 证书校验（仅自签或异常证书时开启）</div></div>' +
+            '<button class="switch" role="switch" aria-checked="false" aria-label="allowInsecure" data-cfg="allowInsecure" type="button"><span class="thumb"></span></button></div>' +
         '</div></div>' +
       '<div class="settings-group"><div class="settings-title">透明代理(局域网接管)</div>' +
         '<div class="settings-card">' +
@@ -113,6 +115,7 @@
       logLevel: ui.$('[data-cfg="logLevel"]', root),
       allowLan: ui.$('[data-cfg="allowLan"]', root),
       ipv6: ui.$('[data-cfg="ipv6"]', root),
+      allowInsecure: ui.$('[data-cfg="allowInsecure"]', root),
       tun: ui.$('[data-cfg="tun"]', root),
       dnsEnable: ui.$('[data-cfg="dnsEnable"]', root),
       dnsMode: ui.$('[data-cfg="dnsMode"]', root),
@@ -477,6 +480,7 @@
         logLevel: controls.logLevel.value,
         allowLan: ui.isSwitchOn(controls.allowLan),
         ipv6: ui.isSwitchOn(controls.ipv6),
+        allowInsecure: ui.isSwitchOn(controls.allowInsecure),
         ipv6Mode: controls.ipv6Mode.value,
         quic: controls.quic.value,
         tun: ui.isSwitchOn(controls.tun),

@@ -64,28 +64,36 @@ fn resolve_probe_target(state: &ClashState, name: &str) -> Option<Arc<dyn anovex
     Some(outbound)
 }
 
+async fn tls_over_outbound(
+    outbound: Arc<dyn anovex_route::Outbound>,
+    host: &str,
+    port: u16,
+) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
+    let target = OutboundTarget::domain(host, port);
+    let stream = outbound
+        .connect(&target)
+        .await
+        .map_err(|e| format!("连接失败: {e}"))?;
+    let config = client_config(&TlsClientOptions {
+        alpn: vec!["http/1.1".into()],
+        insecure: false,
+        ..Default::default()
+    })
+    .map_err(|e| format!("TLS 配置失败: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let sni = server_name(host).map_err(|e| format!("SNI 失败: {e}"))?;
+    connector
+        .connect(sni, stream)
+        .await
+        .map_err(|e| format!("TLS 握手失败: {e}"))
+}
+
 pub async fn delay_for_node(state: &ClashState, name: &str) -> Result<u32, String> {
     let outbound =
         resolve_probe_target(state, name).ok_or_else(|| format!("节点 `{name}` 不存在"))?;
-    let target = OutboundTarget::domain(TEST_HOST, 443);
     let start = Instant::now();
     let attempt = async {
-        let stream = outbound
-            .connect(&target)
-            .await
-            .map_err(|e| format!("连接失败: {e}"))?;
-        let config = client_config(&TlsClientOptions {
-            alpn: vec!["http/1.1".into()],
-            insecure: true,
-            ..Default::default()
-        })
-        .map_err(|e| format!("TLS 配置失败: {e}"))?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let sni = server_name(TEST_HOST).map_err(|e| format!("SNI 失败: {e}"))?;
-        let mut tls = connector
-            .connect(sni, stream)
-            .await
-            .map_err(|e| format!("TLS 握手失败: {e}"))?;
+        let mut tls = tls_over_outbound(outbound, TEST_HOST, 443).await?;
         tls.write_all(
             format!(
                 "GET {TEST_PATH} HTTP/1.1\r\nHost: {TEST_HOST}\r\nUser-Agent: ANOVEX\r\nConnection: close\r\n\r\n"
@@ -95,7 +103,13 @@ pub async fn delay_for_node(state: &ClashState, name: &str) -> Result<u32, Strin
         .await
         .map_err(|e| format!("写入失败: {e}"))?;
         let mut buf = [0u8; 128];
-        let _ = tls.read(&mut buf).await;
+        let n = tls
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("读取失败: {e}"))?;
+        if n == 0 || !buf[..n].starts_with(b"HTTP/") {
+            return Err("未收到有效 HTTP 响应".into());
+        }
         Ok::<(), String>(())
     };
     let outcome = tokio::time::timeout(Duration::from_secs(6), attempt).await;
@@ -294,24 +308,16 @@ async fn trace_via_outbound(state: &ClashState) -> Option<String> {
     let tag = state.router.default_outbound_tag()?;
     let outbound = state.router.outbound(&tag)?;
     let attempt = async {
-        let target = OutboundTarget::domain("www.cloudflare.com", 443);
-        let stream = outbound.connect(&target).await.ok()?;
-        let config = client_config(&TlsClientOptions {
-            alpn: vec!["http/1.1".into()],
-            insecure: true,
-            ..Default::default()
-        })
-        .ok()?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let sni = server_name("www.cloudflare.com").ok()?;
-        let mut tls = connector.connect(sni, stream).await.ok()?;
+        let mut tls = tls_over_outbound(outbound, "www.cloudflare.com", 443)
+            .await
+            .ok()?;
         tls.write_all(
             b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: ANOVEX/1.0\r\nConnection: close\r\n\r\n",
         )
         .await
         .ok()?;
         let mut buf = Vec::new();
-        let _ = tls.read_to_end(&mut buf).await;
+        let _ = tls.take(64 * 1024).read_to_end(&mut buf).await;
         let text = String::from_utf8_lossy(&buf);
         let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         if body.contains("ip=") {
@@ -894,6 +900,11 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
             changed = true;
         }
     }
+    if let Some(insecure) = patch.get("allowInsecure").and_then(|v| v.as_bool()) {
+        if insecure != super::allow_insecure(state) {
+            changed = true;
+        }
+    }
     if let Some(dns) = dns_patch {
         if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
             let wanted: Vec<String> = names
@@ -985,6 +996,22 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                         );
                     }
                 }
+            }
+        }
+    }
+    if let Some(insecure) = patch.get("allowInsecure").and_then(|v| v.as_bool()) {
+        if insecure != super::allow_insecure(state) {
+            let mut updated_tls = 0usize;
+            if let Some(outbounds) = table.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+                for ob in outbounds {
+                    if let Some(tls) = ob.get_mut("tls").and_then(|v| v.as_table_mut()) {
+                        tls.insert("insecure".into(), toml::Value::Boolean(insecure));
+                        updated_tls += 1;
+                    }
+                }
+            }
+            if updated_tls == 0 && insecure {
+                warnings.push("当前配置中没有启用 TLS 的出站节点，已忽略 allowInsecure".into());
             }
         }
     }
@@ -1286,12 +1313,87 @@ async fn diagnostics(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
 // Profiles
 // ---------------------------------------------------------------------------
 
+struct SubscriptionUserInfo {
+    used_bytes: u64,
+    total_bytes: u64,
+    expire_unix: u64,
+}
+
+struct FetchedSubscription {
+    text: String,
+    userinfo: Option<SubscriptionUserInfo>,
+}
+
+fn parse_userinfo_header(raw: &str) -> Option<SubscriptionUserInfo> {
+    let mut upload = 0u64;
+    let mut download = 0u64;
+    let mut total = 0u64;
+    let mut expire = 0u64;
+    let mut saw_any = false;
+    for part in raw.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let Ok(val) = v.trim().parse::<u64>() else {
+            continue;
+        };
+        saw_any = true;
+        match k.trim().to_ascii_lowercase().as_str() {
+            "upload" => upload = val,
+            "download" => download = val,
+            "total" => total = val,
+            "expire" => expire = val,
+            _ => {}
+        }
+    }
+    saw_any.then_some(SubscriptionUserInfo {
+        used_bytes: upload.saturating_add(download),
+        total_bytes: total,
+        expire_unix: expire,
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut idx = 0;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[idx])
+    }
+}
+
+fn apply_userinfo(meta: &mut profiles::ProfileMeta, info: Option<&SubscriptionUserInfo>) {
+    let Some(info) = info else {
+        return;
+    };
+    meta.used = format_bytes(info.used_bytes);
+    meta.total = format_bytes(info.total_bytes);
+    meta.used_share = if info.total_bytes > 0 {
+        (info.used_bytes as f64 / info.total_bytes as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let now = tasks::unix_now();
+    meta.expire_days = if info.expire_unix > now {
+        (info.expire_unix - now).div_ceil(86_400)
+    } else {
+        0
+    };
+}
+
 async fn fetch_subscription(
     url: &str,
     user_agent: &str,
     timeout: u64,
     retry: u64,
-) -> Result<String, String> {
+) -> Result<FetchedSubscription, String> {
+    const MAX_SUB_BYTES: usize = 8 * 1024 * 1024;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout.clamp(1, 300)))
         .user_agent(user_agent)
@@ -1300,16 +1402,31 @@ async fn fetch_subscription(
     let mut last = String::from("订阅请求失败");
     for _ in 0..=retry.min(5) {
         match client.get(url).send().await {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 if !resp.status().is_success() {
                     last = format!("订阅返回 HTTP {}", resp.status());
                     continue;
                 }
-                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                if bytes.len() > 8 * 1024 * 1024 {
+                if resp
+                    .content_length()
+                    .is_some_and(|n| n > MAX_SUB_BYTES as u64)
+                {
                     return Err("订阅内容超过 8MB".into());
                 }
-                return String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string());
+                let userinfo = resp
+                    .headers()
+                    .get("subscription-userinfo")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_userinfo_header);
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_SUB_BYTES {
+                        return Err("订阅内容超过 8MB".into());
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
+                return Ok(FetchedSubscription { text, userinfo });
             }
             Err(e) => last = e.to_string(),
         }
@@ -1385,11 +1502,11 @@ async fn profile_import(
     } else {
         &body.user_agent
     };
-    let text = match fetch_subscription(&body.url, ua, 45, 1).await {
-        Ok(text) => text,
+    let fetched = match fetch_subscription(&body.url, ua, 45, 1).await {
+        Ok(fetched) => fetched,
         Err(e) => return bad(e),
     };
-    let converted = match profiles::convert_subscription(&text) {
+    let converted = match profiles::convert_subscription(&fetched.text) {
         Ok(converted) => converted,
         Err(e) => return bad(e),
     };
@@ -1398,8 +1515,9 @@ async fn profile_import(
     } else {
         body.name
     };
-    let meta = meta_for(&name, "url", &body.url, ua, 45, 1, 0, &converted);
-    if let Err(e) = s.profiles.save(&meta, &text, &converted.toml) {
+    let mut meta = meta_for(&name, "url", &body.url, ua, 45, 1, 0, &converted);
+    apply_userinfo(&mut meta, fetched.userinfo.as_ref());
+    if let Err(e) = s.profiles.save(&meta, &fetched.text, &converted.toml) {
         return bad(e);
     }
     super::logbuf::record(
@@ -1499,14 +1617,15 @@ async fn refresh_profile(state: &ClashState, id: &str) -> Result<bool, String> {
     } else {
         &meta.user_agent
     };
-    let text = fetch_subscription(&meta.url, ua, meta.timeout, meta.retry).await?;
-    let converted = profiles::convert_subscription(&text)?;
+    let fetched = fetch_subscription(&meta.url, ua, meta.timeout, meta.retry).await?;
+    let converted = profiles::convert_subscription(&fetched.text)?;
     meta.updated_at = profiles::now_label();
     meta.updated_unix = tasks::unix_now();
     meta.proxies = converted.nodes;
     meta.groups = converted.groups;
     meta.rules = converted.rules;
-    state.profiles.save(&meta, &text, &converted.toml)?;
+    apply_userinfo(&mut meta, fetched.userinfo.as_ref());
+    state.profiles.save(&meta, &fetched.text, &converted.toml)?;
     let is_active = state.profiles.active_id().as_deref() == Some(id);
     if is_active {
         apply_profile_config(state, id)?;

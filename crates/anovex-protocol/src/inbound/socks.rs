@@ -111,46 +111,54 @@ pub(crate) async fn handle(
 ) -> Result<(), InboundError> {
     let peer = peer_of(&stream);
 
-    // Greeting.
-    let mut header = [0u8; 2];
-    stream.read_exact(&mut header).await?;
-    if header[0] != 5 {
-        return Err(InboundError::Protocol(format!(
-            "unsupported socks version {}",
-            header[0]
-        )));
-    }
-    let nmethods = header[1] as usize;
-    if nmethods == 0 {
-        return Err(InboundError::Protocol(
-            "no authentication methods offered".into(),
-        ));
-    }
-    let mut methods = vec![0u8; nmethods];
-    stream.read_exact(&mut methods).await?;
+    let (cmd, target) = tokio::time::timeout(Duration::from_secs(15), async {
+        // Greeting.
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header).await?;
+        if header[0] != 5 {
+            return Err(InboundError::Protocol(format!(
+                "unsupported socks version {}",
+                header[0]
+            )));
+        }
+        let nmethods = header[1] as usize;
+        if nmethods == 0 {
+            return Err(InboundError::Protocol(
+                "no authentication methods offered".into(),
+            ));
+        }
+        let mut methods = vec![0u8; nmethods];
+        stream.read_exact(&mut methods).await?;
 
-    let require_auth = !ctx.credentials().is_empty();
-    let chosen = if require_auth {
-        0x02
-    } else if methods.contains(&0x00) {
-        0x00
-    } else {
-        return reject(&mut stream, 0xFF).await;
-    };
-    stream.write_all(&[5, chosen]).await?;
+        let require_auth = !ctx.credentials().is_empty();
+        let chosen = if require_auth {
+            0x02
+        } else if methods.contains(&0x00) {
+            0x00
+        } else {
+            let _ = reject(&mut stream, 0xFF).await;
+            return Err(InboundError::Protocol(
+                "no acceptable authentication method".into(),
+            ));
+        };
+        stream.write_all(&[5, chosen]).await?;
 
-    if chosen == 0x02 {
-        authenticate(&mut stream, ctx).await?;
-    }
+        if chosen == 0x02 {
+            authenticate(&mut stream, ctx).await?;
+        }
 
-    // Request.
-    let mut req = [0u8; 4];
-    stream.read_exact(&mut req).await?;
-    if req[0] != 5 {
-        return Err(InboundError::Protocol("invalid request version".into()));
-    }
-    let cmd = req[1];
-    let target = read_target(&mut stream, req[3]).await?;
+        // Request.
+        let mut req = [0u8; 4];
+        stream.read_exact(&mut req).await?;
+        if req[0] != 5 {
+            return Err(InboundError::Protocol("invalid request version".into()));
+        }
+        let cmd = req[1];
+        let target = read_target(&mut stream, req[3]).await?;
+        Ok::<_, InboundError>((cmd, target))
+    })
+    .await
+    .map_err(|_| InboundError::Protocol("socks handshake timeout".into()))??;
 
     match cmd {
         0x01 => {
