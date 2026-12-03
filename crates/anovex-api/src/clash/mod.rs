@@ -974,9 +974,9 @@ async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
         return deny();
     }
     Json(json!({
-        "enabled": true,
-        "rulesActive": true,
-        "tun": false,
+        "enabled": false,
+        "rulesActive": false,
+        "tun": has_tun(&s),
     }))
     .into_response()
 }
@@ -1017,6 +1017,9 @@ async fn hello() -> Response {
 
 /// Builds the complete Clash WebUI router, mounted under `/anovex/api` by the caller.
 pub fn router(state: Arc<ClashState>) -> AxumRouter {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        webui_ext::spawn_profile_scheduler(Arc::clone(&state));
+    }
     AxumRouter::new()
         .route("/", get(hello))
         .route("/status", get(status))

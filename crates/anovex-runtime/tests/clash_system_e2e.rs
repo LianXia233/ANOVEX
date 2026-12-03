@@ -259,6 +259,41 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         .unwrap();
     assert_eq!(same_tun.status(), reqwest::StatusCode::OK);
 
+    // Transparent-proxy status must reflect that the core does not own LAN takeover.
+    let proxy_status: Value = old
+        .get(format!("{base}/anovex/api/proxy"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proxy_status["enabled"], json!(false));
+    assert_eq!(proxy_status["rulesActive"], json!(false));
+
+    // Backup endpoints must reject path traversal outside the backup directory.
+    let dl_trav = old
+        .get(format!(
+            "{base}/anovex/api/backup/download/..%2F..%2FCargo.toml"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_trav.status(), reqwest::StatusCode::BAD_REQUEST);
+    let restore_trav = old
+        .post(format!("{base}/anovex/api/backup/restore"))
+        .json(&json!({"name": "../Cargo.toml"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_trav.status(), reqwest::StatusCode::BAD_REQUEST);
+    let del_trav = old
+        .delete(format!("{base}/anovex/api/backup/..%2F..%2FCargo.toml"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_trav.status(), reqwest::StatusCode::BAD_REQUEST);
+
     // The ACL editor has no enforcement path yet: saving must fail, not fake success.
     let acl_save = old
         .put(format!("{base}/anovex/api/proxy/acl"))
@@ -301,6 +336,13 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         .await
         .unwrap();
     assert_eq!(got["text"], json!(yaml));
+    let local_interval = old
+        .patch(format!("{base}/anovex/api/profiles/{profile_id}"))
+        .json(&json!({"interval": 300}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_interval.status(), reqwest::StatusCode::BAD_REQUEST);
     let deleted = old
         .delete(format!("{base}/anovex/api/profiles/{profile_id}"))
         .send()

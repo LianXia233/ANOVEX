@@ -39,6 +39,8 @@ pub struct ProfileMeta {
     pub interval: u64,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
+    #[serde(default, rename = "updatedUnix")]
+    pub updated_unix: u64,
     #[serde(rename = "expireDays")]
     pub expire_days: u64,
     #[serde(rename = "usedShare")]
@@ -125,9 +127,17 @@ impl ProfileStore {
     }
 
     pub fn list(&self) -> Vec<Value> {
+        let active = self.active_id();
+        self.list_metas()
+            .into_iter()
+            .map(|m| m.to_json(active.as_deref() == Some(m.id.as_str())))
+            .collect()
+    }
+
+    pub fn list_metas(&self) -> Vec<ProfileMeta> {
         let mut metas: Vec<ProfileMeta> = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
+            return metas;
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -143,17 +153,30 @@ impl ProfileStore {
             let Ok(meta) = serde_json::from_str::<ProfileMeta>(&text) else {
                 continue;
             };
-            metas.push(meta);
+            if is_safe_id(&meta.id) {
+                metas.push(meta);
+            }
         }
         metas.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let active = self.active_id();
         metas
-            .into_iter()
-            .map(|m| m.to_json(active.as_deref() == Some(m.id.as_str())))
-            .collect()
+    }
+
+    pub fn meta_modified_unix(&self, id: &str) -> u64 {
+        if !is_safe_id(id) {
+            return 0;
+        }
+        std::fs::metadata(self.meta_path(id))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 
     pub fn get(&self, id: &str) -> Option<ProfileMeta> {
+        if !is_safe_id(id) {
+            return None;
+        }
         let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
         serde_json::from_str(&text).ok()
     }
@@ -164,6 +187,9 @@ impl ProfileStore {
     }
 
     pub fn save(&self, meta: &ProfileMeta, raw: &str, toml_text: &str) -> Result<(), String> {
+        if !is_safe_id(&meta.id) {
+            return Err("非法的配置 ID".into());
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         std::fs::write(self.raw_path(&meta.id), raw).map_err(|e| e.to_string())?;
         std::fs::write(self.config_path(&meta.id), toml_text).map_err(|e| e.to_string())?;
@@ -171,6 +197,9 @@ impl ProfileStore {
     }
 
     pub fn save_meta(&self, meta: &ProfileMeta) -> Result<(), String> {
+        if !is_safe_id(&meta.id) {
+            return Err("非法的配置 ID".into());
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         std::fs::write(
             self.meta_path(&meta.id),
@@ -180,6 +209,9 @@ impl ProfileStore {
     }
 
     pub fn delete(&self, id: &str) -> bool {
+        if !is_safe_id(id) {
+            return false;
+        }
         let removed = std::fs::remove_file(self.meta_path(id)).is_ok();
         let _ = std::fs::remove_file(self.config_path(id));
         let _ = std::fs::remove_file(self.raw_path(id));
@@ -190,12 +222,25 @@ impl ProfileStore {
     }
 
     pub fn config_text(&self, id: &str) -> Option<String> {
+        if !is_safe_id(id) {
+            return None;
+        }
         std::fs::read_to_string(self.config_path(id)).ok()
     }
 
     pub fn raw_text(&self, id: &str) -> Option<String> {
+        if !is_safe_id(id) {
+            return None;
+        }
         std::fs::read_to_string(self.raw_path(id)).ok()
     }
+}
+
+pub(crate) fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 #[derive(Debug, Clone)]

@@ -989,24 +989,11 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         }
     }
     if let Some(dns) = dns_patch {
+        let dns_enabled = dns.get("enable").and_then(|v| v.as_bool());
         let dns_table = table
             .entry("dns")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         if let Some(dns_table) = dns_table.as_table_mut() {
-            if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
-                let servers: Vec<toml::Value> = names
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .enumerate()
-                    .map(|(idx, address)| {
-                        let mut entry = toml::Table::new();
-                        entry.insert("tag".into(), toml::Value::String(format!("dns-{idx}")));
-                        entry.insert("address".into(), toml::Value::String(address.to_string()));
-                        toml::Value::Table(entry)
-                    })
-                    .collect();
-                dns_table.insert("servers".into(), toml::Value::Array(servers));
-            }
             if let Some(psn) = dns
                 .get("proxy-server-nameserver")
                 .and_then(|v| v.as_array())
@@ -1021,8 +1008,32 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                     toml::Value::Array(entries),
                 );
             }
-            if dns.get("enable").and_then(|v| v.as_bool()) == Some(false) {
-                dns_table.remove("listen_port");
+            if dns_enabled == Some(false) {
+                for key in [
+                    "servers",
+                    "groups",
+                    "rules",
+                    "final",
+                    "listen",
+                    "listen_port",
+                    "doh_listen",
+                    "doh_listen_port",
+                ] {
+                    dns_table.remove(key);
+                }
+            } else if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
+                let servers: Vec<toml::Value> = names
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .enumerate()
+                    .map(|(idx, address)| {
+                        let mut entry = toml::Table::new();
+                        entry.insert("tag".into(), toml::Value::String(format!("dns-{idx}")));
+                        entry.insert("address".into(), toml::Value::String(address.to_string()));
+                        toml::Value::Table(entry)
+                    })
+                    .collect();
+                dns_table.insert("servers".into(), toml::Value::Array(servers));
             }
         }
     }
@@ -1327,6 +1338,7 @@ fn meta_for(
         retry,
         interval,
         updated_at: profiles::now_label(),
+        updated_unix: tasks::unix_now(),
         expire_days: 0,
         used_share: 0.0,
         used: "0 B".into(),
@@ -1430,6 +1442,7 @@ async fn profile_update_all(State(s): State<Arc<ClashState>>, headers: HeaderMap
         return deny();
     }
     let mut updated = 0usize;
+    let mut active_updated = false;
     let mut results = Vec::new();
     for meta in s.profiles.list() {
         let id = meta
@@ -1442,14 +1455,20 @@ async fn profile_update_all(State(s): State<Arc<ClashState>>, headers: HeaderMap
             continue;
         }
         match refresh_profile(&s, &id).await {
-            Ok(()) => {
+            Ok(is_active) => {
                 updated += 1;
-                results.push(json!({"id": id, "ok": true}));
+                active_updated |= is_active;
+                results.push(json!({"id": id, "ok": true, "active": is_active}));
             }
             Err(e) => results.push(json!({"id": id, "ok": false, "error": e})),
         }
     }
-    Json(json!({"ok": true, "updated": updated, "results": results})).into_response()
+    let body = json!({"ok": true, "updated": updated, "results": results});
+    if active_updated {
+        restart_response(&s, body)
+    } else {
+        Json(body).into_response()
+    }
 }
 
 async fn profile_update(
@@ -1461,12 +1480,13 @@ async fn profile_update(
         return deny();
     }
     match refresh_profile(&s, &id).await {
-        Ok(()) => Json(json!({"ok": true, "profile": s.profiles.get_json(&id)})).into_response(),
+        Ok(true) => restart_response(&s, json!({"ok": true, "profile": s.profiles.get_json(&id)})),
+        Ok(false) => Json(json!({"ok": true, "profile": s.profiles.get_json(&id)})).into_response(),
         Err(e) => bad(e),
     }
 }
 
-async fn refresh_profile(state: &ClashState, id: &str) -> Result<(), String> {
+async fn refresh_profile(state: &ClashState, id: &str) -> Result<bool, String> {
     let mut meta = state
         .profiles
         .get(id)
@@ -1482,14 +1502,68 @@ async fn refresh_profile(state: &ClashState, id: &str) -> Result<(), String> {
     let text = fetch_subscription(&meta.url, ua, meta.timeout, meta.retry).await?;
     let converted = profiles::convert_subscription(&text)?;
     meta.updated_at = profiles::now_label();
+    meta.updated_unix = tasks::unix_now();
     meta.proxies = converted.nodes;
     meta.groups = converted.groups;
     meta.rules = converted.rules;
     state.profiles.save(&meta, &text, &converted.toml)?;
-    if state.profiles.active_id().as_deref() == Some(id) {
+    let is_active = state.profiles.active_id().as_deref() == Some(id);
+    if is_active {
         apply_profile_config(state, id)?;
     }
-    Ok(())
+    Ok(is_active)
+}
+
+pub(crate) fn spawn_profile_scheduler(state: Arc<ClashState>) {
+    tokio::spawn(async move {
+        let mut last_attempt: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            let now = tasks::unix_now();
+            for meta in state.profiles.list_metas() {
+                if meta.kind != "url" || meta.interval == 0 || meta.url.is_empty() {
+                    continue;
+                }
+                let last_ok = if meta.updated_unix > 0 {
+                    meta.updated_unix
+                } else {
+                    state.profiles.meta_modified_unix(&meta.id)
+                };
+                if last_ok == 0 || now.saturating_sub(last_ok) < meta.interval {
+                    continue;
+                }
+                let cooldown = meta.interval.min(300);
+                if last_attempt
+                    .get(&meta.id)
+                    .is_some_and(|ts| now.saturating_sub(*ts) < cooldown)
+                {
+                    continue;
+                }
+                last_attempt.insert(meta.id.clone(), now);
+                match refresh_profile(&state, &meta.id).await {
+                    Ok(true) if state.supervised => {
+                        tracing::info!(
+                            "active profile `{}` auto-updated; restarting supervised core",
+                            meta.id
+                        );
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        std::process::exit(75);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!("scheduled refresh for profile `{}` failed: {err}", meta.id);
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn apply_profile_config(state: &ClashState, id: &str) -> Result<(), String> {
@@ -1565,6 +1639,9 @@ async fn profile_patch(
         meta.name = body.name;
     }
     meta.url = body.url;
+    if body.interval > 0 && meta.url.is_empty() {
+        return bad("本地配置没有订阅链接，无法开启自动更新");
+    }
     meta.interval = body.interval;
     meta.user_agent = body.user_agent;
     if body.timeout > 0 {
@@ -1645,6 +1722,34 @@ fn backup_dir(state: &ClashState) -> PathBuf {
     let dir = state.profiles.dir().join("backups");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+fn resolve_backup_path(state: &ClashState, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty()
+        || !name.ends_with(".json.gz")
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("非法的备份文件名".into());
+    }
+    let mut comps = std::path::Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return Err("非法的备份文件名".into()),
+    }
+    let dir = backup_dir(state);
+    let candidate = dir.join(name);
+    if candidate.exists() {
+        let canon_dir = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+        let canon_file = std::fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err("备份路径超出允许目录".into());
+        }
+        return Ok(canon_file);
+    }
+    Ok(candidate)
 }
 
 fn create_backup(state: &ClashState, label: &str) -> Result<String, String> {
@@ -1790,7 +1895,10 @@ async fn backup_restore(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let path = backup_dir(&s).join(&body.name);
+    let path = match resolve_backup_path(&s, &body.name) {
+        Ok(path) => path,
+        Err(e) => return bad(e),
+    };
     let payload = match read_backup(&path) {
         Ok(payload) => payload,
         Err(e) => return bad(e),
@@ -1809,7 +1917,11 @@ async fn backup_delete(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let removed = std::fs::remove_file(backup_dir(&s).join(name)).is_ok();
+    let path = match resolve_backup_path(&s, &name) {
+        Ok(path) => path,
+        Err(e) => return bad(e),
+    };
+    let removed = std::fs::remove_file(path).is_ok();
     Json(json!({"ok": removed})).into_response()
 }
 
@@ -1851,16 +1963,21 @@ async fn backup_download(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    match std::fs::read(backup_dir(&s).join(&name)) {
+    let path = match resolve_backup_path(&s, &name) {
+        Ok(path) => path,
+        Err(e) => return bad(e),
+    };
+    match std::fs::read(path) {
         Ok(bytes) => {
             let mut response = Response::new(Body::from(bytes));
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
-            response.headers_mut().insert(
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\"").parse().unwrap(),
-            );
+            if let Ok(disposition) = format!("attachment; filename=\"{name}\"").parse() {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, disposition);
+            }
             response
         }
         Err(e) => bad(e.to_string()),

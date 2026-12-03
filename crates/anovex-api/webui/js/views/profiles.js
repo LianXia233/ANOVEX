@@ -74,7 +74,16 @@
           button.classList.add('is-spinning');
           api.updateProfile(id)
             .then(settle)
-            .then(function () { ui.toast('订阅已更新', 'ok'); return ctx.reloadProfiles(); })
+            .then(function (reply) {
+              if (reply && reply.restartRequired) {
+                ui.toast('订阅已更新并写入，但内核未以 --supervise 运行，需重启内核后生效', 'error');
+              } else if (reply && reply.restarting) {
+                ui.toast('订阅已更新，内核正在重启…', 'ok');
+              } else {
+                ui.toast('订阅已更新', 'ok');
+              }
+              return ctx.reloadProfiles();
+            })
             .catch(function (error) { ui.toast('更新失败: ' + error.message, 'error'); })
             .then(function () { button.classList.remove('is-spinning'); });
         });
