@@ -653,7 +653,7 @@ fn status_snapshot(state: &ClashState) -> Value {
         "ipSampledAt": state.ip_sampled_at.load(Ordering::Relaxed),
         "localIp": local_ip(),
         "systemProxy": false,
-        "tun": has_tun(state) || state.transparent_mode.read().as_str() == "tun",
+        "tun": state.transparent_mode.read().as_str() == "tun",
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
         "ipv6": cfg_has_ipv6(&config_json(state)),
@@ -989,7 +989,7 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
         "ipv6": ipv6,
-        "tun": has_tun(state) || state.transparent_mode.read().as_str() == "tun",
+        "tun": state.transparent_mode.read().as_str() == "tun",
         "tunStack": tun_stack(state),
         "firewallBackend": if state.transparent_hook.is_some() { "host-hook" } else { "none" },
         "coreType": "anovex",
@@ -1160,7 +1160,7 @@ async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
         "enabled": enabled,
         "mode": mode,
         "rulesActive": enabled,
-        "tun": mode == "tun" || has_tun(&s),
+        "tun": mode == "tun",
     }))
     .into_response()
 }
