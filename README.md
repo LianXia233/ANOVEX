@@ -150,6 +150,20 @@ anovex takeover --simulate
 
 ---
 
+## Release 构建
+
+版本 `v0.0.1`（`Cargo.toml` workspace 与 `Cargo.lock` 同步）。发布由 `.github/workflows/release.yml` 驱动：推送 `v*` 标签自动触发，或在 Actions 页手动触发并指定 tag。编译完成后**默认上传 GitHub Release**（非 draft / 非 prerelease）。
+
+| OpenWrt 目标 | Rust target | CPU 调优 |  Release 产物 |
+|---|---|---|---|
+| `aarch64_cortex-a53` | `aarch64-unknown-linux-musl` | `-C target-cpu=cortex-a53` | `anovex-v0.0.1-aarch64_cortex-a53-musl-static` |
+| `aarch64_generic` | `aarch64-unknown-linux-musl` | `-C target-cpu=generic` | `anovex-v0.0.1-aarch64_generic-musl-static` |
+| `x86_64` | `x86_64-unknown-linux-musl` | `-C target-cpu=x86-64` | `anovex-v0.0.1-x86_64-musl-static` |
+
+三平台均由 `cross` 在容器内交叉编译为 **musl 静态二进制**，规避宿主 glibc 版本差异与 OpenWrt 无 glibc 加载器的问题。每个二进制附带独立 `.sha256`，汇总清单 `SHA256SUMS` 一并上传。`master` 推送与 PR 的常规格式/静态检查/测试仍由 `ci.yml` 负责。
+
+---
+
 ## 已知边界
 
 - **跨平台范围**：工作区支持在 **Linux 与 Windows** 上完整编译与测试（CI 包含 `windows-portability` 任务）；Linux 专属能力（真内核 TUN、`redirect` / `tproxy` netfilter、`/etc/resolv.conf` 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 平台会显式返回 `Unsupported`，不静默降级。

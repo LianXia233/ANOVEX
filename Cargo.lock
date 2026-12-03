@@ -112,7 +112,7 @@ checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "anovex-api"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-common",
  "anovex-dns",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-common",
  "anovex-dns",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-common"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-dns"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-common",
  "anovex-match",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-match"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-option",
  "criterion",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-option"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "ipnet",
  "regex",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-platform"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "libc",
  "parking_lot",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-probe"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-common",
  "anovex-dns",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-protocol"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-recovery"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-route"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-common",
  "anovex-dns",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "anovex-runtime"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anovex-api",
  "anovex-common",
