@@ -1,6 +1,6 @@
 //! Component construction from the typed configuration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -244,7 +244,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     // engine used EXCLUSIVELY for outbound node-server domains. It must exist before outbounds
     // so their dialers can be scoped to it; it never routes through a proxy (validation
     // rejects detour there), so node-domain resolution cannot loop.
-    let psn_resolver = build_proxy_server_resolver(&config.dns, counters.clone())?;
+    let psn_resolver = build_proxy_server_resolver(config, counters.clone())?;
 
     // Build order matters for DNS detour: outbounds must exist before the DNS transports that
     // tunnel through them. Probe is built first (it does not need DNS yet), outbounds next, then
@@ -688,15 +688,37 @@ fn sniff_config_for(kind: &InboundKind) -> Option<anovex_protocol::inbound::snif
 
 type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
 
+/// Collects the DNS-name servers of every outbound in the current config. Literal IPs are
+/// excluded because they bypass domain resolution entirely. Reading `raw` keeps this
+/// protocol-agnostic and free of hardcoded protocol lists.
+fn collect_node_hosts(config: &Config) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    for ob in &config.outbounds {
+        if let Some(server) = ob.raw.get("server").and_then(|v| v.as_str()) {
+            let host = server.trim();
+            if host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+                hosts.insert(host.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    hosts
+}
+
 /// Builds the dedicated node-domain resolver (`dns.proxy_server_nameserver`). Configured or
 /// subscription-delivered upstreams win; otherwise the built-in domestic DoH fallback applies
 /// (disable with `proxy_server_nameserver_fallback = false`). The engine is direct-only (no
-/// detour is accepted at validation) with its own cache and no rules, so it resolves nothing
-/// but the node domains it is explicitly asked for and cannot loop through a proxy.
+/// detour is accepted at validation) with its own cache and no rules.
+///
+/// The resolver is SCOPED to the node-server domains declared by this very configuration
+/// (see [`collect_node_hosts`]): any lookup outside that allow-list is refused. This
+/// guarantees the upstream's DNS is used only for THIS profile's nodes — no cross-profile
+/// leakage, no answering arbitrary domains, and no resolution loop through a proxy.
 fn build_proxy_server_resolver(
-    opts: &DnsOptions,
+    config: &Config,
     counters: Arc<Counters>,
 ) -> Result<Option<Arc<dyn DomainResolver>>, BuildError> {
+    let opts = &config.dns;
+    let allowed = collect_node_hosts(config);
     let mut servers = opts.proxy_server_nameserver.clone();
     if servers.is_empty() {
         if !opts.proxy_server_nameserver_fallback {
@@ -736,7 +758,7 @@ fn build_proxy_server_resolver(
         optimistic_window: None,
     });
     Ok(Some(
-        DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
+        DnsEngineResolver::new_scoped(engine, allowed) as Arc<dyn DomainResolver>
     ))
 }
 
@@ -1826,4 +1848,58 @@ fn build_route(
     );
     *urltest_refresh = refresh;
     Ok((Vec::new(), router, tags, registry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_node_hosts;
+    use anovex_option::Config;
+
+    /// The node-domain allow-list must be derived ONLY from the current config's outbound
+    /// servers, normalized (trailing dot / case), and exclude literal IPs. This is what keeps
+    /// the proxy-server nameserver isolated to one provider's nodes.
+    #[test]
+    fn collect_node_hosts_is_scoped_and_normalized() {
+        let text = r#"
+[[outbounds]]
+tag = "a"
+type = "trojan"
+server = "NODE-A.Example.test."
+server_port = 443
+password = "pw"
+tls.enabled = true
+
+[[outbounds]]
+tag = "b"
+type = "hysteria2"
+server = "node-b.example.test"
+server_port = 443
+password = "pw"
+tls.enabled = true
+
+[[outbounds]]
+tag = "ip-node"
+type = "socks"
+server = "1.2.3.4"
+server_port = 1080
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        let cfg = Config::parse_str(text).expect("config parses");
+        let hosts = collect_node_hosts(&cfg);
+        assert_eq!(hosts.len(), 2, "exactly the two DNS-named nodes: {hosts:?}");
+        assert!(hosts.contains("node-a.example.test"));
+        assert!(hosts.contains("node-b.example.test"));
+        assert!(
+            !hosts.contains("1.2.3.4"),
+            "literal IPs must not be scoped as domains"
+        );
+        // A domain from a DIFFERENT provider must never appear.
+        assert!(!hosts.iter().any(|h| h.contains("other-provider")));
+    }
 }
