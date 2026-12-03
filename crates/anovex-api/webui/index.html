@@ -10,7 +10,7 @@
     (function () {
       var pref = 'light';
       try {
-        var saved = window.localStorage.getItem('flclash.theme');
+        var saved = window.localStorage.getItem('anovex.theme');
         if (saved === 'light' || saved === 'dark' || saved === 'auto') pref = saved;
       } catch (error) { /* private mode */ }
       var dark = pref === 'dark' || (pref === 'auto' &&
@@ -21,12 +21,12 @@
       if (meta) meta.setAttribute('content', dark ? '#0b0b0d' : '#eef0f3');
     })();
   </script>
-  <meta name="flclash-api-base" content="/flclash/api">
-  <title>FlClash</title>
+  <meta name="anovex-api-base" content="/anovex/api">
+  <title>ANOVEX</title>
   <link rel="preload" href="fonts/material-symbols.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="icon" href="img/icon.png" type="image/png">
-  <link rel="stylesheet" href="css/app.css?v=__FLCLASH_VER__">
-  <link rel="stylesheet" href="css/views.css?v=__FLCLASH_VER__">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='8' y1='6' x2='56' y2='58' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0' stop-color='%232563eb'/%3E%3Cstop offset='1' stop-color='%2322c55e'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath fill-rule='evenodd' clip-rule='evenodd' d='M32 13L48 51h-8.2l-3-7.6H27.2L24.2 51H16L32 13Zm-4.9 22.8h7.8L32 27.2l-2.9 8.6Z' fill='white'/%3E%3C/svg%3E" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css?v=__ANOVEX_VER__">
+  <link rel="stylesheet" href="css/views.css?v=__ANOVEX_VER__">
 </head>
 <body>
   <div class="app-shell">
@@ -110,7 +110,7 @@
             <ellipse cx="43" cy="38.2" rx="2.5" ry="1.2" fill="#fb7185" fill-opacity="0.55"/>
             <path d="M29.5 40.5c1 .9 2 .9 2.5 0 .5.9 1.5.9 2.5 0" stroke="#be123c" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span class="brand-name">FlClash</span>
+          <span class="brand-name">ANOVEX</span>
         </div>
         <button class="rail-btn rail-top" id="rail-collapse" type="button" aria-label="收起导航"></button>
       </div>
@@ -157,32 +157,32 @@
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
   <div class="boot-splash" id="boot-splash"><span class="spinner"></span></div>
 
-  <script src="js/config.js?v=__FLCLASH_VER__"></script>
-  <script src="js/icons.js?v=__FLCLASH_VER__"></script>
-  <script src="js/ui.js?v=__FLCLASH_VER__"></script>
+  <script src="js/config.js?v=__ANOVEX_VER__"></script>
+  <script src="js/icons.js?v=__ANOVEX_VER__"></script>
+  <script src="js/ui.js?v=__ANOVEX_VER__"></script>
   <script>
     /* The demo backend is opt-in only. document.write() keeps it ahead of
-     * api.js, which captures window.FlClashMock when it is evaluated. */
-    if (new URLSearchParams(window.location.search).has('mock') || window.FLCLASH_MOCK === true)
-      document.write('<script src="js/mock.js?v=__FLCLASH_VER__"><\/script>');
+     * api.js, which captures window.ANOVEXMock when it is evaluated. */
+    if (new URLSearchParams(window.location.search).has('mock') || window.ANOVEX_MOCK === true)
+      document.write('<script src="js/mock.js?v=__ANOVEX_VER__"><\/script>');
   </script>
-  <script src="js/api.js?v=__FLCLASH_VER__"></script>
-  <script src="js/comm.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/backup.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/mixin.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/acl.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/dns-advanced.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/proxies.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/profiles.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/requests.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/logs.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/rules.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/dns.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/dns-engine.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/tools.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/warp.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views/settings.js?v=__FLCLASH_VER__"></script>
-  <script src="js/views.js?v=__FLCLASH_VER__"></script>
-  <script src="js/app.js?v=__FLCLASH_VER__"></script>
+  <script src="js/api.js?v=__ANOVEX_VER__"></script>
+  <script src="js/comm.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/backup.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/mixin.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/acl.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/dns-advanced.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/proxies.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/profiles.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/requests.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/logs.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/rules.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/dns.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/dns-engine.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/tools.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/warp.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views/settings.js?v=__ANOVEX_VER__"></script>
+  <script src="js/views.js?v=__ANOVEX_VER__"></script>
+  <script src="js/app.js?v=__ANOVEX_VER__"></script>
 </body>
 </html>

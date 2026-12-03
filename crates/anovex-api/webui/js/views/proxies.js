@@ -9,8 +9,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function selectableOf(group) {
     if (!group) return false;
@@ -437,6 +437,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.proxies = proxies;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.proxies = proxies;
 })();

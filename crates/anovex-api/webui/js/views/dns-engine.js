@@ -7,8 +7,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function ratioChip(value) {
     const pct = Math.round((Number(value) || 0) * 1000) / 10;
@@ -169,6 +169,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.dnsEngine = dnsEngine;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.dnsEngine = dnsEngine;
 })();

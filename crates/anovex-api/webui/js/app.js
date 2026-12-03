@@ -1,17 +1,17 @@
-/* FlClash WebUI — shell, router and dashboard (aligned with the desktop
+/* ANOVEX WebUI — shell, router and dashboard (aligned with the desktop
  * client: status card with flower FAB, speed cards with peak/total/chart,
  * outbound-mode segments, takeover tiles, profile/service/memory cards,
  * live connections table and proxy groups). */
 (function () {
   'use strict';
 
-  const api = window.FlClashAPI;
-  const comm = window.FlClashComm;
-  const cfg = window.FlClashConfig;
-  const ui = window.FlClashUI;
-  const views = window.FlClashViews;
-  const icon = window.FlClashIcons.svg;
-  const flower = window.FlClashIcons.flower;
+  const api = window.ANOVEXAPI;
+  const comm = window.ANOVEXComm;
+  const cfg = window.ANOVEXConfig;
+  const ui = window.ANOVEXUI;
+  const views = window.ANOVEXViews;
+  const icon = window.ANOVEXIcons.svg;
+  const flower = window.ANOVEXIcons.flower;
 
   const viewRoot = document.getElementById('view-root');
   const pageTitle = document.getElementById('page-title');
@@ -89,8 +89,8 @@
         '<span class="nav-glyph" data-icon="' + item.glyph + '"></span>' +
         '<span class="nav-label">' + item.label + '</span></button>';
     }).join('');
-    window.FlClashIcons.mount(side);
-    window.FlClashIcons.mount(bottom);
+    window.ANOVEXIcons.mount(side);
+    window.ANOVEXIcons.mount(bottom);
     ui.$$('[data-view]').forEach(function (button) {
       button.addEventListener('click', function () {
         const next = button.getAttribute('data-view');
@@ -177,7 +177,7 @@
     state.themePref = pref;
     if (!silent) {
       try {
-        document.dispatchEvent(new CustomEvent('flclash:theme', { detail: pref }));
+        document.dispatchEvent(new CustomEvent('anovex:theme', { detail: pref }));
       } catch (error) { /* older engines */ }
     }
   }
@@ -185,7 +185,7 @@
   function applyTheme(theme) {
     const pref = THEME_MODES.indexOf(theme) >= 0 ? theme : themePref();
     cfg.theme = pref;
-    try { window.localStorage.setItem('flclash.theme', pref); } catch (error) { /* ignore */ }
+    try { window.localStorage.setItem('anovex.theme', pref); } catch (error) { /* ignore */ }
     paintTheme(pref);
     watchAutoTheme();
   }
@@ -215,7 +215,7 @@
       sideStatus.classList.toggle('is-ok', !!status.running);
       sideStatus.classList.toggle('is-off', !status.running);
       sideStatus.innerHTML = status.running
-        ? window.FlClashIcons.statusPulse()
+        ? window.ANOVEXIcons.statusPulse()
         : icon('stop', 20);
       sideStatus.setAttribute('title', status.running ? '内核运行中 · 点击停止' : '内核已停止 · 点击启动');
     }
@@ -305,7 +305,7 @@
       '<div class="status-inner">' +
         '<div class="status-main">' +
           '<div class="status-head">' +
-            '<span class="glyph">' + window.FlClashIcons.statusPulse() + '</span>' +
+            '<span class="glyph">' + window.ANOVEXIcons.statusPulse() + '</span>' +
             '<span class="card-title">状态</span>' +
             '<span class="chip ' + (running ? 'is-ok' : '') + '" data-role="state-chip">' +
               (running ? '<i class="chip-dot"></i>运行中' : '<i class="chip-dot"></i>已停止') + '</span>' +
@@ -338,7 +338,7 @@
         '</div>' +
         '<button class="start-toggle' + (running ? ' is-running' : '') + '" data-act="toggle" data-state="' + (running ? '1' : '0') + '" type="button" ' +
           'aria-label="' + (running ? '停止内核' : '启动内核') + '" title="' + (running ? '停止内核' : '启动内核') + '">' +
-          flower(90, 'flower-bg', true) + '<span class="start-glyph">' + window.FlClashIcons.fabGlyph(running) + '</span></button>' +
+          flower(90, 'flower-bg', true) + '<span class="start-glyph">' + window.ANOVEXIcons.fabGlyph(running) + '</span></button>' +
       '</div>' +
     '</section>';
   }
@@ -501,7 +501,7 @@
   }
 
   function dashLayout() {
-    try { return JSON.parse(window.localStorage.getItem('flclash.dashcards')) || {}; }
+    try { return JSON.parse(window.localStorage.getItem('anovex.dashcards')) || {}; }
     catch (error) { return {}; }
   }
 
@@ -547,7 +547,7 @@
             ui.setSwitch(sw, !on);
             const next = dashLayout();
             next[key] = !on;
-            try { window.localStorage.setItem('flclash.dashcards', JSON.stringify(next)); } catch (error) { /* ignore */ }
+            try { window.localStorage.setItem('anovex.dashcards', JSON.stringify(next)); } catch (error) { /* ignore */ }
             const dashboard = live();
             if (dashboard) applyDashLayout(dashboard);
           });
@@ -597,7 +597,7 @@
       ui.openSheet('内存信息',
         '<div class="settings-card">' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">应用 RSS</div>' +
-        '<div class="row-desc">flclash-api 进程常驻内存</div></div><span class="chip chip-plain">' + ui.bytes(mem.app || 0) + '</span></div>' +
+        '<div class="row-desc">anovex-api 进程常驻内存</div></div><span class="chip chip-plain">' + ui.bytes(mem.app || 0) + '</span></div>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">内核 RSS</div>' +
         '<div class="row-desc">代理内核进程常驻内存</div></div><span class="chip chip-plain">' + ui.bytes(mem.core || 0) + '</span></div>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">合计 RSS</div>' +
@@ -826,7 +826,7 @@
       if (toggle.getAttribute('data-state') !== stateFlag) {
         toggle.setAttribute('data-state', stateFlag);
         const glyph = ui.$('.start-glyph', toggle);
-        if (glyph) glyph.innerHTML = window.FlClashIcons.fabGlyph(running);
+        if (glyph) glyph.innerHTML = window.ANOVEXIcons.fabGlyph(running);
       }
       toggle.setAttribute('aria-label', coreBusy ? '正在处理…' : (running ? '停止内核' : '启动内核'));
     }
@@ -978,7 +978,7 @@
     viewRoot.innerHTML = '';
     viewRoot.appendChild(dashboardNode);
     applyDashLayout(dashboardNode);
-    window.FlClashIcons.mount(dashboardNode);
+    window.ANOVEXIcons.mount(dashboardNode);
     bindDashboard(dashboardNode);
     bindLayoutEditor(dashboardNode);
 
@@ -1049,7 +1049,7 @@
     const node = builder(ctx);
     viewRoot.innerHTML = '';
     viewRoot.appendChild(node);
-    window.FlClashIcons.mount(node);
+    window.ANOVEXIcons.mount(node);
   }
 
   function navigate(name) {
@@ -1104,16 +1104,16 @@
       function syncCollapseUi(collapsed) {
         collapse.setAttribute('aria-label', collapsed ? '展开导航' : '收起导航');
         collapse.setAttribute('title', collapsed ? '展开导航' : '收起导航');
-        collapse.innerHTML = window.FlClashIcons.svg(collapsed ? 'sidebarOpen' : 'sidebar', 20);
+        collapse.innerHTML = window.ANOVEXIcons.svg(collapsed ? 'sidebarOpen' : 'sidebar', 20);
       }
       try {
-        if (window.localStorage.getItem('flclash.rail') === 'collapsed') rail.classList.add('is-collapsed');
+        if (window.localStorage.getItem('anovex.rail') === 'collapsed') rail.classList.add('is-collapsed');
       } catch (error) { /* ignore */ }
       syncCollapseUi(rail.classList.contains('is-collapsed'));
       collapse.addEventListener('click', function () {
         const collapsed = rail.classList.toggle('is-collapsed');
         syncCollapseUi(collapsed);
-        try { window.localStorage.setItem('flclash.rail', collapsed ? 'collapsed' : 'full'); } catch (error) { /* ignore */ }
+        try { window.localStorage.setItem('anovex.rail', collapsed ? 'collapsed' : 'full'); } catch (error) { /* ignore */ }
         positionSlider(current);
       });
     }
@@ -1138,7 +1138,7 @@
     if (headStatus) headStatus.addEventListener('click', toggleCore);
   }
 
-  window.FlClashIcons.mount(document);
+  window.ANOVEXIcons.mount(document);
   buildNav();
   bindRail();
   applyTheme();

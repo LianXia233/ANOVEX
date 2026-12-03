@@ -2,8 +2,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function logs(ctx) {
     const root = document.createElement('div');
@@ -72,7 +72,7 @@
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
-      link.download = 'flclash-logs.txt';
+      link.download = 'anovex-logs.txt';
       link.click();
       window.setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
     });
@@ -87,6 +87,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.logs = logs;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.logs = logs;
 })();

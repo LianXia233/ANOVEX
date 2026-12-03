@@ -2,8 +2,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function tools(ctx) {
     const root = document.createElement('div');
@@ -58,12 +58,12 @@
       '<section class="card"><div class="card-head"><span class="glyph" data-icon="info"></span><span class="card-title">关于</span></div>' +
         '<div class="kv"><span class="k">应用版本</span><span class="v" data-role="version">—</span></div>' +
         '<div class="kv"><span class="k">内核版本</span><span class="v" data-role="core">—</span></div>' +
-        '<div class="kv"><span class="k">后端</span><span class="v">flclash-api (Rust/Tokio)</span></div>' +
-        '<div class="kv"><span class="k">WebUI</span><span class="v">FlClash WebUI · LuCI</span></div>' +
+        '<div class="kv"><span class="k">后端</span><span class="v">anovex-api (Rust/Tokio)</span></div>' +
+        '<div class="kv"><span class="k">WebUI</span><span class="v">ANOVEX WebUI · LuCI</span></div>' +
       '</section>';
 
     ui.$$('[data-icon]', root);
-    window.FlClashIcons.mount(root);
+    window.ANOVEXIcons.mount(root);
 
     ui.$$('[data-go]', root).forEach(function (button) {
       button.addEventListener('click', function () { ctx.navigate(button.getAttribute('data-go')); });
@@ -139,7 +139,7 @@
         const href = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = href;
-        a.download = 'flclash-diagnostics-' + stamp + '.txt';
+        a.download = 'anovex-diagnostics-' + stamp + '.txt';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -220,6 +220,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.tools = tools;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.tools = tools;
 })();

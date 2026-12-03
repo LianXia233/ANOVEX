@@ -1,4 +1,4 @@
-//! E2E: Clash/FlClash system-management endpoints now have real, observable semantics.
+//! E2E: Clash/ANOVEX system-management endpoints now have real, observable semantics.
 //!
 //! Verifies:
 //! - `POST /auth/refresh` rotates the secret; the old one stops authenticating.
@@ -49,7 +49,7 @@ final = "direct-out"
 fn client(secret: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        "x-flclash-secret",
+        "x-anovex-secret",
         reqwest::header::HeaderValue::from_str(secret).unwrap(),
     );
     reqwest::Client::builder()
@@ -115,7 +115,7 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
 
     // Auth status.
     let status: Value = old
-        .get(format!("{base}/flclash/api/auth/status"))
+        .get(format!("{base}/anovex/api/auth/status"))
         .send()
         .await
         .unwrap()
@@ -127,7 +127,7 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
 
     // Config backup exports the live typed config.
     let backup: Value = old
-        .get(format!("{base}/flclash/api/configs/backup"))
+        .get(format!("{base}/anovex/api/configs/backup"))
         .send()
         .await
         .unwrap()
@@ -143,16 +143,17 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         "backup lacks route: {backup}"
     );
 
-    // Mixin overlay is merged into the backup.
+    // Mixin overlay (text) is parsed and merged into the backup view.
+    let mixin_text = "[log]\nlevel = \"debug\"\n";
     let set = old
-        .post(format!("{base}/flclash/api/mixin"))
-        .json(&json!({"log": {"level": "debug"}}))
+        .put(format!("{base}/anovex/api/mixin"))
+        .json(&json!({"text": mixin_text}))
         .send()
         .await
         .unwrap();
     assert_eq!(set.status(), reqwest::StatusCode::OK);
     let mixed: Value = old
-        .get(format!("{base}/flclash/api/configs/backup"))
+        .get(format!("{base}/anovex/api/configs/backup"))
         .send()
         .await
         .unwrap()
@@ -165,36 +166,36 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         "mixin not merged: {mixed}"
     );
     let mixin_get: Value = old
-        .get(format!("{base}/flclash/api/mixin"))
+        .get(format!("{base}/anovex/api/mixin"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(mixin_get["log"]["level"], json!("debug"));
+    assert_eq!(mixin_get["text"], json!(mixin_text));
+    assert_eq!(mixin_get["enabled"], json!(true));
 
     // Core info + switch validation.
     let core: Value = old
-        .get(format!("{base}/flclash/api/core"))
+        .get(format!("{base}/anovex/api/core"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(core["name"], json!("anovex"));
-    assert_eq!(core["active"], json!(true));
+    assert_eq!(core["active"], json!("anovex"));
     let sw_ok = old
-        .post(format!("{base}/flclash/api/core"))
-        .json(&json!({"name": "anovex"}))
+        .post(format!("{base}/anovex/api/core/switch"))
+        .json(&json!({"core": "anovex"}))
         .send()
         .await
         .unwrap();
     assert_eq!(sw_ok.status(), reqwest::StatusCode::OK);
     let sw_bad = old
-        .post(format!("{base}/flclash/api/core"))
-        .json(&json!({"name": "mihomo"}))
+        .post(format!("{base}/anovex/api/core/switch"))
+        .json(&json!({"core": "mihomo"}))
         .send()
         .await
         .unwrap();
@@ -202,14 +203,14 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
 
     // Mode patch changes live state.
     let patched = old
-        .patch(format!("{base}/flclash/api/config"))
+        .patch(format!("{base}/anovex/api/config"))
         .json(&json!({"mode": "direct"}))
         .send()
         .await
         .unwrap();
     assert_eq!(patched.status(), reqwest::StatusCode::OK);
     let cfg_snapshot: Value = old
-        .get(format!("{base}/flclash/api/config"))
+        .get(format!("{base}/anovex/api/config"))
         .send()
         .await
         .unwrap()
@@ -218,45 +219,48 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         .unwrap();
     assert_eq!(cfg_snapshot["mode"], json!("direct"));
     let bad_mode = old
-        .patch(format!("{base}/flclash/api/config"))
+        .patch(format!("{base}/anovex/api/config"))
         .json(&json!({"mode": "bogus"}))
         .send()
         .await
         .unwrap();
     assert_eq!(bad_mode.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // Profiles CRUD.
+    // Profiles: import-local creates a durable profile, raw read and delete work.
+    let yaml = "mixed-port: 7890\nproxies:\n  - name: local-ss\n    type: ss\n    server: 127.0.0.1\n    port: 1080\n    cipher: aes-128-gcm\n    password: pw\n";
     let saved = old
-        .post(format!("{base}/flclash/api/profiles"))
-        .json(&json!({"name": "backup-1"}))
+        .post(format!("{base}/anovex/api/profiles/import-local"))
+        .json(&json!({"name": "backup-1", "text": yaml}))
         .send()
         .await
         .unwrap();
     assert_eq!(saved.status(), reqwest::StatusCode::OK);
+    let imported: Value = saved.json().await.unwrap();
+    let profile_id = imported["profile"]["id"].as_str().unwrap().to_string();
     let profiles: Value = old
-        .get(format!("{base}/flclash/api/profiles"))
+        .get(format!("{base}/anovex/api/profiles"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert!(profiles["profiles"]
+    assert!(profiles
         .as_array()
         .unwrap()
         .iter()
         .any(|p| p["name"] == json!("backup-1")));
     let got: Value = old
-        .get(format!("{base}/flclash/api/profiles/backup-1"))
+        .get(format!("{base}/anovex/api/profiles/{profile_id}/raw"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(got["name"], json!("backup-1"));
+    assert_eq!(got["text"], json!(yaml));
     let deleted = old
-        .delete(format!("{base}/flclash/api/profiles/backup-1"))
+        .delete(format!("{base}/anovex/api/profiles/{profile_id}"))
         .send()
         .await
         .unwrap();
@@ -264,7 +268,7 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
 
     // Auth rotation: old secret stops working, new one works.
     let refreshed: Value = old
-        .post(format!("{base}/flclash/api/auth/refresh"))
+        .post(format!("{base}/anovex/api/auth/refresh"))
         .send()
         .await
         .unwrap()
@@ -274,7 +278,7 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
     let new_secret = refreshed["secret"].as_str().unwrap().to_string();
     assert_eq!(new_secret.len(), 32);
     assert_eq!(refreshed["generation"], json!(1));
-    let stale = reqwest::get(format!("{base}/flclash/api/status"))
+    let stale = reqwest::get(format!("{base}/anovex/api/status"))
         .await
         .unwrap();
     assert_eq!(
@@ -284,7 +288,7 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
     );
     let fresh = client(&new_secret);
     let status2: Value = fresh
-        .get(format!("{base}/flclash/api/status"))
+        .get(format!("{base}/anovex/api/status"))
         .send()
         .await
         .unwrap()
@@ -321,18 +325,18 @@ async fn acl_reject_force_closes_live_connection() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let conns: Value = api
-        .get(format!("{base}/flclash/api/connections"))
+        .get(format!("{base}/anovex/api/connections"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert!(!conns["connections"].as_array().unwrap().is_empty());
+    assert!(!conns.as_array().unwrap().is_empty());
 
     // Add a reject rule matching the destination IP; it must close the live connection.
     let added: Value = api
-        .post(format!("{base}/flclash/api/acl"))
+        .post(format!("{base}/anovex/api/acl"))
         .json(&json!({"action": "reject", "matcher": "ip", "value": "127.0.0.1"}))
         .send()
         .await
@@ -349,14 +353,14 @@ async fn acl_reject_force_closes_live_connection() {
     // The connection is marked closed in the live snapshot (deregistration is async).
     tokio::time::sleep(Duration::from_millis(50)).await;
     let conns2: Value = api
-        .get(format!("{base}/flclash/api/connections"))
+        .get(format!("{base}/anovex/api/connections"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let arr = conns2["connections"].as_array().unwrap();
+    let arr = conns2.as_array().unwrap();
     assert!(
         arr.is_empty() || arr.iter().all(|c| c["closed"] == json!(true)),
         "connection not marked closed: {conns2}"
@@ -364,7 +368,7 @@ async fn acl_reject_force_closes_live_connection() {
 
     // Rule listing and deletion.
     let rules: Value = api
-        .get(format!("{base}/flclash/api/acl"))
+        .get(format!("{base}/anovex/api/acl"))
         .send()
         .await
         .unwrap()
@@ -373,7 +377,7 @@ async fn acl_reject_force_closes_live_connection() {
         .unwrap();
     let id = rules["rules"][0]["id"].as_str().unwrap().to_string();
     let del: Value = api
-        .delete(format!("{base}/flclash/api/acl/{id}"))
+        .delete(format!("{base}/anovex/api/acl/{id}"))
         .send()
         .await
         .unwrap()

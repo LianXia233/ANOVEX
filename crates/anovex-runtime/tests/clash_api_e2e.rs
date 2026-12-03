@@ -1,5 +1,5 @@
 //! Clash-compatible WebUI API E2E: REST snapshots, auth, embedded WebUI assets, selector
-//! switching, connection tracking and the FlClash WebSocket subscription protocol.
+//! switching, connection tracking and the ANOVEX WebSocket subscription protocol.
 
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ final = "select"
 fn auth_client(secret: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        "x-flclash-secret",
+        "x-anovex-secret",
         reqwest::header::HeaderValue::from_str(secret).unwrap(),
     );
     reqwest::Client::builder()
@@ -72,14 +72,14 @@ async fn clash_api_rest_auth_webui_and_selector() {
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
 
     // Auth enforcement.
-    let noauth = reqwest::get(format!("{base}/flclash/api/status"))
+    let noauth = reqwest::get(format!("{base}/anovex/api/status"))
         .await
         .expect("unauth request");
     assert_eq!(noauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let client = auth_client("s3cret");
     let status: Value = client
-        .get(format!("{base}/flclash/api/status"))
+        .get(format!("{base}/anovex/api/status"))
         .send()
         .await
         .unwrap()
@@ -91,7 +91,7 @@ async fn clash_api_rest_auth_webui_and_selector() {
     assert_eq!(status["socksPort"], json!(socks_port));
 
     let version: Value = client
-        .get(format!("{base}/flclash/api/version"))
+        .get(format!("{base}/anovex/api/version"))
         .send()
         .await
         .unwrap()
@@ -101,7 +101,7 @@ async fn clash_api_rest_auth_webui_and_selector() {
     assert!(version["version"].as_str().unwrap().contains("anovex"));
 
     let proxies: Value = client
-        .get(format!("{base}/flclash/api/proxies"))
+        .get(format!("{base}/anovex/api/proxies"))
         .send()
         .await
         .unwrap()
@@ -118,25 +118,25 @@ async fn clash_api_rest_auth_webui_and_selector() {
     assert!(group_names.contains(&"GLOBAL"), "groups: {proxies}");
 
     let connections: Value = client
-        .get(format!("{base}/flclash/api/connections"))
+        .get(format!("{base}/anovex/api/connections"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert!(connections["connections"].is_array());
+    assert!(connections.is_array());
 
     // Selector switching via Clash API.
     let switched = client
-        .post(format!("{base}/flclash/api/proxies/select"))
+        .post(format!("{base}/anovex/api/proxies/select"))
         .json(&json!({"group": "select", "name": "proxy-b"}))
         .send()
         .await
         .unwrap();
     assert_eq!(switched.status(), reqwest::StatusCode::OK);
     let proxies2: Value = client
-        .get(format!("{base}/flclash/api/proxies"))
+        .get(format!("{base}/anovex/api/proxies"))
         .send()
         .await
         .unwrap()
@@ -156,23 +156,23 @@ async fn clash_api_rest_auth_webui_and_selector() {
 
     // Embedded WebUI asset served.
     let index = client
-        .get(format!("{base}/flclash/"))
+        .get(format!("{base}/anovex/"))
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    assert!(index.contains("FlClash"), "webui index not served: {index}");
+    assert!(index.contains("ANOVEX"), "webui index not served: {index}");
     let js = client
-        .get(format!("{base}/flclash/js/api.js"))
+        .get(format!("{base}/anovex/js/api.js"))
         .send()
         .await
         .unwrap()
         .text()
         .await
         .unwrap();
-    assert!(js.contains("FlClashAPI"), "webui js not served");
+    assert!(js.contains("ANOVEXAPI"), "webui js not served");
 
     runtime.shutdown();
     runtime.wait().await;
@@ -185,7 +185,7 @@ async fn clash_ws_hello_auth_subscribe_snapshot() {
     let cfg = Config::parse_str(&config(socks_port, clash_port, "")).expect("config parses");
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
 
-    let url = format!("ws://127.0.0.1:{clash_port}/flclash/api/ws");
+    let url = format!("ws://127.0.0.1:{clash_port}/anovex/api/ws");
     let (mut ws, _) = connect_async(url).await.expect("ws connects");
 
     // Server greeting.
@@ -312,7 +312,7 @@ async fn clash_connections_track_real_traffic_and_force_close() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let snapshot: Value = client
         .get(format!(
-            "http://127.0.0.1:{clash_port}/flclash/api/connections"
+            "http://127.0.0.1:{clash_port}/anovex/api/connections"
         ))
         .send()
         .await
@@ -320,7 +320,7 @@ async fn clash_connections_track_real_traffic_and_force_close() {
         .json()
         .await
         .unwrap();
-    let conns = snapshot["connections"].as_array().unwrap();
+    let conns = snapshot.as_array().unwrap();
     assert!(
         !conns.is_empty(),
         "no tracked connection after real traffic: {snapshot}"
@@ -334,7 +334,7 @@ async fn clash_connections_track_real_traffic_and_force_close() {
     // Force-close via Clash API; the tunnel should then abort.
     let closed = client
         .delete(format!(
-            "http://127.0.0.1:{clash_port}/flclash/api/connections/{id}"
+            "http://127.0.0.1:{clash_port}/anovex/api/connections/{id}"
         ))
         .send()
         .await

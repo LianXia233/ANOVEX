@@ -38,7 +38,7 @@
   - Recovery Engine：失败分类、指数/线性/固定退避、熔断与冷却、`SwitchOutbound` / `SwitchDnsServer` / `RestartDnsServer` / `ResetConnectionPool` / `FlushDnsCache` / `ReloadConfig` 真实执行与验证。
 - **控制面 API 与内置 WebUI（`anovex-api`）**
   - REST API（`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer 鉴权）。
-  - **Clash 兼容 API + 内置 FlClash WebUI**：`[experimental.clash_api]` 启用，默认监听 **127.0.0.1:9090**（高位端口，无需 root），浏览器打开 `http://127.0.0.1:9090/flclash/`；支持 `/flclash/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等。
+  - **Clash 兼容 API + 内置 ANOVEX WebUI**：`[experimental.clash_api]` 启用，默认监听 **127.0.0.1:9090**（高位端口，无需 root），浏览器打开 `http://127.0.0.1:9090/anovex/`；支持 `/anovex/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等。
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **配置迁移（`anovex convert` / `anovex import`）**
@@ -77,7 +77,7 @@
 
 ### Cloudflare WARP
 
-WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warpscout-account.json`）、轮换密钥、刷新边缘端点并生成 `[[outbounds]]` 配置片段；后端 API 位于 `/flclash/api/warp/*`。WARP 使用标准 WireGuard 数据面，注册直连 `api.devices.cloudflare.com`（受限网络可在请求中传 `proxy`）；AmneziaWG / MASQUE 传输暂不支持。
+WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warpscout-account.json`）、轮换密钥、刷新边缘端点并生成 `[[outbounds]]` 配置片段；后端 API 位于 `/anovex/api/warp/*`。WARP 使用标准 WireGuard 数据面，注册直连 `api.devices.cloudflare.com`（受限网络可在请求中传 `proxy`）；AmneziaWG / MASQUE 传输暂不支持。
 
 ---
 
@@ -94,7 +94,7 @@ WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warps
 | `crates/anovex-protocol` | 全部入站 / 出站协议、传输层（WS / HTTPUpgrade / HTTP / HTTP2 / gRPC / QUIC）与 TUN userspace 栈 |
 | `crates/anovex-recovery` | 自愈引擎（失败分类、退避策略、熔断器、动作执行与验证） |
 | `crates/anovex-platform` | Linux `/proc` 进程反查、nftables/iptables DNS 接管、TUN 设备抽象（非 Linux 显式 `Unsupported`） |
-| `crates/anovex-api` | REST API、Clash 兼容 API + FlClash WebUI、v2ray StatsService gRPC API |
+| `crates/anovex-api` | REST API、Clash 兼容 API + ANOVEX WebUI、v2ray StatsService gRPC API |
 | `crates/anovex-runtime` | 配置构建装配、运行时生命周期管理、Recovery 接线 |
 | `crates/anovex-cli` | `anovex` 二进制入口（`run` / `check` / `convert` / `import` / `probe` / `takeover`） |
 | `docs/` | [架构文档](docs/ARCHITECTURE.md)、[功能矩阵](docs/FEATURE_MATRIX.md)、[协议矩阵](docs/PROTOCOL_MATRIX.md)、[许可证说明](docs/LICENSE_NOTES.md) |
@@ -129,8 +129,11 @@ cargo bench -p anovex-probe
 # 校验配置文件
 anovex check examples/config.toml
 
-# 启动运行时（WebUI 默认 http://127.0.0.1:9090/flclash/）
+# 启动运行时（WebUI 默认 http://127.0.0.1:9090/anovex/）
 anovex run --config examples/config.toml
+
+# WebUI 里应用订阅/保存配置需要重启内核时，用监管模式启动：
+anovex run --supervise --config examples/config.toml
 
 # sing-box JSON → TOML（自动识别 JSON/YAML）
 anovex convert singbox.json -o config.toml

@@ -182,7 +182,7 @@ impl Runtime {
             }));
         }
 
-        // Clash-compatible API + embedded FlClash WebUI (experimental.clash_api).
+        // Clash-compatible API + embedded ANOVEX WebUI (experimental.clash_api).
         // `external_controller` defaults to the designated high port (127.0.0.1:9090) so the
         // built-in WebUI is always reachable when the section is enabled.
         if let Some(clash_opts) = &config.experimental.clash_api {
@@ -215,6 +215,30 @@ impl Runtime {
                         _ => {}
                     }
                 }
+                let config_path = std::env::var_os("ANOVEX_CONFIG_PATH")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| config.source_path.clone());
+                let supervised = std::env::var("ANOVEX_SUPERVISED")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                let profile_dir = std::env::var_os("ANOVEX_PROFILE_DIR")
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        config_path
+                            .as_ref()
+                            .and_then(|path| path.parent().map(|parent| parent.join("profiles")))
+                    })
+                    .unwrap_or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                            .join(".local/share/anovex/profiles")
+                    });
+                let default_final = built
+                    .router
+                    .default_outbound_tag()
+                    .unwrap_or_else(|| "direct".to_string());
+                let rules = anovex_api::clash::webui_ext::rules_from_config(config);
                 let clash_state = Arc::new(anovex_api::clash::ClashState {
                     connections: built.connections.clone(),
                     router: built.router.clone(),
@@ -231,6 +255,19 @@ impl Runtime {
                     http_port,
                     startup_warnings: Vec::new(),
                     shutdown: shutdown.clone(),
+                    probe: built.probe.clone(),
+                    config_path,
+                    default_final: default_final.clone(),
+                    global_selected: Arc::new(parking_lot::RwLock::new(default_final)),
+                    supervised,
+                    profiles: Arc::new(anovex_api::clash::profiles::ProfileStore::new(profile_dir)),
+                    tasks: Arc::new(anovex_api::clash::tasks::TaskRegistry::new()),
+                    traffic: Arc::new(anovex_api::clash::TrafficMeter::default()),
+                    latency: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+                    rules: Arc::new(rules),
+                    ip_info: Arc::new(parking_lot::RwLock::new(None)),
+                    ip_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    ip_sampled_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 });
                 let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
                     BuildError::Config(format!("experimental.clash_api.listen: {e}"))
@@ -409,6 +446,58 @@ impl Runtime {
 fn init_logging(config: &Config) {
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::EnvFilter;
+
+    struct WebuiLogLayer;
+
+    impl<S> tracing_subscriber::Layer<S> for WebuiLogLayer
+    where
+        S: tracing::Subscriber,
+    {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Visitor {
+                message: String,
+            }
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.message = format!("{value:?}");
+                    }
+                }
+            }
+            let mut visitor = Visitor {
+                message: String::new(),
+            };
+            event.record(&mut visitor);
+            // Keep the WebUI log page focused on core events; dependency chatter (hyper/h2/
+            // rustls debug noise) is dropped unless it is a warning or worse.
+            let metadata = event.metadata();
+            if matches!(
+                *metadata.level(),
+                tracing::Level::DEBUG | tracing::Level::TRACE
+            ) && !metadata.target().starts_with("anovex")
+            {
+                return;
+            }
+            let mut message = visitor.message;
+            if message.len() >= 2 && message.starts_with('"') && message.ends_with('"') {
+                message = message[1..message.len() - 1].to_string();
+            }
+            anovex_api::clash::logbuf::record(
+                metadata.level().as_str(),
+                metadata.target(),
+                message,
+            );
+        }
+    }
+
     let level = config
         .log
         .level
@@ -418,12 +507,17 @@ fn init_logging(config: &Config) {
         .with_default_directive(level.into())
         .from_env_lossy();
     let format = config.log.format.to_ascii_lowercase();
-    let _ = if format == "json" {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .json()
-            .try_init()
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer as _;
+    let fmt_layer = if format == "json" {
+        tracing_subscriber::fmt::layer().json().boxed()
     } else {
-        tracing_subscriber::fmt().with_env_filter(filter).try_init()
+        tracing_subscriber::fmt::layer().boxed()
     };
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
+        .with(WebuiLogLayer)
+        .try_init();
 }

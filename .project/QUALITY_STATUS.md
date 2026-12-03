@@ -3,7 +3,7 @@
 - 编译：`cargo build --workspace` 通过（Linux 与 Windows 均可编译；Linux 专属能力用 cfg 隔离并在非 Linux 运行期返回 Unsupported）；`x86_64-pc-windows-gnu` 与 `aarch64-linux-android` 交叉 `cargo check --workspace` 通过（CI `cross-compile` 矩阵固化）
 - 测试：`cargo test --workspace -j 2` 全绿（331+ 项通过，含新增 sniff 9 单测 + 2 e2e + 配置默认单测 2）；Windows 本地此前 `cargo test --workspace -j 2` 286 项通过；含 WireGuard 字节级参考向量、TUN IPv4/IPv6 TCP+UDP、redirect/tproxy 透明入站（bind+路由 e2e + 规则规划 5 单测）、direct 入站/HTTP 出站/代理组、Mihomo YAML 转换单测（5）与导入 runtime e2e（YAML→TOML→隧道→WebUI 9090/API，2）、配置字段拒绝单测（5）、UDP/WS/httpupgrade/grpc/http/recovery/DoQ/DoH3/SRS/GeoIP-GeoSite/Hysteria2/TUIC/ShadowTLS v3/进程匹配/Clash API+WebUI+连接追踪强关/v2ray StatsService/cache_file/DNS 组 strategy/DNS detour 全 6 种/proxy_server_nameserver/AtomDNS 对齐/http2 CONNECT/reverse_mapping/disable_expire/client_subnet/QUIC v2rayquic/SSH/tor/wireguard/REALITY/TUN 等端到端测试
 - 性能基准：criterion 三基准（DNS 缓存/规则匹配/探针调度）`cargo bench` 实测通过；架构文档 `docs/ARCHITECTURE.md`（模块分层/连接流/DNS detour 流/客观受限项）
-- 实际运行：`anovex run -c examples/config.toml` 成功启动 DNS 服务端 + 入站 + 内置 WebUI（默认 127.0.0.1:9090），`/flclash/` 静态页与 `/flclash/api/version` 可访问；`anovex check`/`convert`/`import`/`probe`/`takeover --simulate` 可用
+- 实际运行：`anovex run -c examples/config.toml` 成功启动 DNS 服务端 + 入站 + 内置 WebUI（默认 127.0.0.1:9090），`/anovex/` 静态页与 `/anovex/api/version` 可访问；`anovex check`/`convert`/`import`/`probe`/`takeover --simulate` 可用
 - Clippy：`cargo clippy --workspace --all-targets -- -D warnings` 通过（严格模式无告警）
 - 格式：`cargo fmt --all --check` 通过
 - 集成测试：多协议数据面 + 多传输 + UDP + DoQ + DoH3 + Hysteria2 + TUIC + ShadowTLS v3 + SRS + 进程匹配 + Clash API + v2ray StatsService + cache_file e2e；Mihomo 配置导入全链路 e2e；DNS 服务端 DoT/DoH 真实查询 e2e；WebUI 已用 Chromium 实测渲染真实状态/内存/连接数据

@@ -181,7 +181,7 @@ pub async fn serve(
         .await
 }
 
-/// Embedded FlClash WebUI assets, compiled into the binary for a self-contained core.
+/// Embedded ANOVEX WebUI assets, compiled into the binary for a self-contained core.
 static WEBUI: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/webui");
 
 /// Serves a single embedded WebUI asset by its relative path.
@@ -201,7 +201,7 @@ fn webui_index() -> &'static [u8] {
         .unwrap_or(b"<!doctype html><title>ANOVEX</title>")
 }
 
-/// Builds the combined Clash API + embedded WebUI router mounted under `/flclash`.
+/// Builds the combined Clash API + embedded WebUI router mounted under `/anovex`.
 pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
     use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
@@ -215,20 +215,20 @@ pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
         (StatusCode::OK, [(CONTENT_TYPE, value)], bytes).into_response()
     }
 
-    // Static asset handler: `/flclash/<path>` -> embedded file; directory -> index.
+    // Static asset handler: `/anovex/<path>` -> embedded file; directory -> index.
     let static_handler = get(
         |axum::extract::Path(path): axum::extract::Path<String>| async move {
             let clean = path.trim_start_matches('/');
             if clean.is_empty() || clean == "index.html" {
                 return with_content_type(webui_index(), "text/html; charset=utf-8");
             }
-            // The wildcard can shadow `/flclash/api/*` for routes the inner API router lacks;
+            // The wildcard can shadow `/anovex/api/*` for routes the inner API router lacks;
             // report those as an explicit unsupported API response instead of a static 404.
             if clean == "api" || clean.starts_with("api/") {
                 return (
                     StatusCode::NOT_IMPLEMENTED,
                     Json(serde_json::json!({
-                        "error": format!("API endpoint `/flclash/{clean}` is not implemented by ANOVEX core"),
+                        "error": format!("API endpoint `/anovex/{clean}` is not implemented by ANOVEX core"),
                         "supported": false,
                     })),
                 )
@@ -242,19 +242,19 @@ pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
     );
 
     axum::Router::new()
-        .nest("/flclash/api", api)
+        .nest("/anovex/api", api)
         .route(
-            "/flclash",
+            "/anovex",
             get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
         )
         .route(
-            "/flclash/",
+            "/anovex/",
             get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
         )
-        .route("/flclash/{*path}", static_handler)
+        .route("/anovex/{*path}", static_handler)
         .route(
             "/",
-            get(|| async { axum::response::Redirect::temporary("/flclash/") }),
+            get(|| async { axum::response::Redirect::temporary("/anovex/") }),
         )
 }
 

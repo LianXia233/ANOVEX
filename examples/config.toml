@@ -91,7 +91,7 @@ backoff = "exponential"
 max_backoff = "60s"
 
 # 内置 WebUI / Clash 兼容 API（高位端口，无需 root）。
-# 浏览器打开 http://127.0.0.1:9090/flclash/ 即可；省略 external_controller 时默认就是该地址。
+# 浏览器打开 http://127.0.0.1:9090/anovex/ 即可；省略 external_controller 时默认就是该地址。
 [experimental.clash_api]
 external_controller = "127.0.0.1:9090"
 # secret = "change-me"

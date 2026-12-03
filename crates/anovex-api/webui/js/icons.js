@@ -1,9 +1,9 @@
-/* FlClash WebUI — icons via the Material Symbols variable font, the same
+/* ANOVEX WebUI — icons via the Material Symbols variable font, the same
  * icon system the Flutter client renders. Icon "drawing" is done by the
  * font's ligatures: an icon is simply the icon name as text, so what shows
  * here matches the upstream app 1:1. `icon(name, size)` keeps the legacy
  * string API used across the views. */
-window.FlClashIcons = (function () {
+window.ANOVEXIcons = (function () {
   'use strict';
 
   /* name → Material Symbols ligature name (upstream client equivalents). */

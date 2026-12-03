@@ -154,7 +154,7 @@ rule-providers、逻辑规则等）逐条输出 warning，不静默丢弃。
 
 内置 WebUI 由 `experimental.clash_api` 驱动，静态资源通过 `include_dir` 编译进二进制。
 未显式配置 `external_controller` 时默认监听 `127.0.0.1:9090`（高位端口，无需 root），
-浏览器打开 `http://127.0.0.1:9090/flclash/` 即可；REST/WS API 位于 `/flclash/api/*`。
+浏览器打开 `http://127.0.0.1:9090/anovex/` 即可；REST/WS API 位于 `/anovex/api/*`。
 
 ## 6. 性能基准
 
