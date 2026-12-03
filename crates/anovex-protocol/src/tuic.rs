@@ -207,6 +207,7 @@ pub struct TuicOutbound {
     password: String,
     heartbeat: Duration,
     udp_relay_mode: String,
+    zero_rtt: bool,
     timeout: Duration,
     client_config: ClientConfig,
     endpoint: Mutex<Option<Endpoint>>,
@@ -282,6 +283,7 @@ impl TuicOutbound {
             password,
             heartbeat,
             udp_relay_mode,
+            zero_rtt: false,
             timeout,
             client_config,
             endpoint: Mutex::new(None),
@@ -296,6 +298,11 @@ impl TuicOutbound {
         resolver: Option<Arc<dyn anovex_common::dial::DomainResolver>>,
     ) -> Self {
         self.resolver = resolver;
+        self
+    }
+
+    pub fn with_zero_rtt(mut self, enabled: bool) -> Self {
+        self.zero_rtt = enabled;
         self
     }
 
@@ -343,25 +350,54 @@ impl TuicOutbound {
         let connecting = endpoint
             .connect(addr, &self.server_name)
             .map_err(|e| OutboundError::Io(io::Error::other(format!("tuic connect: {e}"))))?;
-        let conn = tokio::time::timeout(self.timeout, connecting)
-            .await
-            .map_err(|_| {
-                OutboundError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "tuic handshake timeout",
-                ))
-            })?
-            .map_err(|e| OutboundError::Io(io::Error::other(format!("tuic handshake: {e}"))))?;
+        let (conn, zero_rtt_accepted) = if self.zero_rtt {
+            match connecting.into_0rtt() {
+                Ok((conn, accepted)) => (conn, Some(accepted)),
+                Err(connecting) => {
+                    let conn = tokio::time::timeout(self.timeout, connecting)
+                        .await
+                        .map_err(|_| {
+                            OutboundError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "tuic handshake timeout",
+                            ))
+                        })?
+                        .map_err(|e| {
+                            OutboundError::Io(io::Error::other(format!("tuic handshake: {e}")))
+                        })?;
+                    (conn, None)
+                }
+            }
+        } else {
+            let conn = tokio::time::timeout(self.timeout, connecting)
+                .await
+                .map_err(|_| {
+                    OutboundError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tuic handshake timeout",
+                    ))
+                })?
+                .map_err(|e| OutboundError::Io(io::Error::other(format!("tuic handshake: {e}"))))?;
+            (conn, None)
+        };
 
         // Authentication over a unidirectional stream, parallel to other tasks.
         let auth_exchange = async {
+            let mut token = [0u8; 32];
+            if conn
+                .export_keying_material(&mut token, &self.uuid, self.password.as_bytes())
+                .is_err()
+            {
+                if let Some(accepted) = zero_rtt_accepted {
+                    let _ = accepted.await;
+                }
+                conn.export_keying_material(&mut token, &self.uuid, self.password.as_bytes())
+                    .map_err(|e| io::Error::other(format!("tuic export token: {e:?}")))?;
+            }
             let mut auth_stream = conn
                 .open_uni()
                 .await
                 .map_err(|e| io::Error::other(format!("tuic open auth stream: {e}")))?;
-            let mut token = [0u8; 32];
-            conn.export_keying_material(&mut token, &self.uuid, self.password.as_bytes())
-                .map_err(|e| io::Error::other(format!("tuic export token: {e:?}")))?;
             let mut auth = Vec::with_capacity(2 + 16 + 32);
             auth.put_u8(VERSION);
             auth.put_u8(CMD_AUTHENTICATE);

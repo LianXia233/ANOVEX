@@ -197,6 +197,9 @@ pub struct Hysteria2Outbound {
     server_name: String,
     password: String,
     down_bytes_per_sec: u64,
+    port_ranges: Vec<(u16, u16)>,
+    hop_interval: Duration,
+    last_hop: Mutex<std::time::Instant>,
     timeout: Duration,
     client_config: ClientConfig,
     endpoint: Mutex<Option<Endpoint>>,
@@ -253,6 +256,9 @@ impl Hysteria2Outbound {
             server_name: server_name.into(),
             password,
             down_bytes_per_sec: u64::from(down_mbps) * BYTES_PER_MBPS,
+            port_ranges: Vec::new(),
+            hop_interval: Duration::from_secs(30),
+            last_hop: Mutex::new(std::time::Instant::now()),
             timeout,
             client_config,
             endpoint: Mutex::new(None),
@@ -268,6 +274,25 @@ impl Hysteria2Outbound {
     ) -> Self {
         self.resolver = resolver;
         self
+    }
+
+    /// Configures Hysteria2 UDP port hopping over the given inclusive port ranges.
+    pub fn with_port_hopping(mut self, ranges: Vec<(u16, u16)>, hop_interval: Duration) -> Self {
+        self.port_ranges = ranges;
+        if !hop_interval.is_zero() {
+            self.hop_interval = hop_interval;
+        }
+        self
+    }
+
+    fn pick_port(&self) -> u16 {
+        if self.port_ranges.is_empty() {
+            return self.server.port();
+        }
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let (start, end) = self.port_ranges[rng.gen_range(0..self.port_ranges.len())];
+        rng.gen_range(start..=end)
     }
 
     async fn endpoint(&self) -> Result<Endpoint, OutboundError> {
@@ -286,11 +311,12 @@ impl Hysteria2Outbound {
     }
 
     async fn resolve_server(&self) -> Result<SocketAddr, OutboundError> {
-        if let Some(addr) = self.server.as_socket_addr() {
+        let port = self.pick_port();
+        if let Some(mut addr) = self.server.as_socket_addr() {
+            addr.set_port(port);
             return Ok(addr);
         }
         let host = self.server.host_string();
-        let port = self.server.port();
         if let Some(resolver) = &self.resolver {
             let addrs = resolver.resolve(&host, port).await.map_err(|e| {
                 OutboundError::Resolve(format!("resolve hysteria2 server `{host}`: {e}"))
@@ -388,12 +414,19 @@ impl Hysteria2Outbound {
 
     async fn session(&self) -> Result<Arc<HysteriaSession>, OutboundError> {
         let mut guard = self.session.lock().await;
-        if let Some(session) = guard.as_ref() {
-            if session.conn.close_reason().is_none() {
-                return Ok(Arc::clone(session));
+        let hop_due = !self.port_ranges.is_empty()
+            && self.last_hop.lock().await.elapsed() >= self.hop_interval;
+        if !hop_due {
+            if let Some(session) = guard.as_ref() {
+                if session.conn.close_reason().is_none() {
+                    return Ok(Arc::clone(session));
+                }
             }
         }
         let session = Arc::new(self.establish().await?);
+        if !self.port_ranges.is_empty() {
+            *self.last_hop.lock().await = std::time::Instant::now();
+        }
         *guard = Some(Arc::clone(&session));
         Ok(session)
     }

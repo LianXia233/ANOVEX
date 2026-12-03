@@ -1485,6 +1485,24 @@ fn build_route(
                     .unwrap_or_else(|| opts.server.clone());
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
+                let ranges: Vec<(u16, u16)> = opts
+                    .server_ports
+                    .iter()
+                    .filter_map(|spec| {
+                        if let Some((a, b)) = spec.split_once('-') {
+                            let start = a.trim().parse::<u16>().ok()?;
+                            let end = b.trim().parse::<u16>().ok()?;
+                            (start > 0 && start <= end).then_some((start, end))
+                        } else {
+                            let p = spec.trim().parse::<u16>().ok()?;
+                            (p > 0).then_some((p, p))
+                        }
+                    })
+                    .collect();
+                let hop_interval = opts
+                    .hop_interval
+                    .map(|d| d.get())
+                    .unwrap_or_else(|| Duration::from_secs(30));
                 Arc::new(
                     anovex_protocol::hysteria2::Hysteria2Outbound::new(
                         outbound.tag.clone(),
@@ -1497,6 +1515,7 @@ fn build_route(
                         Duration::from_secs(10),
                     )
                     .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
+                    .with_port_hopping(ranges, hop_interval)
                     .with_resolver(psn_resolver.clone()),
                 )
             }
@@ -1520,10 +1539,13 @@ fn build_route(
                     .heartbeat
                     .map(|d| d.get())
                     .unwrap_or_else(|| Duration::from_secs(10));
-                let udp_relay_mode = opts
-                    .udp_relay_mode
-                    .clone()
-                    .unwrap_or_else(|| "native".to_string());
+                let udp_relay_mode = if opts.udp_over_stream == Some(true) {
+                    "quic".to_string()
+                } else {
+                    opts.udp_relay_mode
+                        .clone()
+                        .unwrap_or_else(|| "native".to_string())
+                };
                 Arc::new(
                     anovex_protocol::tuic::TuicOutbound::new(
                         outbound.tag.clone(),
@@ -1539,6 +1561,7 @@ fn build_route(
                         Duration::from_secs(10),
                     )
                     .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
+                    .with_zero_rtt(opts.zero_rtt_handshake.unwrap_or(false))
                     .with_resolver(psn_resolver.clone()),
                 )
             }

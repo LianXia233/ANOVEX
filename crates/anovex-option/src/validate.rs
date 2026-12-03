@@ -715,6 +715,22 @@ impl Config {
                             }
                         }
                     }
+                    for spec in &o.server_ports {
+                        let valid = if let Some((a, b)) = spec.split_once('-') {
+                            matches!(
+                                (a.trim().parse::<u16>(), b.trim().parse::<u16>()),
+                                (Ok(start), Ok(end)) if start > 0 && start <= end
+                            )
+                        } else {
+                            matches!(spec.trim().parse::<u16>(), Ok(p) if p > 0)
+                        };
+                        if !valid {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].server_ports", outbound.tag),
+                                format!("invalid port or range `{spec}`"),
+                            ));
+                        }
+                    }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
                 OutboundKind::Tuic(o) => {
@@ -749,18 +765,6 @@ impl Config {
                         }
                         // Both `native` (QUIC datagram) and `quic` (UDP over uni stream, UoT)
                         // are implemented in the data plane.
-                    }
-                    if o.udp_over_stream == Some(true) {
-                        return Err(ConfigError::unsupported(
-                            format!("outbounds[{}].udp_over_stream", outbound.tag),
-                            "tuic udp_over_stream is not implemented; use udp_relay_mode = \"native\"",
-                        ));
-                    }
-                    if o.zero_rtt_handshake == Some(true) {
-                        return Err(ConfigError::unsupported(
-                            format!("outbounds[{}].zero_rtt_handshake", outbound.tag),
-                            "tuic zero_rtt_handshake is not implemented",
-                        ));
                     }
                     if let Some(cc) = o.congestion_control.as_deref() {
                         if !matches!(cc, "cubic" | "new_reno" | "bbr") {

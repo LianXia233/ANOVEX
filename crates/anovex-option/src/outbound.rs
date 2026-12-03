@@ -237,6 +237,12 @@ pub struct Hysteria2OutboundOptions {
     pub server: String,
     #[serde(default)]
     pub server_port: Option<u16>,
+    /// Port hopping ranges (e.g. `["20000-30000", "40000"]`).
+    #[serde(default)]
+    pub server_ports: Vec<String>,
+    /// Interval between port hops when `server_ports` is non-empty (default 30s).
+    #[serde(default)]
+    pub hop_interval: Option<DurationValue>,
     /// Authentication password (sent in the `Hysteria-Auth` header).
     #[serde(default)]
     pub password: String,

@@ -763,6 +763,17 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
             if let Some(pw) = obfs_pw {
                 ob.insert("obfs".into(), tstr(pw));
             }
+            if let Some(mport) = query.get("mport").filter(|v| !v.is_empty()) {
+                let ports: Vec<Toml> = mport
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(tstr)
+                    .collect();
+                if !ports.is_empty() {
+                    ob.insert("server_ports".into(), Toml::Array(ports));
+                }
+            }
         }
         "tuic" => {
             ob.insert("uuid".into(), tstr(username));
