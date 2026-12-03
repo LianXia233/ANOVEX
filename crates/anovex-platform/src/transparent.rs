@@ -238,8 +238,11 @@ pub fn decode_original_dst_v4(raw: &[u8]) -> Option<SocketAddr> {
         return None;
     }
     // sockaddr_in: family(2) port(2, network order) addr(4, network order)
+    // AF_INET is 2 on both POSIX and Winsock; use the literal so this pure decoder
+    // also compiles on Windows targets, where libc does not define AF_INET.
+    const AF_INET: u16 = 2;
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
-    if family != libc::AF_INET as u16 {
+    if family != AF_INET {
         return None;
     }
     let port = u16::from_be_bytes([raw[2], raw[3]]);
