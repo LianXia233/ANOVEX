@@ -893,6 +893,21 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
+                OutboundKind::Warp(o) => {
+                    if o.private_key.trim().is_empty() || o.peer_public_key.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}]", outbound.tag),
+                            "warp requires `private_key` and `peer_public_key` (run warp register)",
+                        ));
+                    }
+                    if o.peer_endpoint.trim().is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("outbounds[{}].peer_endpoint", outbound.tag),
+                            "warp requires a selected `peer_endpoint`",
+                        ));
+                    }
+                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                }
                 OutboundKind::Reality(o) => {
                     if o.private_key.trim().is_empty() || o.public_key.trim().is_empty() {
                         return Err(ConfigError::invalid(
@@ -1387,6 +1402,7 @@ fn outbound_detour(outbound: &Outbound) -> Option<&str> {
         OutboundKind::Ssh(o) => o.detour.as_deref(),
         OutboundKind::Tor(o) => o.detour.as_deref(),
         OutboundKind::WireGuard(o) => o.detour.as_deref(),
+        OutboundKind::Warp(o) => o.detour.as_deref(),
         OutboundKind::Reality(o) => o.detour.as_deref(),
         OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
         OutboundKind::UrlTest(o) => o.detour.as_deref(),

@@ -1595,6 +1595,29 @@ fn build_route(
                         .map_err(|e| BuildError::Config(format!("wireguard: {e}")))?;
                 Arc::new(wg)
             }
+            OutboundKind::Warp(opts) => {
+                // WARP is WireGuard with Cloudflare-provisioned keys and a
+                // selected edge endpoint; reuse the same data plane.
+                let proto_opts = anovex_protocol::wireguard::WireGuardOutboundOptions {
+                    private_key: opts.private_key.clone(),
+                    peer_public_key: opts.peer_public_key.clone(),
+                    peer_endpoint: opts.peer_endpoint.clone(),
+                    peer_preshared_key: None,
+                    local_address: if opts.local_address.is_empty() {
+                        vec!["172.16.0.2/32".to_string()]
+                    } else {
+                        opts.local_address.clone()
+                    },
+                    mtu: Some(opts.mtu.unwrap_or(1280)),
+                    server_port: None,
+                    detour: opts.detour.clone(),
+                    connect_timeout: opts.connect_timeout.map(|d| d.get().as_secs()),
+                };
+                let wg =
+                    anovex_protocol::wireguard::WireGuardOutbound::new(&outbound.tag, &proto_opts)
+                        .map_err(|e| BuildError::Config(format!("warp: {e}")))?;
+                Arc::new(wg)
+            }
             OutboundKind::Reality(opts) => {
                 let proto_opts = anovex_protocol::reality::RealityOutboundOptions {
                     private_key: opts.private_key.clone(),

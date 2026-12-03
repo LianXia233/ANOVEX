@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anovex-common.workspace = true
 anovex-option.workspace = true
+anovex-protocol.workspace = true
 anovex-route.workspace = true
 tokio.workspace = true
 serde.workspace = true

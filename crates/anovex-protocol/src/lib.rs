@@ -35,4 +35,5 @@ pub use outbound_clients::{HttpOutbound, Socks5Outbound};
 pub mod reality;
 pub mod tun;
 pub mod utls;
+pub mod warp;
 pub mod wireguard;

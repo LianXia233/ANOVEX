@@ -6,6 +6,7 @@
 //! reported honestly rather than faked with success responses.
 
 pub mod system;
+pub mod warp;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -612,6 +613,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/dns/upstreams", get(dns_upstreams))
         .route("/ws", get(ws::websocket))
         .merge(system::router())
+        .merge(warp::router())
         .fallback(not_implemented)
         .with_state(state)
 }

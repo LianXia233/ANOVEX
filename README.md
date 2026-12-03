@@ -70,9 +70,14 @@
 | **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层；入站为 `PLANNED` |
 | **SSH** | ⏳ | ✅ | 出站支持 `direct-tcpip`（密码/私钥/host key 固定）；入站为 `PLANNED` |
 | **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 线格式 + ChaCha20-Poly1305 |
+| **Cloudflare WARP** | — | ✅ | 设备注册/密钥轮换 + 端点候选 + 复用 WireGuard 数据面；WebUI 可生成配置 |
 | **Tor** | — | ✅ | SOCKS5 → Tor SocksPort + `.onion` 域名透传 |
 | **TUN** | ✅ | — | `tun2socks` userspace 栈（IPv4/IPv6 TCP + UDP）；非 Linux 返回 `Unsupported` |
 | **REALITY / uTLS** | — | ✅ | 3 套指纹 + TLS1.3；认证 tag 为自定义 HMAC（非 Xray 原生封口） |
+
+### Cloudflare WARP
+
+WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warpscout-account.json`）、轮换密钥、刷新边缘端点并生成 `[[outbounds]]` 配置片段；后端 API 位于 `/flclash/api/warp/*`。WARP 使用标准 WireGuard 数据面，注册直连 `api.devices.cloudflare.com`（受限网络可在请求中传 `proxy`）；AmneziaWG / MASQUE 传输暂不支持。
 
 ---
 

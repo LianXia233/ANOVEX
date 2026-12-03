@@ -50,3 +50,4 @@ russh.workspace = true
 smoltcp.workspace = true
 x25519-dalek.workspace = true
 hkdf.workspace = true
+reqwest.workspace = true

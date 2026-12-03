@@ -34,6 +34,7 @@ impl Outbound {
             OutboundKind::Ssh(_) => "ssh",
             OutboundKind::Tor(_) => "tor",
             OutboundKind::WireGuard(_) => "wireguard",
+            OutboundKind::Warp(_) => "warp",
             OutboundKind::Reality(_) => "reality",
             OutboundKind::Selector(_) => "selector",
             OutboundKind::UrlTest(_) => "urltest",
@@ -71,6 +72,7 @@ pub enum OutboundKind {
     Ssh(SshOutboundOptions),
     Tor(TorOutboundOptions),
     WireGuard(WireGuardOutboundOptions),
+    Warp(WarpOutboundOptions),
     Reality(RealityOutboundOptions),
     Selector(GroupOutboundOptions),
     UrlTest(UrlTestOutboundOptions),
@@ -442,6 +444,28 @@ pub struct WireGuardOutboundOptions {
     pub connect_timeout: Option<DurationValue>,
 }
 
+/// Cloudflare WARP outbound options. The WireGuard data plane is shared with
+/// the generic `wireguard` outbound; WARP supplies the registered peer keys,
+/// a chosen edge endpoint and the tunnel address.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpOutboundOptions {
+    /// Base64 32-byte X25519 private key from the WARP account.
+    pub private_key: String,
+    /// Base64 32-byte WARP peer public key from the registration response.
+    pub peer_public_key: String,
+    /// `host:port` of the selected WARP edge endpoint.
+    pub peer_endpoint: String,
+    #[serde(default)]
+    pub local_address: Vec<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub detour: Option<String>,
+    #[serde(default)]
+    pub connect_timeout: Option<DurationValue>,
+}
+
 /// REALITY outbound options (Xray/sing-box REALITY client parity).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -545,6 +569,7 @@ impl Outbound {
             "ssh" => OutboundKind::Ssh(typed(&context, opts)?),
             "tor" => OutboundKind::Tor(typed(&context, opts)?),
             "wireguard" => OutboundKind::WireGuard(typed(&context, opts)?),
+            "warp" => OutboundKind::Warp(typed(&context, opts)?),
             "reality" => OutboundKind::Reality(typed(&context, opts)?),
             "selector" => OutboundKind::Selector(typed(&context, opts)?),
             "urltest" => OutboundKind::UrlTest(typed(&context, opts)?),
@@ -556,8 +581,8 @@ impl Outbound {
                     format!(
                         "outbound type `{other}` is not implemented in this build (implemented: \
                          direct, block, socks, http, shadowsocks, vmess, vless, trojan, ssh, tor, \
-                         anytls, naive, hysteria2, tuic, shadowtls, selector, urltest, fallback, \
-                         loadbalance)"
+                         anytls, naive, hysteria2, tuic, shadowtls, wireguard, warp, reality, \
+                         selector, urltest, fallback, loadbalance)"
                     ),
                 ))
             }

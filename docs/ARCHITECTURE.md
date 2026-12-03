@@ -115,7 +115,7 @@ sequenceDiagram
 | 加密协议 | shadowsocks / vmess / vless / trojan / naive / anytls |
 | QUIC 系 | hysteria2 / tuic v5（native datagram + UoT 单向流） |
 | TLS 混淆 | shadowtls v3 / REALITY + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证） |
-| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 + ChaCha20-Poly1305 userspace 隧道） |
+| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 + ChaCha20-Poly1305 userspace 隧道） / warp（Cloudflare 设备注册 + 复用 wireguard 数据面；WebUI 可生成配置） |
 | 传输 | tcp / ws / httpupgrade / http / grpc / http2 CONNECT / quic（v2rayquic） |
 | TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/IPv6 TCP 终止 + UDP session 桥接 |
 | UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH/tor/wireguard 显式不支持 |

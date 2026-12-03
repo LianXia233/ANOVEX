@@ -579,6 +579,48 @@ window.FlClashMock = (function () {
           : '[update] downloading…'
       });
     },
+    warpStatus: function () {
+      return Promise.resolve({
+        supported: true,
+        registration_api: 'https://api.devices.cloudflare.com/v0a4005/reg',
+        data_plane: 'wireguard',
+        registered: false,
+        account: null
+      });
+    },
+    warpAccount: function (body) {
+      const account = {
+        id: 'demo-device-id',
+        token: 'demo-token-not-a-secret',
+        private_key: 'ZGVtby1wcml2YXRlLWtleS1ub3QtYS1zZWNyZXQAAAA=',
+        peer_public_key: 'ZGVtby1wZWVyLXB1YmxpYy1rZXktbm90LWEtc2VjcmV0AAAA',
+        ipv4: '172.16.0.2',
+        ipv6: ''
+      };
+      return Promise.resolve({ account: account, redacted: { id: account.id, registered: true } });
+    },
+    warpAccountLoad: function (body) {
+      return Promise.resolve({ ok: true, mocked: true });
+    },
+    warpEndpoints: function () {
+      const endpoints = [
+        { host: '162.159.192.1', port: 2408, network: 'ipv4' },
+        { host: '188.114.96.5', port: 2408, network: 'ipv4' },
+        { host: '162.159.195.192', port: 500, network: 'ipv4' }
+      ];
+      return Promise.resolve({ endpoints: endpoints, count: endpoints.length });
+    },
+    warpConfig: function (body) {
+      const account = (body && body.account) || {};
+      const endpoint = (body && body.endpoint) || { host: '162.159.192.1', port: 2408 };
+      return Promise.resolve({
+        toml: '[[outbounds]]\ntag = "warp"\ntype = "wireguard"\npeer_endpoint = "' +
+          endpoint.host + ':' + endpoint.port + '"\nmtu = 1280\n',
+        tag: (body && body.tag) || 'warp',
+        endpoint: endpoint.host + ':' + endpoint.port,
+        mtu: (body && body.mtu) || 1280
+      });
+    },
     coreSwitch: function (core) {
       if (core !== 'mihomo' && core !== 'sing-box') {
         return Promise.reject(new Error('未知内核类型'));

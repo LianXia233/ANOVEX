@@ -215,6 +215,19 @@ window.FlClashAPI = (function () {
       if (cfg.mock && mock && typeof mock.coreUpdateStatus === 'function') return mock.coreUpdateStatus();
       return live('coreUpdateStatus', '/core/update/status');
     },
+    warpStatus: function () { return live('warpStatus', '/warp/status'); },
+    warpAccount: function (body) {
+      return live('warpAccount', { path: '/warp/account', method: 'POST' }, body || {});
+    },
+    warpAccountLoad: function (path) {
+      return live('warpAccountLoad', { path: '/warp/account/load', method: 'POST' }, { path: path });
+    },
+    warpEndpoints: function (ipv6, limit) {
+      return live('warpEndpoints', '/warp/endpoints?ipv6=' + (ipv6 ? '1' : '0') + '&limit=' + (limit || 64));
+    },
+    warpConfig: function (body) {
+      return live('warpConfig', { path: '/warp/config', method: 'POST' }, body);
+    },
     coreSwitch: function (core) {
       if (cfg.mock && mock && typeof mock.coreSwitch === 'function') return mock.coreSwitch(core);
       return live('coreSwitch', { path: '/core/switch', method: 'POST' }, { core: core });
