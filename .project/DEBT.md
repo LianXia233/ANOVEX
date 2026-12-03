@@ -7,7 +7,7 @@
 - TD-005 配置热加载只有 diff，没有“应用+失败回滚”执行器
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
 - TD-009 代理链无环检测：配置错误（hop 未按 inbound 分流）会导致递归连接，仅靠日志暴露
-- TD-010 urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟
+- TD-010 ~~urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟~~ 已解决：`UrlTestGroup` 配置 `url` 后经各成员出站隧道真实发起 HTTP 探测并计算端到端 RTT
 - TD-011 ~~socks 出站 UDP associate 未实现~~ 已解决：OutboundUdp 抽象 + SOCKS/SS UDP 关联 + UoT 全链路 e2e；HTTP 出站仍无 UDP
 - TD-012 字节统计（bytes_up/down）未接入 relay
 - TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
@@ -19,4 +19,4 @@
 - TD-016 DoH 服务端未记录客户端 IP（axum ConnectInfo 接入），DoH 入站查询暂不参与按客户端分流；UDP/TCP/DoT 已支持。
 - TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（DoQ/DoH3/DoH(reqwest) 已复用）。
 - TD-018 Mihomo 转换未覆盖：SSR/snell/hysteria v1/vless REALITY 参数/rule-providers/逻辑规则（AND/OR/NOT）—— 转换时逐条 warning 跳过，不生成无效配置。
-- TD-019 已解析但未实现的配置字段（domain_strategy/packet_encoding/bind_interface/udp_over_tcp/TUN auto_route 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff 已实现（明文/透明入站默认开启，TLS SNI + HTTP Host，9 单测 + 2 e2e），已从拒绝列表移除；TUN 数据面 sniff 仍未实现，保持显式拒绝。
+- TD-019 已解析但未实现的配置字段（domain_strategy/bind_interface/udp_over_tcp/TUN auto_route 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff（明文/透明入站）、VLESS `packet_encoding = "xudp"` / `xtls-rprx-vision` / `tls.reality` + `tls.utls`、Shadowsocks-2022 + SIP003、VMess `chacha20-poly1305` / `none`、Hysteria2 端口跳跃、TUIC `udp_over_stream` / `zero_rtt_handshake` 均已实现并解除拒绝；TUN 数据面 sniff 仍未实现，保持显式拒绝。

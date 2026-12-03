@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.1] - 2026-12-04（开发中）
+
+### Added & Improved
+- **WebUI 与内核全量接线**（PR #2 + 审查加固）：`/anovex` 与 `/anovex/api/*`、订阅导入/定时自动更新调度器、`Subscription-Userinfo` 流量/到期解析、备份目录路径安全隔离、`anovex run --supervise` 自动重启、设置页「允许不安全连接（`allowInsecure`）」全局开关、出口 IP 与真实节点测速。
+- **Shadowsocks 增强**：修复入站 `SsStream::accept` 0-RTT 首包粘包丢数据问题；新增 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` TCP + UDP）；新增原生 **SIP003** 插件（`v2ray-plugin` WebSocket/TLS 与 `obfs-local` HTTP/TLS）。
+- **VLESS / REALITY / uTLS 增强**：支持 `vless.tls.reality`（Xray-core 兼容 `session_id` AES-128-GCM 封装与 Ed25519 临时证书 HMAC-SHA512 验证）、`tls.utls`（`chrome` / `firefox` / `safari` 指纹）、`flow = "xtls-rprx-vision"` 帧封装与直通切换、以及 `packet_encoding = "xudp"`（`CMD_MUX = 0x02` 多路复用）。
+- **VMess 加密套件扩展**：入站与出站新增 `chacha20-poly1305` 与 `none`/`zero`，并打通 `vmess://` 订阅 `scy` 字段解析。
+- **QUIC 系协议增强**：Hysteria2 新增端口跳跃（`server_ports` + `hop_interval` + `?mport=`）；TUIC v5 新增 `zero_rtt_handshake`（`into_0rtt()`）与 `udp_over_stream`。
+- **路由与入站稳定性**：`UrlTestGroup` 支持真实穿透隧道 HTTP 测速；明文 `socks` / `http` 入站增加 15s 握手读取超时。
+
 ## [0.1.0] - 2026-12-03（开发中，未发布）
 ### Added
 - Mihomo/Clash YAML 配置转换（`anovex-option/src/mihomo.rs`，纯 Rust + serde_yaml）：`mixed-port`/`port`/`socks-port` 生成 mixed/socks 入站，`tun` 生成 TUN 入站（非 Linux 告警）；代理覆盖 ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh（TLS、ws/httpupgrade/http/grpc/h2 传输映射）；proxy-groups 映射 selector/urltest/fallback/loadbalance；规则覆盖 DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/DOMAIN-REGEX/IP-CIDR/IP-CIDR6/GEOIP/GEOSITE/PROCESS-NAME/NETWORK/DST-PORT/SRC-PORT/MATCH；DNS 覆盖 nameserver/fallback/proxy-server-nameserver/nameserver-policy/fake-ip；解析 YAML merge key `<<`；SSR/snell/hysteria v1/REALITY-over-VLESS/rule-providers/逻辑规则等未实现项逐条 warning 跳过，不静默丢弃。5 项单测（完整配置校验、ws/TLS 映射、merge key、fake-ip+TUN、非法 YAML）。

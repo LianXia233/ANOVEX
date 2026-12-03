@@ -1292,22 +1292,52 @@ fn build_route(
             }
             OutboundKind::Shadowsocks(opts) => {
                 use anovex_protocol::shadow::{ShadowsocksOutbound, SsMethod};
-                let method = SsMethod::parse(&opts.method).ok_or_else(|| {
-                    BuildError::Config(format!(
-                        "outbound `{}`: unsupported shadowsocks method `{}`",
-                        outbound.tag, opts.method
-                    ))
-                })?;
+                use anovex_protocol::shadow2022::{Ss2022Key, Ss2022Method, Ss2022Outbound};
+                use anovex_protocol::sip003::Sip003Plugin;
+
                 let port = opts.server_port.unwrap_or(8388);
-                Arc::new(
-                    ShadowsocksOutbound::new(
-                        outbound.tag.clone(),
-                        parse_host_addr(&opts.server, port),
-                        &opts.password,
-                        method,
+                let server = parse_host_addr(&opts.server, port);
+                let plugin = match opts.plugin.as_deref() {
+                    Some(name) if !name.trim().is_empty() => {
+                        let p = Sip003Plugin::parse(name, opts.plugin_opts.as_deref()).map_err(
+                            |e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)),
+                        )?;
+                        Some(p)
+                    }
+                    _ => None,
+                };
+                if let Some(method2022) = Ss2022Method::parse(&opts.method) {
+                    let key = Ss2022Key::parse(&opts.password, method2022).map_err(|e| {
+                        BuildError::Config(format!("outbound `{}`: {e}", outbound.tag))
+                    })?;
+                    Arc::new(
+                        Ss2022Outbound::new(
+                            outbound.tag.clone(),
+                            server,
+                            key,
+                            Duration::from_secs(10),
+                        )
+                        .with_plugin(plugin)
+                        .with_resolver(psn_resolver.clone()),
                     )
-                    .with_resolver(psn_resolver.clone()),
-                )
+                } else {
+                    let method = SsMethod::parse(&opts.method).ok_or_else(|| {
+                        BuildError::Config(format!(
+                            "outbound `{}`: unsupported shadowsocks method `{}`",
+                            outbound.tag, opts.method
+                        ))
+                    })?;
+                    Arc::new(
+                        ShadowsocksOutbound::new(
+                            outbound.tag.clone(),
+                            server,
+                            &opts.password,
+                            method,
+                        )
+                        .with_plugin(plugin)
+                        .with_resolver(psn_resolver.clone()),
+                    )
+                }
             }
             OutboundKind::Trojan(opts) => {
                 let tls = opts.tls.as_ref();
@@ -1369,6 +1399,21 @@ fn build_route(
                     timeout,
                     psn_resolver.clone(),
                 )?;
+                let reality_opts = tls
+                    .and_then(|t| t.reality.as_ref())
+                    .filter(|r| r.enabled)
+                    .and_then(|r| {
+                        let pubkey = r.public_key.clone()?;
+                        let fp = tls
+                            .and_then(|t| t.utls.as_ref())
+                            .filter(|u| u.enabled)
+                            .and_then(|u| u.fingerprint.clone());
+                        Some(anovex_protocol::vless::VlessRealityOptions {
+                            public_key: pubkey,
+                            short_id: r.short_id.clone(),
+                            fingerprint: fp,
+                        })
+                    });
                 let vless = anovex_protocol::vless::VlessOutbound::new(
                     outbound.tag.clone(),
                     server_addr,
@@ -1380,6 +1425,8 @@ fn build_route(
                     opts.flow.as_deref(),
                 )
                 .map_err(BuildError::Unsupported)?
+                .with_reality(reality_opts)
+                .with_xudp(opts.packet_encoding.as_deref() == Some("xudp"))
                 .with_resolver(psn_resolver.clone());
                 let vless = if let Some(quic) = quic {
                     vless.with_quic(quic)

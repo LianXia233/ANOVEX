@@ -67,10 +67,10 @@
 | block 出站 | outbound/block | anovex-protocol/outbound.rs | IMPLEMENTED | TESTED（规则拒绝） |
 | SOCKS5 出站 | outbound/socks | anovex-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（链路测试） |
 | HTTP CONNECT 出站 | outbound/http | anovex-protocol/outbound_clients.rs | IMPLEMENTED | TESTED（runtime e2e：SOCKS→HTTP CONNECT 代理→origin，含 Basic 鉴权字段） |
-| shadowsocks（AEAD） | protocol/shadow.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| shadowsocks（AEAD + 2022 + SIP003） | protocol/shadow.rs, shadow2022.rs, sip003.rs | anovex-protocol | IMPLEMENTED | TESTED（经典 AEAD 0-RTT + SS-2022 TCP/UDP + SIP003 单测/e2e） |
 | trojan（TLS） | protocol/trojan.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
-| vless（TLS，vision 显式拒绝） | protocol/vless.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
-| vmess（AEAD，alter_id=0） | protocol/vmess.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
+| vless（TLS / REALITY / Vision / XUDP） | protocol/vless.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + Vision/XUDP/REALITY+uTLS） |
+| vmess（AEAD：`aes-128-gcm`/`chacha20-poly1305`/`none`，`alter_id=0`） | protocol/vmess.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e） |
 | 传输：WebSocket(RFC6455) | transport/v2raywebsocket | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP Upgrade | transport/v2rayhttpupgrade | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
@@ -80,14 +80,14 @@
 | 传输：quic (v2rayquic) | transport/quic | anovex-protocol/quic.rs | IMPLEMENTED | TESTED（真 QUIC server + VLESS/Trojan over QUIC 全链路 e2e） | 纯 QUIC 双向流，UDP endpoint + TLS1.3（默认 ALPN h3），连接复用+open_bi，无自定义认证头；trojan/vless 入出站 with_quic |
 | naive（HTTP/2 CONNECT over TLS） | protocol/naive.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
-| hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage |
-| tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram `[05 02 assoc/pkt/frag/size/ADDR/payload]` + Dissociate；`udp_relay_mode=quic`（UoT）每包走单向流、按 ASSOC_ID 分流；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；udp_over_stream/zero_rtt 显式拒绝 |
+| hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage；支持 `server_ports`/`hop_interval` 端口跳跃 |
+| tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram + UoT（`udp_relay_mode=quic` / `udp_over_stream`）；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；支持 `zero_rtt_handshake`（0-RTT） |
 | shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
 | ssh（出站） | protocol/ssh | anovex-protocol/ssh.rs | IMPLEMENTED | TESTED（真 SSH server + SOCKS→ssh-out→direct-tcpip→origin e2e） | russh 0.65；password/private-key 认证、host key 固定、client_version；direct-tcpip channel 复用；UDP 显式不支持（对齐 sing-box） |
 | tor（出站） | outbound/tor | anovex-protocol/tor.rs | IMPLEMENTED | TESTED（mock Tor SocksPort：.onion 域名逐字透传 + TCP 桥接 + UDP 显式拒绝） | sing-box outbound/tor 语义：SOCKS5 到 Tor SocksPort（默认 9050），域名不在本地解析、交 Tor 端到端处理；executable_path/torrc 等字段配置对齐，进程监管交外部 supervisor |
 | wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（含独立实现生成的字节级握手向量：initiation/response/chain key/transport keys 全匹配；另有完整握手回环与 runtime 装配 e2e） | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）与 MAC2/cookie reply 消费、零 psk2 语义；纯 Rust X25519 + ChaCha20-Poly1305 传输；与原生 peer 不互通的限制已消除；UDP 出站语义仍为单流隧道（sing-box 已移除 wireguard outbound） |
 | warp（出站） | outbound/warp | anovex-protocol/warp.rs + wireguard.rs | IMPLEMENTED | TESTED（密钥生成、注册响应解析、账号 0600 往返、端点候选、TOML 脱敏、API 默认值） | Cloudflare WARP 设备注册/密钥轮换 + 端点候选 + 复用标准 WireGuard 数据面；WebUI 工具页接线 `/anovex/api/warp/*`；不支持 AmneziaWG/MASQUE 与注册失败的 relay/tunnel 回退 |
-| REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | IMPLEMENTED | TESTED（utls 5 + reality 5 单测 + runtime 装配 e2e） | 手写 TLS1.3 ClientHello（Chrome/Firefox/Safari 三套不同 cipher/扩展顺序 + GREASE + SNI/ALPN/padding，真实 x25519 key_share）；REALITY build_auth_session_id/verify_server_hello/derive_auth_key（HMAC-SHA256 常量时间校验）+ 客户端握手→ServerHello 验签→TLS1.3 密钥调度→RealityStream 桥接；认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通（诚实限制） |
+| REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | IMPLEMENTED | TESTED（utls 5 + reality 6 单测 + runtime 装配 e2e） | 手写 TLS1.3 ClientHello（Chrome/Firefox/Safari 三套指纹 + GREASE + SNI/ALPN/padding，真实 x25519 key_share）；支持 `vless.tls.reality`（Xray 兼容 `session_id` AES-128-GCM 封装与 Ed25519 临时证书 HMAC-SHA512 校验）及独立 `type = "reality"` 出站 |
 
 ## 路由/代理组
 

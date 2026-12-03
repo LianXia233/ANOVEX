@@ -28,12 +28,12 @@ use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget,
 };
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -44,6 +44,7 @@ use crate::utls::{ClientHelloBuilder, Fingerprint};
 const TLS_HEADER: usize = 5;
 const RECORD_HANDSHAKE: u8 = 22;
 const RECORD_APP_DATA: u8 = 23;
+const HANDSHAKE_CERTIFICATE: u8 = 11;
 const HANDSHAKE_SERVER_HELLO: u8 = 2;
 const HANDSHAKE_FINISHED: u8 = 20;
 const TLS_RANDOM_SIZE: usize = 32;
@@ -539,6 +540,7 @@ async fn complete_tls13_handshake(
     transcript: &mut Vec<u8>,
     hello: &ServerHelloInfo,
     client_private: &[u8; 32],
+    xray_auth_key: Option<[u8; 32]>,
 ) -> Result<(AeadKey, [u8; 12], AeadKey, [u8; 12], Vec<u8>), RealityError> {
     if hello.cipher != CIPHER_AES_128_GCM_SHA256 && hello.cipher != CIPHER_CHACHA20_POLY1305_SHA256
     {
@@ -575,6 +577,7 @@ async fn complete_tls13_handshake(
                 "unexpected inner content type {content_type} during handshake"
             )));
         }
+        let mut cert_verified = false;
         while handshake_buf.len() >= 4 {
             let msg_len = ((handshake_buf[1] as usize) << 16)
                 | ((handshake_buf[2] as usize) << 8)
@@ -583,7 +586,15 @@ async fn complete_tls13_handshake(
                 break;
             }
             let msg: Vec<u8> = handshake_buf.drain(..4 + msg_len).collect();
-            if msg[0] == HANDSHAKE_FINISHED {
+            if msg[0] == HANDSHAKE_CERTIFICATE {
+                if let Some(auth_key) = xray_auth_key {
+                    verify_xray_certificate(&auth_key, &msg)?;
+                    cert_verified = true;
+                }
+            } else if msg[0] == HANDSHAKE_FINISHED {
+                if xray_auth_key.is_some() && !cert_verified {
+                    return Err(RealityError::AuthFailed);
+                }
                 let finished_key = expand_secret(&s_hs, b"finished", &[], 32)?;
                 let mut mac = <HmacSha256 as Mac>::new_from_slice(&finished_key)
                     .expect("HMAC-SHA256 accepts 32-byte keys");
@@ -1009,6 +1020,7 @@ impl Outbound for RealityOutbound {
             &mut transcript,
             &info,
             &hello.ephemeral_private,
+            None,
         )
         .await
         .map_err(|e| OutboundError::Io(io::Error::other(format!("REALITY TLS handshake: {e}"))))?;
@@ -1040,6 +1052,186 @@ impl Outbound for RealityOutbound {
             self.tag
         )))
     }
+}
+
+pub fn decode_xray_pubkey(value: &str) -> Result<[u8; 32], RealityError> {
+    let trimmed = value.trim();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| STANDARD.decode(trimmed))?;
+    if bytes.len() != 32 {
+        return Err(RealityError::Config(
+            "REALITY public_key must decode to 32 bytes".into(),
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn parse_short_id_hex(hex: Option<&str>) -> Result<Vec<u8>, RealityError> {
+    let Some(hex) = hex.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    if hex.len() % 2 != 0 || hex.len() > 16 {
+        return Err(RealityError::Config(
+            "short_id must be at most 8 bytes of hex".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let hi = hex_val(pair[0]).ok_or_else(|| RealityError::Config("bad short_id hex".into()))?;
+        let lo = hex_val(pair[1]).ok_or_else(|| RealityError::Config("bad short_id hex".into()))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+/// Verifies an Xray-core REALITY TLS 1.3 `Certificate` message:
+/// leaf Ed25519 public key authenticated via `HMAC-SHA512(auth_key, ed25519_pubkey) == sig_64`.
+pub fn verify_xray_certificate(auth_key: &[u8; 32], cert_msg: &[u8]) -> Result<(), RealityError> {
+    if cert_msg.len() < 8 || cert_msg[0] != HANDSHAKE_CERTIFICATE {
+        return Err(RealityError::AuthFailed);
+    }
+    let ctx_len = cert_msg[4] as usize;
+    let list_off = 5 + ctx_len;
+    if cert_msg.len() < list_off + 6 {
+        return Err(RealityError::AuthFailed);
+    }
+    let cert_len = ((cert_msg[list_off + 3] as usize) << 16)
+        | ((cert_msg[list_off + 4] as usize) << 8)
+        | cert_msg[list_off + 5] as usize;
+    let der_start = list_off + 6;
+    let der_end = der_start + cert_len;
+    if cert_msg.len() < der_end || cert_len < 100 {
+        return Err(RealityError::AuthFailed);
+    }
+    let der = &cert_msg[der_start..der_end];
+    // X.509 Ed25519 SPKI marker: OID 1.3.101.112 + BIT STRING (33 bytes, 0 unused bits)
+    const ED25519_SPKI_PREFIX: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    let spki_pos = der
+        .windows(ED25519_SPKI_PREFIX.len())
+        .position(|w| w == ED25519_SPKI_PREFIX)
+        .ok_or(RealityError::AuthFailed)?;
+    let pk_start = spki_pos + ED25519_SPKI_PREFIX.len();
+    if pk_start + 32 > der.len() {
+        return Err(RealityError::AuthFailed);
+    }
+    let pubkey = &der[pk_start..pk_start + 32];
+    // Trailing signatureValue: BIT STRING `03 41 00 <64 bytes>`
+    if der.len() < 67 || der[der.len() - 67..der.len() - 64] != [0x03, 0x41, 0x00] {
+        return Err(RealityError::AuthFailed);
+    }
+    let sig = &der[der.len() - 64..];
+    type HmacSha512 = Hmac<Sha512>;
+    let mut mac =
+        <HmacSha512 as Mac>::new_from_slice(auth_key).expect("HMAC-SHA512 accepts 32-byte keys");
+    mac.update(pubkey);
+    let expected = mac.finalize().into_bytes();
+    if bool::from(mac_verify(&expected, sig)) {
+        Ok(())
+    } else {
+        Err(RealityError::AuthFailed)
+    }
+}
+
+/// Performs an Xray-core compatible REALITY TLS 1.3 handshake over `stream`.
+pub async fn connect_xray_reality(
+    mut stream: TcpStream,
+    server_name: &str,
+    public_key: &str,
+    short_id: Option<&str>,
+    fingerprint: Option<&str>,
+    alpn: Vec<String>,
+) -> Result<RealityStream<TcpStream>, RealityError> {
+    let server_public = decode_xray_pubkey(public_key)?;
+    let short_id_bytes = parse_short_id_hex(short_id)?;
+    let fp = fingerprint
+        .and_then(Fingerprint::parse)
+        .unwrap_or(Fingerprint::Chrome);
+
+    let mut builder = ClientHelloBuilder::new(fp)
+        .server_name(server_name.to_string())
+        .alpn(alpn);
+    let zeroed_hello = builder
+        .clone()
+        .session_id(vec![0u8; SESSION_ID_SIZE])
+        .build_with_secrets();
+    let auth_key = derive_auth_key(
+        &zeroed_hello.ephemeral_private,
+        &server_public,
+        &zeroed_hello.random,
+    )?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    let mut plain = [0u8; 16];
+    plain[..4].copy_from_slice(&[1, 8, 1, 0]);
+    plain[4..8].copy_from_slice(&ts.to_be_bytes());
+    let copy_len = short_id_bytes.len().min(8);
+    plain[8..8 + copy_len].copy_from_slice(&short_id_bytes[..copy_len]);
+
+    let aes_key = Aes128Gcm::new_from_slice(&auth_key[..16])
+        .map_err(|_| RealityError::Tls("invalid REALITY AEAD key".into()))?;
+    let nonce: [u8; 12] = zeroed_hello.random[20..32].try_into().unwrap();
+    let sealed_sid = aes_key
+        .encrypt(
+            GenericArray::from_slice(&nonce),
+            Payload {
+                msg: &plain,
+                aad: &zeroed_hello.raw[TLS_HEADER..],
+            },
+        )
+        .map_err(|_| RealityError::Tls("REALITY session_id seal failed".into()))?;
+
+    builder = builder.session_id(sealed_sid);
+    let hello = builder.build_deterministic(zeroed_hello.random, zeroed_hello.ephemeral_private);
+    stream.write_all(&hello.raw).await?;
+    stream.flush().await?;
+
+    let server_hello = loop {
+        let (header, payload) = read_record(&mut stream).await?;
+        let mut frame = Vec::with_capacity(TLS_HEADER + payload.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&payload);
+        if header[0] == RECORD_HANDSHAKE
+            && !payload.is_empty()
+            && payload[0] == HANDSHAKE_SERVER_HELLO
+        {
+            break frame;
+        }
+    };
+    let info = parse_server_hello(&server_hello)?;
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(&hello.raw[TLS_HEADER..]);
+    transcript.extend_from_slice(&server_hello[TLS_HEADER..]);
+    let (read_key, read_iv, write_key, write_iv, read_secret) = complete_tls13_handshake(
+        &mut stream,
+        &mut transcript,
+        &info,
+        &hello.ephemeral_private,
+        Some(auth_key),
+    )
+    .await?;
+
+    Ok(RealityStream {
+        inner: stream,
+        read_key,
+        read_iv,
+        read_secret,
+        read_seq: 0,
+        write_key,
+        write_iv,
+        write_seq: 0,
+        cipher: info.cipher,
+        read_plain: Vec::new(),
+        read_off: 0,
+        read_header: [0u8; TLS_HEADER],
+        read_header_len: 0,
+        write_queue: VecDeque::new(),
+    })
 }
 
 #[cfg(test)]
@@ -1121,5 +1313,34 @@ mod tests {
         bad[9] ^= 0x01;
         assert!(verify_auth_session_id(&key, &bad).is_err());
         assert!(verify_auth_session_id(&[0xfeu8; 32], &sid).is_err());
+    }
+
+    #[test]
+    fn xray_certificate_hmac_verifies_ed25519_cert() {
+        let auth_key = fixed_auth_key();
+        let pubkey = [0x55u8; 32];
+        type HmacSha512 = Hmac<Sha512>;
+        let mut mac = <HmacSha512 as Mac>::new_from_slice(&auth_key).unwrap();
+        mac.update(&pubkey);
+        let sig = mac.finalize().into_bytes();
+
+        let mut der = vec![0x30, 0x82, 0x01, 0x00];
+        der.extend_from_slice(&[0u8; 20]);
+        der.extend_from_slice(&[0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]);
+        der.extend_from_slice(&pubkey);
+        der.extend_from_slice(&[0x03, 0x41, 0x00]);
+        der.extend_from_slice(&sig);
+
+        let mut cert_msg = vec![HANDSHAKE_CERTIFICATE, 0, 0, 0, 0];
+        let list_len = (3 + der.len()) as u32;
+        cert_msg.extend_from_slice(&list_len.to_be_bytes()[1..]);
+        cert_msg.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+        cert_msg.extend_from_slice(&der);
+        assert!(verify_xray_certificate(&auth_key, &cert_msg).is_ok());
+
+        let mut bad = cert_msg;
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(verify_xray_certificate(&auth_key, &bad).is_err());
     }
 }

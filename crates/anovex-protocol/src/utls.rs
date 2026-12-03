@@ -94,6 +94,7 @@ enum ExtKind {
 }
 
 /// Configurable TLS 1.3 ClientHello builder.
+#[derive(Clone)]
 pub struct ClientHelloBuilder {
     fingerprint: Fingerprint,
     server_name: Option<String>,

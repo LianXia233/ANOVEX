@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const CMD_CONNECT: u8 = 0x01;
+pub const CMD_MUX: u8 = 0x02;
 pub const CMD_UDP: u8 = 0x03;
 
 pub fn parse_uuid(input: &str) -> io::Result<[u8; 16]> {
@@ -27,17 +28,36 @@ pub fn parse_uuid(input: &str) -> io::Result<[u8; 16]> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid uuid: {e}")))
 }
 
-pub fn build_request(uuid: &[u8; 16], cmd: u8, target: &SocksAddr) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(32);
+pub fn build_request_with_flow(
+    uuid: &[u8; 16],
+    cmd: u8,
+    target: &SocksAddr,
+    vision: bool,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
     buf.push(0); // version
     buf.extend_from_slice(uuid);
-    buf.push(0); // addons length
+    if vision && cmd == CMD_CONNECT {
+        const FLOW: &[u8] = b"xtls-rprx-vision";
+        buf.push((2 + FLOW.len()) as u8);
+        buf.push(0x0a); // protobuf field 1 (Flow), wire type 2
+        buf.push(FLOW.len() as u8);
+        buf.extend_from_slice(FLOW);
+    } else {
+        buf.push(0); // addons length
+    }
     buf.push(cmd);
-    buf.extend_from_slice(&target.port().to_be_bytes());
-    let encoded = crate::shadow::encode_target(target);
-    // `encode_target` carries the port too; VLESS puts it before the address, so drop the tail.
-    buf.extend_from_slice(&encoded[..encoded.len() - 2]);
+    if cmd != CMD_MUX {
+        buf.extend_from_slice(&target.port().to_be_bytes());
+        let encoded = crate::shadow::encode_target(target);
+        // `encode_target` carries the port too; VLESS puts it before the address, so drop the tail.
+        buf.extend_from_slice(&encoded[..encoded.len() - 2]);
+    }
     buf
+}
+
+pub fn build_request(uuid: &[u8; 16], cmd: u8, target: &SocksAddr) -> Vec<u8> {
+    build_request_with_flow(uuid, cmd, target, false)
 }
 
 /// Parses a request header from a prefix buffer. Returns `(uuid, cmd, target)`.
@@ -195,14 +215,19 @@ pub fn decode_udp_packet(buf: &[u8]) -> io::Result<(SocksAddr, &[u8])> {
     Ok((target, &body[addr_field_end..]))
 }
 
-fn is_version_flow(flow: Option<&str>) -> Result<(), &'static str> {
+fn is_version_flow(flow: Option<&str>) -> Result<bool, &'static str> {
     match flow {
-        None | Some("") => Ok(()),
-        Some("xtls-rprx-vision") => {
-            Err("flow `xtls-rprx-vision` requires TLS-in-TLS splicing and is not implemented yet")
-        }
+        None | Some("") => Ok(false),
+        Some("xtls-rprx-vision") => Ok(true),
         Some(_) => Err("unknown vless flow"),
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct VlessRealityOptions {
+    pub public_key: String,
+    pub short_id: Option<String>,
+    pub fingerprint: Option<String>,
 }
 
 pub struct VlessOutbound {
@@ -212,6 +237,9 @@ pub struct VlessOutbound {
     server_name: Option<String>,
     insecure: bool,
     alpn: Vec<String>,
+    vision: bool,
+    xudp: bool,
+    reality: Option<VlessRealityOptions>,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
     ws: Option<crate::transport::WsConfig>,
@@ -234,7 +262,7 @@ impl VlessOutbound {
         timeout: Duration,
         flow: Option<&str>,
     ) -> Result<Self, String> {
-        is_version_flow(flow)?;
+        let vision = is_version_flow(flow)?;
         Ok(Self {
             tag: tag.into(),
             server,
@@ -242,6 +270,9 @@ impl VlessOutbound {
             server_name,
             insecure,
             alpn,
+            vision,
+            xudp: false,
+            reality: None,
             dialer: DirectDialer::new("vless-out", timeout),
             timeout,
             ws: None,
@@ -251,6 +282,16 @@ impl VlessOutbound {
             http2: None,
             quic: None,
         })
+    }
+
+    pub fn with_reality(mut self, reality: Option<VlessRealityOptions>) -> Self {
+        self.reality = reality;
+        self
+    }
+
+    pub fn with_xudp(mut self, enabled: bool) -> Self {
+        self.xudp = enabled;
+        self
     }
 
     fn clear_transports(&mut self) {
@@ -374,7 +415,12 @@ impl Outbound for VlessOutbound {
             (None, None) => return Err(OutboundError::Invalid("vless needs a destination".into())),
         };
         let mut stream = self.open_transport().await?;
-        exchange_header(&mut stream, &self.uuid, CMD_CONNECT, &socks_target).await?;
+        let req = build_request_with_flow(&self.uuid, CMD_CONNECT, &socks_target, self.vision);
+        stream.write_all(&req).await.map_err(OutboundError::Io)?;
+        stream.flush().await.map_err(OutboundError::Io)?;
+        if self.vision {
+            return Ok(Box::new(VisionStream::new(stream, self.uuid)));
+        }
         Ok(stream)
     }
 
@@ -382,8 +428,14 @@ impl Outbound for VlessOutbound {
         &self,
     ) -> Result<Box<dyn anovex_route::outbound::OutboundUdp>, OutboundError> {
         let mut stream = self.open_transport().await?;
-        // CMD_UDP carries an unspecified placeholder target; each datagram carries its own.
         let placeholder = SocksAddr::unspecified_v4(0);
+        if self.xudp {
+            let req = build_request_with_flow(&self.uuid, CMD_MUX, &placeholder, false);
+            stream.write_all(&req).await.map_err(OutboundError::Io)?;
+            stream.flush().await.map_err(OutboundError::Io)?;
+            return Ok(Box::new(VlessXudpSession::new(stream)));
+        }
+        // CMD_UDP carries an unspecified placeholder target; each datagram carries its own.
         exchange_header(&mut stream, &self.uuid, CMD_UDP, &placeholder).await?;
         Ok(Box::new(VlessUdpSession {
             stream: tokio::sync::Mutex::new(stream),
@@ -417,6 +469,28 @@ impl VlessOutbound {
         } else {
             self.alpn.clone()
         };
+        if let Some(reality) = &self.reality {
+            let reality_stream = tokio::time::timeout(
+                self.timeout,
+                crate::reality::connect_xray_reality(
+                    stream,
+                    &name,
+                    &reality.public_key,
+                    reality.short_id.as_deref(),
+                    reality.fingerprint.as_deref(),
+                    alpn,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                OutboundError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "vless REALITY handshake timeout",
+                ))
+            })?
+            .map_err(|e| OutboundError::Io(io::Error::other(format!("vless REALITY: {e}"))))?;
+            return Ok(Box::new(reality_stream));
+        }
         let config = anovex_dns::tls_client::client_config(&TlsClientOptions {
             alpn,
             insecure: self.insecure,
@@ -551,6 +625,289 @@ where
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// XTLS-RPRX-Vision stream wrapper & XUDP multiplexing (CMD_MUX = 0x02)
+// ---------------------------------------------------------------------------
+
+const VISION_CONTINUE: u8 = 0x00;
+const VISION_END: u8 = 0x01;
+const VISION_DIRECT: u8 = 0x02;
+
+struct VisionStream {
+    inner: Box<dyn OutboundStream>,
+    uuid: [u8; 16],
+    read_direct: bool,
+    read_resp_header: bool,
+    read_uuid_seen: bool,
+    write_direct: bool,
+    write_uuid_sent: bool,
+    in_buf: Vec<u8>,
+    plain: Vec<u8>,
+    pos: usize,
+}
+
+impl VisionStream {
+    fn new(inner: Box<dyn OutboundStream>, uuid: [u8; 16]) -> Self {
+        Self {
+            inner,
+            uuid,
+            read_direct: false,
+            read_resp_header: false,
+            read_uuid_seen: false,
+            write_direct: false,
+            write_uuid_sent: false,
+            in_buf: Vec::new(),
+            plain: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for VisionStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        loop {
+            if this.pos < this.plain.len() {
+                let take = (this.plain.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.plain[this.pos..this.pos + take]);
+                this.pos += take;
+                if this.pos == this.plain.len() {
+                    this.plain.clear();
+                    this.pos = 0;
+                }
+                return std::task::Poll::Ready(Ok(()));
+            }
+            if this.read_direct {
+                if !this.in_buf.is_empty() {
+                    let take = this.in_buf.len().min(buf.remaining());
+                    buf.put_slice(&this.in_buf[..take]);
+                    this.in_buf.drain(..take);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                return std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if !this.read_resp_header && this.in_buf.len() >= 2 {
+                let addons = this.in_buf[1] as usize;
+                if this.in_buf.len() >= 2 + addons {
+                    this.in_buf.drain(..2 + addons);
+                    this.read_resp_header = true;
+                }
+            }
+            if this.read_resp_header {
+                let mut offset = 0;
+                if !this.read_uuid_seen {
+                    if this.in_buf.len() >= 16 {
+                        offset = 16;
+                    } else {
+                        offset = usize::MAX;
+                    }
+                }
+                if offset != usize::MAX && this.in_buf.len() >= offset + 5 {
+                    let cmd = this.in_buf[offset];
+                    let content_len =
+                        u16::from_be_bytes([this.in_buf[offset + 1], this.in_buf[offset + 2]])
+                            as usize;
+                    let pad_len =
+                        u16::from_be_bytes([this.in_buf[offset + 3], this.in_buf[offset + 4]])
+                            as usize;
+                    let total = offset + 5 + content_len + pad_len;
+                    if this.in_buf.len() >= total {
+                        this.read_uuid_seen = true;
+                        let content = this.in_buf[offset + 5..offset + 5 + content_len].to_vec();
+                        this.in_buf.drain(..total);
+                        if cmd == VISION_DIRECT || cmd == VISION_END {
+                            this.read_direct = true;
+                        }
+                        if !content.is_empty() {
+                            this.plain = content;
+                            this.pos = 0;
+                            continue;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let mut rb = tokio::io::ReadBuf::new(&mut tmp);
+            match std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(()) => {}
+            }
+            let n = rb.filled().len();
+            if n == 0 {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            this.in_buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for VisionStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if this.write_direct {
+            return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        let chunk = buf.len().min(u16::MAX as usize);
+        let is_tls_appdata = chunk >= 5 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03;
+        let cmd = if is_tls_appdata {
+            this.write_direct = true;
+            VISION_DIRECT
+        } else {
+            VISION_CONTINUE
+        };
+        let mut frame = Vec::with_capacity(16 + 5 + chunk);
+        if !this.write_uuid_sent {
+            frame.extend_from_slice(&this.uuid);
+            this.write_uuid_sent = true;
+        }
+        frame.push(cmd);
+        frame.extend_from_slice(&(chunk as u16).to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&buf[..chunk]);
+        match std::pin::Pin::new(&mut this.inner).poll_write(cx, &frame) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Ready(Ok(_)) => std::task::Poll::Ready(Ok(chunk)),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+const MUX_STATUS_NEW: u8 = 0x01;
+const MUX_STATUS_KEEP: u8 = 0x02;
+const MUX_OPT_DATA: u8 = 0x01;
+const MUX_NET_UDP: u8 = 0x02;
+
+pub fn encode_xudp_frame(
+    session_id: u16,
+    is_new: bool,
+    target: &SocksAddr,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut meta = Vec::with_capacity(32);
+    meta.extend_from_slice(&session_id.to_be_bytes());
+    meta.push(if is_new {
+        MUX_STATUS_NEW
+    } else {
+        MUX_STATUS_KEEP
+    });
+    meta.push(MUX_OPT_DATA);
+    if is_new {
+        meta.push(MUX_NET_UDP);
+        meta.extend_from_slice(&target.port().to_be_bytes());
+        let addr = crate::shadow::encode_target(target);
+        meta.extend_from_slice(&addr[..addr.len() - 2]);
+    }
+    let mut out = Vec::with_capacity(2 + meta.len() + 2 + payload.len());
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+struct VlessXudpSession {
+    stream: tokio::sync::Mutex<Box<dyn OutboundStream>>,
+    sessions: tokio::sync::Mutex<std::collections::HashMap<SocksAddr, u16>>,
+    id_to_target: tokio::sync::Mutex<std::collections::HashMap<u16, SocksAddr>>,
+    next_id: std::sync::atomic::AtomicU16,
+}
+
+impl VlessXudpSession {
+    fn new(stream: Box<dyn OutboundStream>) -> Self {
+        Self {
+            stream: tokio::sync::Mutex::new(stream),
+            sessions: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            id_to_target: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            next_id: std::sync::atomic::AtomicU16::new(1),
+        }
+    }
+}
+
+#[async_trait]
+impl anovex_route::outbound::OutboundUdp for VlessXudpSession {
+    async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
+        let (sid, is_new) = {
+            let mut map = self.sessions.lock().await;
+            if let Some(&id) = map.get(target) {
+                (id, false)
+            } else {
+                let id = self
+                    .next_id
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                map.insert(target.clone(), id);
+                self.id_to_target.lock().await.insert(id, target.clone());
+                (id, true)
+            }
+        };
+        let frame = encode_xudp_frame(sid, is_new, target, data);
+        let mut s = self.stream.lock().await;
+        s.write_all(&frame).await.map_err(OutboundError::Io)?;
+        s.flush().await.map_err(OutboundError::Io)?;
+        Ok(())
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let mut s = self.stream.lock().await;
+        let mut len_buf = [0u8; 2];
+        s.read_exact(&mut len_buf)
+            .await
+            .map_err(OutboundError::Io)?;
+        let meta_len = u16::from_be_bytes(len_buf) as usize;
+        let mut meta = vec![0u8; meta_len];
+        s.read_exact(&mut meta).await.map_err(OutboundError::Io)?;
+        if meta.len() < 4 {
+            return Err(OutboundError::Invalid("xudp short metadata".into()));
+        }
+        let sid = u16::from_be_bytes([meta[0], meta[1]]);
+        let opt = meta[3];
+        let payload = if opt & MUX_OPT_DATA != 0 {
+            let mut plen_buf = [0u8; 2];
+            s.read_exact(&mut plen_buf)
+                .await
+                .map_err(OutboundError::Io)?;
+            let plen = u16::from_be_bytes(plen_buf) as usize;
+            let mut p = vec![0u8; plen];
+            s.read_exact(&mut p).await.map_err(OutboundError::Io)?;
+            p
+        } else {
+            Vec::new()
+        };
+        let target = self
+            .id_to_target
+            .lock()
+            .await
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| SocksAddr::unspecified_v4(0));
+        let take = buf.len().min(payload.len());
+        buf[..take].copy_from_slice(&payload[..take]);
+        Ok((take, target))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,8 +937,11 @@ mod tests {
     }
 
     #[test]
-    fn vision_flow_is_rejected_explicitly() {
-        assert!(is_version_flow(Some("xtls-rprx-vision")).is_err());
-        assert!(is_version_flow(None).is_ok());
+    fn vision_flow_and_xudp_frame_encode() {
+        assert_eq!(is_version_flow(Some("xtls-rprx-vision")), Ok(true));
+        assert_eq!(is_version_flow(None), Ok(false));
+        let target = SocksAddr::Domain("dns.google".into(), 53);
+        let frame = encode_xudp_frame(1, true, &target, b"query");
+        assert!(frame.len() > 10);
     }
 }

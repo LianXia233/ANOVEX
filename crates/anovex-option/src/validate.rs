@@ -17,7 +17,14 @@ use crate::transport::{
 };
 use crate::ConfigError;
 
-const SS_METHODS: &[&str] = &["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"];
+const SS_METHODS: &[&str] = &[
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
 
 pub const STRATEGIES: &[&str] = &["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"];
 
@@ -614,11 +621,14 @@ impl Config {
                             "shadowsocks requires a non-empty password",
                         ));
                     }
-                    if o.plugin.is_some() {
-                        return Err(ConfigError::unsupported(
-                            format!("outbounds[{}]", outbound.tag),
-                            "shadowsocks SIP003 plugins are not implemented",
-                        ));
+                    if let Some(plugin) = o.plugin.as_deref() {
+                        let lower = plugin.trim().to_ascii_lowercase();
+                        if !lower.contains("v2ray") && !lower.contains("obfs") {
+                            return Err(ConfigError::unsupported(
+                                format!("outbounds[{}].plugin", outbound.tag),
+                                format!("shadowsocks SIP003 plugin `{plugin}` is not supported (v2ray-plugin / obfs-local)"),
+                            ));
+                        }
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
@@ -801,7 +811,7 @@ impl Config {
                 OutboundKind::Vless(o) => {
                     require_server(&o.server, &outbound.tag)?;
                     validate_uuid(&o.uuid, &outbound.tag)?;
-                    validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    validate_tls_with_reality(o.tls.as_ref(), &outbound.tag, true)?;
                     validate_transport_ws(o.transport.as_ref(), &outbound.tag)?;
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                     if o.flow
@@ -816,10 +826,13 @@ impl Config {
                             ),
                         ));
                     }
-                    if o.flow.as_deref() == Some("xtls-rprx-vision") {
+                    if o.packet_encoding
+                        .as_deref()
+                        .is_some_and(|p| !p.is_empty() && p != "xudp")
+                    {
                         return Err(ConfigError::unsupported(
-                            format!("outbounds[{}]", outbound.tag),
-                            "vless XTLS Vision flow requires uTLS/reality support which is not implemented",
+                            format!("outbounds[{}].packet_encoding", outbound.tag),
+                            "vless packet_encoding only supports `xudp`",
                         ));
                     }
                 }
@@ -974,9 +987,15 @@ impl Config {
                     }
                 }
             }
-            reject_ignored_fields(
-                &outbound.raw,
-                &format!("outbounds[{}]", outbound.tag),
+            let ignored_list: &[&str] = if matches!(&outbound.kind, OutboundKind::Vless(_)) {
+                &[
+                    "domain_strategy",
+                    "bind_interface",
+                    "udp_over_tcp",
+                    "global_padding",
+                    "authenticated_length",
+                ]
+            } else {
                 &[
                     "domain_strategy",
                     "packet_encoding",
@@ -984,7 +1003,12 @@ impl Config {
                     "udp_over_tcp",
                     "global_padding",
                     "authenticated_length",
-                ],
+                ]
+            };
+            reject_ignored_fields(
+                &outbound.raw,
+                &format!("outbounds[{}]", outbound.tag),
+                ignored_list,
             )?;
             if let Some(network) = outbound.raw.get("network").and_then(|v| v.as_str()) {
                 if network != "tcp" && !network.is_empty() {
@@ -1606,21 +1630,55 @@ fn validate_group(
 }
 
 fn validate_tls(tls: Option<&OutboundTlsOptions>, tag: &str) -> Result<(), ConfigError> {
+    validate_tls_with_reality(tls, tag, false)
+}
+
+fn validate_tls_with_reality(
+    tls: Option<&OutboundTlsOptions>,
+    tag: &str,
+    allow_reality_utls: bool,
+) -> Result<(), ConfigError> {
     let Some(tls) = tls else { return Ok(()) };
     if let Some(utls) = &tls.utls {
         if utls.enabled {
-            return Err(ConfigError::unsupported(
-                format!("outbounds[{tag}].tls.utls"),
-                "uTLS fingerprint impersonation is not implemented",
-            ));
+            if !allow_reality_utls {
+                return Err(ConfigError::unsupported(
+                    format!("outbounds[{tag}].tls.utls"),
+                    "uTLS fingerprint impersonation is not implemented",
+                ));
+            }
+            if let Some(fp) = utls.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                if !matches!(
+                    fp.trim().to_ascii_lowercase().as_str(),
+                    "chrome" | "chromium" | "firefox" | "safari"
+                ) {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{tag}].tls.utls.fingerprint"),
+                        format!("unsupported uTLS fingerprint `{fp}` (chrome/firefox/safari)"),
+                    ));
+                }
+            }
         }
     }
     if let Some(reality) = &tls.reality {
         if reality.enabled {
-            return Err(ConfigError::unsupported(
-                format!("outbounds[{tag}].tls.reality"),
-                "REALITY transport is not implemented",
-            ));
+            if !allow_reality_utls {
+                return Err(ConfigError::unsupported(
+                    format!("outbounds[{tag}].tls.reality"),
+                    "REALITY transport is not implemented",
+                ));
+            }
+            if reality
+                .public_key
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                return Err(ConfigError::invalid(
+                    format!("outbounds[{tag}].tls.reality.public_key"),
+                    "REALITY requires `public_key`",
+                ));
+            }
         }
     }
     if let Some(ech) = &tls.ech {

@@ -789,13 +789,14 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
     }
 
     let security = query.get("security").map(|s| s.to_ascii_lowercase());
+    let is_reality = security.as_deref() == Some("reality");
     let insecure = parse_bool(query.get("allowInsecure").or_else(|| query.get("insecure")));
     let sni = query
         .get("sni")
         .or_else(|| query.get("peer"))
         .or_else(|| query.get("servername"))
         .cloned();
-    if kind != "vless" || security.as_deref() == Some("tls") || sni.is_some() {
+    if kind != "vless" || security.as_deref() == Some("tls") || is_reality || sni.is_some() {
         let mut tls = Table::new();
         tls.insert("enabled".into(), tbool(true));
         tls.insert(
@@ -813,6 +814,34 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
                         .collect(),
                 ),
             );
+        }
+        if kind == "vless" {
+            if let Some(fp) = query
+                .get("fp")
+                .or_else(|| query.get("fingerprint"))
+                .filter(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "chrome" | "firefox" | "safari"
+                    )
+                })
+            {
+                let mut utls = Table::new();
+                utls.insert("enabled".into(), tbool(true));
+                utls.insert("fingerprint".into(), tstr(fp.to_ascii_lowercase()));
+                tls.insert("utls".into(), Toml::Table(utls));
+            }
+            if is_reality {
+                if let Some(pbk) = query.get("pbk").filter(|s| !s.is_empty()) {
+                    let mut reality = Table::new();
+                    reality.insert("enabled".into(), tbool(true));
+                    reality.insert("public_key".into(), tstr(pbk.clone()));
+                    if let Some(sid) = query.get("sid").filter(|s| !s.is_empty()) {
+                        reality.insert("short_id".into(), tstr(sid.clone()));
+                    }
+                    tls.insert("reality".into(), Toml::Table(reality));
+                }
+            }
         }
         ob.insert("tls".into(), Toml::Table(tls));
     }

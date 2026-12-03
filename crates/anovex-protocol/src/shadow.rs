@@ -184,8 +184,8 @@ enum Stage {
 }
 
 /// Decodes the Shadowsocks frame stream from a TCP half.
-pub struct FrameReader {
-    inner: OwnedReadHalf,
+pub struct FrameReader<R = OwnedReadHalf> {
+    inner: R,
     key: SsKey,
     subkey: Option<Vec<u8>>,
     nonce: [u8; 12],
@@ -197,8 +197,8 @@ pub struct FrameReader {
     eof: bool,
 }
 
-impl FrameReader {
-    fn new(inner: OwnedReadHalf, key: SsKey) -> Self {
+impl<R> FrameReader<R> {
+    fn new(inner: R, key: SsKey) -> Self {
         let need = key.method().key_len();
         Self {
             inner,
@@ -258,7 +258,7 @@ impl FrameReader {
     }
 }
 
-impl AsyncRead for FrameReader {
+impl<R: AsyncRead + Unpin> AsyncRead for FrameReader<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -302,16 +302,16 @@ impl AsyncRead for FrameReader {
 }
 
 /// Encodes the Shadowsocks frame stream onto a TCP half.
-pub struct FrameWriter {
-    inner: OwnedWriteHalf,
+pub struct FrameWriter<W = OwnedWriteHalf> {
+    inner: W,
     key: SsKey,
     subkey: Option<Vec<u8>>,
     nonce: [u8; 12],
     out: Vec<u8>,
 }
 
-impl FrameWriter {
-    fn new(inner: OwnedWriteHalf, key: SsKey) -> Self {
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    fn new(inner: W, key: SsKey) -> Self {
         Self {
             inner,
             key,
@@ -364,7 +364,7 @@ impl FrameWriter {
     }
 }
 
-impl AsyncWrite for FrameWriter {
+impl<W: AsyncWrite + Unpin> AsyncWrite for FrameWriter<W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -405,9 +405,9 @@ impl AsyncWrite for FrameWriter {
 }
 
 /// A Shadowsocks-wrapped duplex TCP stream (client or server side).
-pub struct SsStream {
-    reader: FrameReader,
-    writer: FrameWriter,
+pub struct SsStream<R = OwnedReadHalf, W = OwnedWriteHalf> {
+    reader: FrameReader<R>,
+    writer: FrameWriter<W>,
 }
 
 impl SsStream {
@@ -440,7 +440,24 @@ impl SsStream {
     }
 }
 
-impl AsyncRead for SsStream {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> SsStream<R, W> {
+    pub async fn connect_split(
+        read_half: R,
+        write_half: W,
+        key: SsKey,
+        target: &SocksAddr,
+    ) -> io::Result<Self> {
+        let mut this = Self {
+            reader: FrameReader::new(read_half, key.clone()),
+            writer: FrameWriter::new(write_half, key),
+        };
+        AsyncWriteExt::write_all(&mut this, &encode_target(target)).await?;
+        AsyncWriteExt::flush(&mut this).await?;
+        Ok(this)
+    }
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncRead for SsStream<R, W> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -450,7 +467,7 @@ impl AsyncRead for SsStream {
     }
 }
 
-impl AsyncWrite for SsStream {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncWrite for SsStream<R, W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -664,6 +681,7 @@ pub struct ShadowsocksOutbound {
     key: Arc<SsKey>,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
+    plugin: Option<crate::sip003::Sip003Plugin>,
 }
 
 impl ShadowsocksOutbound {
@@ -679,6 +697,7 @@ impl ShadowsocksOutbound {
             key: Arc::new(SsKey::new(password, method)),
             dialer: DirectDialer::new("ss-out", Duration::from_secs(10)),
             timeout: Duration::from_secs(10),
+            plugin: None,
         }
     }
 
@@ -687,6 +706,11 @@ impl ShadowsocksOutbound {
         if let Some(resolver) = resolver {
             self.dialer = DirectDialer::new_with_resolver("ss-out", self.timeout, resolver);
         }
+        self
+    }
+
+    pub fn with_plugin(mut self, plugin: Option<crate::sip003::Sip003Plugin>) -> Self {
+        self.plugin = plugin;
         self
     }
 }
@@ -720,6 +744,17 @@ impl Outbound for ShadowsocksOutbound {
                 ))
             }
         };
+        if let Some(plugin) = &self.plugin {
+            let wrapped = plugin
+                .wrap(Box::new(stream), &self.server.host_string())
+                .await?;
+            let (read_half, write_half) = tokio::io::split(wrapped);
+            let ss =
+                SsStream::connect_split(read_half, write_half, (*self.key).clone(), &socks_target)
+                    .await
+                    .map_err(OutboundError::Io)?;
+            return Ok(Box::new(ss));
+        }
         let stream = SsStream::connect(stream, (*self.key).clone(), &socks_target)
             .await
             .map_err(OutboundError::Io)?;

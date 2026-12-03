@@ -1,5 +1,17 @@
 # Development Session Log
 
+## 2026-12-04 WebUI 全量接线合并 + 协议全特性增强 + 文档同步
+- **WebUI 与安全加固（PR #2 合并 + `75b0bc9`）**：
+  - 修复 Codex Review 遗留项：备份目录路径遍历隔离（`resolve_backup_path` + `ProfileStore::is_safe_id`）、`/proxy` 透明代理状态如实上报、`dns.enable = false` 彻底移除 DNS 配置段、刷新启用中订阅后自动触发 `--supervise` 重启、后台订阅自动更新调度器（`spawn_profile_scheduler`）。
+  - 消除硬编码与虚假统计：`status_snapshot` `stats.dns` 接入真实审计计数、`tunStack`/`proxyMode` 动态读取、`local_ip()` `OnceLock` 缓存、`fetch_subscription` 解析 `Subscription-Userinfo`（已用/总流量/剩余天数）与 8 MiB 分块流式读取；WebUI 设置页新增「允许不安全连接（`allowInsecure`）」全局开关；`socks`/`http` 明文入站补充 15s 握手读取超时。
+- **协议栈全特性补齐（`41d4be1`、`c285b94` 及本轮）**：
+  - Shadowsocks：修复 `SsStream::accept` 0-RTT 首包粘包截断；新增 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` TCP + UDP）与原生 **SIP003** 插件（`v2ray-plugin` WebSocket/TLS、`obfs-local` HTTP/TLS）。
+  - VLESS / REALITY / uTLS：支持 `vless.tls.reality`（Xray 兼容 `session_id` AES-128-GCM 封装与 Ed25519 临时证书 HMAC-SHA512 验证）、`tls.utls`（`chrome` / `firefox` / `safari` 指纹）、`flow = "xtls-rprx-vision"`、`packet_encoding = "xudp"`（`CMD_MUX = 0x02`）。
+  - VMess：入站与出站新增 `chacha20-poly1305` 与 `none`/`zero`。
+  - QUIC 系：Hysteria2 新增端口跳跃（`server_ports` + `hop_interval` + `?mport=`）；TUIC v5 新增 `zero_rtt_handshake` 与 `udp_over_stream`。
+  - 路由：`UrlTestGroup` 支持真实穿透隧道 HTTP 测速（解决 `TD-010`）。
+- **验证**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`anovex-protocol`（85 单测 + 5 TUN E2E）、`anovex-api`（8 项）、`anovex-route`（5 项）、`anovex-runtime` `clash_api_e2e`（3 项）+ `clash_system_e2e`（2 项）全绿。
+
 ## 2026-12-03 Mihomo 配置转换/订阅导入 + WebUI 固定高位端口 + 三平台编译
 - 需求：全量检查仓库；吸收 MetaCubeX/mihomo（Clash.Meta）优点并支持其配置转换与导入；复查 sing-box 对齐遗漏；Linux/Android/Windows 全平台兼容；内置 WebUI 全面接线并指定高位端口；确保内核可编译、功能与 WebUI 正常。
 - 实现：

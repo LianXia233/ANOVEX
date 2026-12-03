@@ -32,13 +32,13 @@
 - **路由与匹配引擎（`anovex-match`、`anovex-route`）**
   - 域名（exact / suffix / keyword / regex）、IP CIDR、端口、网络、入站、Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
   - 规则集支持 `inline` / `local` / `remote`（JSON source 与 sing-box 二进制 **SRS**）及 legacy `geoip.dat` / `geosite.dat`。
-  - 代理组支持 `selector` / `urltest` / `loadbalance` / `fallback`。
+  - 代理组支持 `selector` / `urltest`（支持真实穿透隧道 HTTP 测速）/ `loadbalance` / `fallback`。
 - **异步探针与自愈引擎（`anovex-probe`、`anovex-recovery`）**
   - 原生异步网络测试引擎：DNS / TCP / TLS / HTTP / ICMP 分阶段耗时、HTTP 下载/上传吞吐测量、并发限流、优先级队列、单飞合并与 P50/P95/丢包/抖动统计。
   - Recovery Engine：失败分类、指数/线性/固定退避、熔断与冷却、`SwitchOutbound` / `SwitchDnsServer` / `RestartDnsServer` / `ResetConnectionPool` / `FlushDnsCache` / `ReloadConfig` 真实执行与验证。
 - **控制面 API 与内置 WebUI（`anovex-api`）**
   - REST API（`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`，Bearer 鉴权）。
-  - **Clash 兼容 API + 内置 ANOVEX WebUI**：`[experimental.clash_api]` 启用，默认监听 **127.0.0.1:9090**（高位端口，无需 root），浏览器打开 `http://127.0.0.1:9090/anovex/`；支持 `/anovex/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换等。
+  - **Clash 兼容 API + 内置 ANOVEX WebUI**：`[experimental.clash_api]` 启用，默认监听 **127.0.0.1:9090**（高位端口，无需 root），浏览器打开 `http://127.0.0.1:9090/anovex/`；支持 `/anovex/api/*`、`/ws` 实时快照、连接级字节观测与强关、`/auth/refresh` 密钥轮换、订阅导入/定时自动更新与 `Subscription-Userinfo` 流量解析、配置备份恢复、`allowInsecure` 全局开关与 `--supervise` 自动重启。
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **配置迁移（`anovex convert` / `anovex import`）**
@@ -59,21 +59,21 @@
 | **SOCKS5** | ✅ | ✅ | TCP + UDP Associate |
 | **HTTP / Mixed** | ✅ | ✅ | HTTP CONNECT / absolute-form；Mixed 首字节分流 |
 | **Direct / Block** | ✅（direct） | ✅ | 固定目标转发 / 规则拒绝 |
-| **Shadowsocks** | ✅ | ✅ | AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`），TCP + UDP |
+| **Shadowsocks** | ✅ | ✅ | 经典 AEAD（`aes-128/256-gcm`、`chacha20-ietf-poly1305`）+ **SS-2022**（`2022-blake3-*`）+ **SIP003**（`v2ray-plugin` / `obfs-local`），TCP + UDP |
 | **Trojan** | ✅ | ✅ | TLS + SHA-224，TCP + UoT + 多传输层 |
-| **VLESS** | ✅ | ✅ | TLS + UUID，TCP + UoT + 多传输层（`xtls-rprx-vision` 显式不支持） |
-| **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm`，`alter_id=0`），TCP + UDP |
+| **VLESS** | ✅ | ✅ | TLS + UUID，支持 **`xtls-rprx-vision`**、**XUDP（`CMD_MUX`）**、**`tls.reality`（Xray 互通）+ `tls.utls`** 与多传输层 |
+| **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`），TCP + UDP |
 | **Naive** | ✅ | ✅ | HTTP/2 CONNECT over TLS + Basic 鉴权 |
 | **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证 + 多流会话 |
-| **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram |
-| **TUIC v5** | ✅ | ✅ | QUIC + TLS exporter 认证 + TCP + native/UoT 双模式 UDP |
+| **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram + **端口跳跃（`server_ports` / `hop_interval`）** |
+| **TUIC v5** | ✅ | ✅ | QUIC + TLS exporter 认证 + TCP + native/UoT/`udp_over_stream` + **`zero_rtt_handshake`（0-RTT）** |
 | **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层；入站为 `PLANNED` |
 | **SSH** | ⏳ | ✅ | 出站支持 `direct-tcpip`（密码/私钥/host key 固定）；入站为 `PLANNED` |
 | **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 线格式 + ChaCha20-Poly1305 |
 | **Cloudflare WARP** | — | ✅ | 设备注册/密钥轮换 + 端点候选 + 复用 WireGuard 数据面；WebUI 可生成配置 |
 | **Tor** | — | ✅ | SOCKS5 → Tor SocksPort + `.onion` 域名透传 |
 | **TUN** | ✅ | — | `tun2socks` userspace 栈（IPv4/IPv6 TCP + UDP）；非 Linux 返回 `Unsupported` |
-| **REALITY / uTLS** | — | ✅ | 3 套指纹 + TLS1.3；认证 tag 为自定义 HMAC（非 Xray 原生封口） |
+| **REALITY / uTLS** | — | ✅ | `chrome` / `firefox` / `safari` 3 套指纹 + TLS 1.3；支持 Xray 临时证书 HMAC 验证（`vless.tls.reality`） |
 
 ### Cloudflare WARP
 
