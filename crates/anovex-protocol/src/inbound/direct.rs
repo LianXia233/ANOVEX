@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use super::{open_tcp, Inbound, InboundContext, InboundError};
+use super::{open_tcp_sniffed, Inbound, InboundContext, InboundError};
 
 pub struct DirectInbound {
     tag: String,
@@ -71,7 +71,7 @@ impl Inbound for DirectInbound {
                         tokio::spawn(async move {
                             ctx.counters.connection_opened();
                             let dest = me.destination();
-                            match open_tcp(&ctx, &dest, peer, "tcp").await {
+                            match open_tcp_sniffed(&ctx, &dest, peer, "tcp", &mut stream).await {
                                 Ok(mut remote) => {
                                     if let Err(e) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await {
                                         tracing::debug!(tag = %me.tag, %peer, error = %e, "direct relay ended");

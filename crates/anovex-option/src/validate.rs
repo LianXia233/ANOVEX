@@ -513,8 +513,6 @@ impl Config {
                 &inbound.raw,
                 &format!("inbounds[{}]", inbound.tag),
                 &[
-                    "sniff",
-                    "sniff_override_destination",
                     "domain_strategy",
                     "tcp_fast_open",
                     "tcp_multi_path",
@@ -2122,13 +2120,64 @@ final = "direct"
 tag = "mixed-in"
 type = "mixed"
 listen_port = 2080
-sniff = true
+domain_strategy = "prefer_ipv4"
 
 [[outbounds]]
 tag = "direct"
 type = "direct"
 "#;
-        assert_eq!(unsupported_context(toml), "inbounds[mixed-in].sniff");
+        assert_eq!(
+            unsupported_context(toml),
+            "inbounds[mixed-in].domain_strategy"
+        );
+    }
+
+    #[test]
+    fn sniff_fields_are_accepted_and_enabled_by_default() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen_port = 2080
+sniff = true
+sniff_override_destination = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let config = Config::parse_str(toml).expect("sniff fields must be accepted");
+        let InboundKind::Mixed(opts) = &config.inbounds[0].kind else {
+            panic!("expected mixed inbound");
+        };
+        assert!(opts.sniff);
+        assert!(opts.sniff_override_destination);
+    }
+
+    #[test]
+    fn sniff_defaults_to_true() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen_port = 1080
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let config = Config::parse_str(toml).expect("valid config");
+        let InboundKind::Socks(opts) = &config.inbounds[0].kind else {
+            panic!("expected socks inbound");
+        };
+        assert!(opts.sniff, "sniff must be enabled by default");
+        assert!(!opts.sniff_override_destination);
     }
 
     #[test]

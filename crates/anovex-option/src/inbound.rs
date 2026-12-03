@@ -7,6 +7,10 @@ use crate::duration::DurationValue;
 use crate::tls::InboundTlsOptions;
 use crate::ConfigError;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone)]
 pub struct Inbound {
     pub tag: String,
@@ -44,6 +48,12 @@ pub struct TransparentInboundOptions {
     pub listen_port: Option<u16>,
     #[serde(default)]
     pub udp_timeout: Option<DurationValue>,
+    /// Sniff TLS SNI / HTTP Host from the first bytes (enabled by default for real-IP DNS).
+    #[serde(default = "default_true")]
+    pub sniff: bool,
+    /// Dial the sniffed domain instead of the recovered real IP.
+    #[serde(default)]
+    pub sniff_override_destination: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -233,7 +243,7 @@ pub struct SocksInboundOptions {
     pub users: Vec<AuthUser>,
     #[serde(default)]
     pub detour: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sniff: bool,
     #[serde(default)]
     pub sniff_override_destination: bool,
@@ -258,7 +268,7 @@ pub struct HttpInboundOptions {
     pub tls: Option<InboundTlsOptions>,
     #[serde(default)]
     pub detour: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sniff: bool,
     #[serde(default)]
     pub sniff_override_destination: bool,
@@ -285,7 +295,7 @@ pub struct MixedInboundOptions {
     pub tls: Option<InboundTlsOptions>,
     #[serde(default)]
     pub detour: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sniff: bool,
     #[serde(default)]
     pub sniff_override_destination: bool,
@@ -310,7 +320,7 @@ pub struct DirectInboundOptions {
     pub tcp_fast_open: bool,
     #[serde(default)]
     pub udp_timeout: Option<DurationValue>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sniff: bool,
     #[serde(default)]
     pub sniff_override_destination: bool,
@@ -341,6 +351,7 @@ pub struct TunInboundOptions {
     pub endpoint_independent_nat: bool,
     #[serde(default)]
     pub udp_timeout: Option<DurationValue>,
+    // TUN's userspace stack does not peek application bytes yet; sniff stays opt-in-rejected.
     #[serde(default)]
     pub sniff: bool,
     #[serde(default)]

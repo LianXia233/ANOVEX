@@ -146,9 +146,12 @@ impl Runtime {
             }));
         }
 
-        for inbound in &built.inbounds {
+        for (idx, inbound) in built.inbounds.iter().enumerate() {
             let mut scoped = built.inbound_context.clone();
             scoped.tag = inbound.tag().to_string();
+            if let Some(sniff) = built.inbound_sniff.get(idx) {
+                scoped.sniff = *sniff;
+            }
             inbound
                 .clone()
                 .start(Arc::new(scoped), shutdown.clone())

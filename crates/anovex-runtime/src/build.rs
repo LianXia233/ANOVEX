@@ -167,6 +167,8 @@ pub struct Built {
     pub router: Arc<Router>,
     pub inbounds: Vec<Arc<dyn Inbound>>,
     pub inbound_context: InboundContext,
+    /// Per-inbound sniff policy, index-aligned with `inbounds`.
+    pub inbound_sniff: Vec<anovex_protocol::inbound::sniff::SniffConfig>,
     pub inbound_tags: Vec<String>,
     pub outbound_tags: Vec<String>,
     pub counters: Arc<Counters>,
@@ -292,11 +294,19 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         auth_users: Vec::new(),
         process_lookup,
         connections: connections.clone(),
+        sniff: anovex_protocol::inbound::sniff::SniffConfig::default(),
     };
 
     let mut inbounds: Vec<Arc<dyn Inbound>> = Vec::new();
+    let mut inbound_sniff: Vec<anovex_protocol::inbound::sniff::SniffConfig> = Vec::new();
     let mut inbound_tags = Vec::new();
     for inbound in &config.inbounds {
+        inbound_sniff.push(sniff_config_for(&inbound.kind).unwrap_or(
+            anovex_protocol::inbound::sniff::SniffConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        ));
         let object: Arc<dyn Inbound> = match &inbound.kind {
             InboundKind::Socks(opts) => Arc::new(SocksInbound::new(
                 inbound.tag.clone(),
@@ -652,6 +662,27 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         connections,
         urltest_refresh,
         prewarm,
+        inbound_sniff,
+    })
+}
+
+/// Per-inbound sniff policy for inbounds whose data plane peeks application bytes.
+/// Other inbound types return `None` (their decrypted targets already carry a domain).
+fn sniff_config_for(kind: &InboundKind) -> Option<anovex_protocol::inbound::sniff::SniffConfig> {
+    let (enabled, override_destination) = match kind {
+        InboundKind::Socks(o) => (o.sniff, o.sniff_override_destination),
+        InboundKind::Http(o) => (o.sniff, o.sniff_override_destination),
+        InboundKind::Mixed(o) => (o.sniff, o.sniff_override_destination),
+        InboundKind::Direct(o) => (o.sniff, o.sniff_override_destination),
+        InboundKind::Redirect(o) | InboundKind::Tproxy(o) => {
+            (o.sniff, o.sniff_override_destination)
+        }
+        _ => return None,
+    };
+    Some(anovex_protocol::inbound::sniff::SniffConfig {
+        enabled,
+        override_destination,
+        ..Default::default()
     })
 }
 

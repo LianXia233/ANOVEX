@@ -15,7 +15,14 @@
 | 规则集 binary(SRS) | rule/rule_set/binary format | anovex-match/srs.rs | IMPLEMENTED | TESTED（真 SRS 字节 + 路由 e2e） | 完整 | sing-box SRS：magic+zlib+varbin；domain succinct trie/IPSet/port/string items。sing-box 权威源码（`constant/rule.go`）仅定义 source/binary，无 MRS 格式（早期文档误记已撤销） |
 | mihomo/Clash YAML 转换 | MetaCubeX/mihomo | anovex-option/mihomo.rs + CLI `convert --format mihomo` | IMPLEMENTED | TESTED（单测：ss/vmess/vless/trojan/hysteria2/tuic、分组、规则、DNS、fake-ip、TUN、merge key；e2e：YAML→TOML→运行→隧道打通） | 监听端口、代理、分组、DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/MATCH 规则、nameserver/proxy-server-nameserver/nameserver-policy/fake-ip、TUN 基础字段；ssr/snell/hysteria v1/REALITY-over-VLESS/rule-providers/logical rules 明确告警跳过 |
 | 订阅导入 | 自研 | CLI `anovex import <url\|file>` | IMPLEMENTED | TESTED（转换 + 生成配置校验；base64 订阅自动解码） | 支持 http(s) 订阅与本地文件；输出前强制 `Config::validate`，不写无效配置 |
-| 配置字段诚实边界 | sing-box option 全字段 | anovex-option/validate.rs `reject_ignored_fields` | IMPLEMENTED | TESTED（单测覆盖未知/未实现字段拒绝） | `domain_strategy`/`packet_encoding`/`bind_interface`/`udp_over_tcp`/入站 `sniff`/`tcp_fast_open`/`route.auto_detect_interface`/`default_interface`/`default_mark`/TUN `auto_route` 等已解析但未实现的字段在校验期显式报错，不静默忽略 |
+| 配置字段诚实边界 | sing-box option 全字段 | anovex-option/validate.rs `reject_ignored_fields` | IMPLEMENTED | TESTED（单测覆盖未知/未实现字段拒绝） | `domain_strategy`/`packet_encoding`/`bind_interface`/`udp_over_tcp`/`tcp_fast_open`/`route.auto_detect_interface`/`default_interface`/`default_mark`/TUN `auto_route` 等已解析但未实现的字段在校验期显式报错，不静默忽略；入站 `sniff`/`sniff_override_destination` 已实现并接受（TUN 数据面除外，仍显式拒绝） |
+| 入站 sniff（TLS SNI / HTTP Host） | option/inbound sniff | anovex-protocol/inbound/sniff.rs + open_tcp_sniffed | IMPLEMENTED | TESTED（9 单测 + 2 runtime e2e：real-IP 目标 + SNI → domain_suffix 规则命中；sniff=false 对照） | 明文/透明入站（socks/mixed/direct/redirect/tproxy）默认开启 sniff；peek 首包解析 TLS ClientHello SNI 与 HTTP Host/CONNECT，恢复的域名用于路由匹配；默认仍拨原 real-IP（`sniff_override_destination=true` 时拨 sniff 域名）；未收到应用数据时 30ms 快速回退，不影响握手后发数据的代理客户端；TUN userspace 栈暂不 peek（显式不支持） |
+
+## DNS 默认策略
+
+| 项 | 参考 | 实现 | 状态 | 测试 | 边界 |
+|---|---|---|---|---|---|
+| 默认 real-IP DNS（非 fake-ip） | sing-box/mihomo redir-host | anovex-dns/engine.rs + router.rs | IMPLEMENTED | TESTED（DNS 引擎对齐 e2e；mihomo 转换默认不产生 fakeip server） | 未配置 `type = "fakeip"` server 时 DNS 始终返回真实上游 A/AAAA；fake-ip 仅显式配置 `[[dns.servers]] type="fakeip"` 或 mihomo `enhanced-mode: fake-ip` 时启用；默认配合入站 sniff 恢复域名做域名规则匹配 |
 
 ## DNS
 

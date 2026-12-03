@@ -21,7 +21,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use super::{open_tcp, open_udp_session, Inbound, InboundContext, InboundError};
+use super::{open_tcp_sniffed, open_udp_session, Inbound, InboundContext, InboundError};
 
 /// Which transparent mechanism the listener implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,7 +421,7 @@ async fn relay_tcp(
     }
     let target = SocksAddr::new_ip(dest.ip(), dest.port());
     ctx.counters.connection_opened();
-    let result = match open_tcp(&ctx, &target, peer, "tcp").await {
+    let result = match open_tcp_sniffed(&ctx, &target, peer, "tcp", &mut stream).await {
         Ok(mut remote) => tokio::io::copy_bidirectional(&mut stream, &mut remote)
             .await
             .map(|_| ())

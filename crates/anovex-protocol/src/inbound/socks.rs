@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
-use super::{open_tcp, peer_of, secure_eq, Inbound, InboundContext, InboundError};
+use super::{open_tcp_sniffed, peer_of, secure_eq, Inbound, InboundContext, InboundError};
 
 const MAX_UDP_PACKET: usize = 64 * 1024;
 
@@ -154,7 +154,7 @@ pub(crate) async fn handle(
 
     match cmd {
         0x01 => {
-            let remote = match open_tcp(ctx, &target, peer, "tcp").await {
+            let remote = match open_tcp_sniffed(ctx, &target, peer, "tcp", &mut stream).await {
                 Ok(stream) => stream,
                 Err(e) => {
                     let rep = match e {

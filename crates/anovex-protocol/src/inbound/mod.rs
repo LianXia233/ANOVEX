@@ -4,6 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sniff::SniffConfig;
+
 use anovex_common::addr::SocksAddr;
 use anovex_common::connection::ConnectionTracker;
 use anovex_common::stats::Counters;
@@ -23,6 +25,7 @@ pub mod hysteria2;
 pub mod mixed;
 pub mod naive;
 pub mod shadow;
+pub mod sniff;
 pub mod socks;
 pub mod transparent;
 pub mod trojan;
@@ -46,6 +49,8 @@ pub struct InboundContext {
     pub process_lookup: Option<Arc<ProcessLookup>>,
     /// Shared connection-level observability registry used by the Clash-compatible API.
     pub connections: Arc<ConnectionTracker>,
+    /// Per-inbound application sniffing policy (TLS SNI / HTTP Host). Enabled by default.
+    pub sniff: SniffConfig,
 }
 
 impl InboundContext {
@@ -112,9 +117,52 @@ pub async fn open_tcp(
     source: SocketAddr,
     network: &str,
 ) -> Result<Box<dyn anovex_route::outbound::OutboundStream>, InboundError> {
+    open_tcp_inner(ctx, target, source, network, None).await
+}
+
+/// Opens a TCP stream after sniffing the client's first bytes for a hostname.
+///
+/// With real-IP DNS the inbound target is an IP, so domain rules cannot match. We peek the
+/// client's first application bytes (TLS ClientHello SNI / HTTP Host) and use the recovered
+/// domain for route matching. By default the connection still goes to the original IP
+/// (real-IP DNS avoids re-resolution and pollution); set `override_destination` to dial the
+/// sniffed domain through anovex DNS instead.
+pub async fn open_tcp_sniffed(
+    ctx: &InboundContext,
+    target: &SocksAddr,
+    source: SocketAddr,
+    network: &str,
+    client: &mut TcpStream,
+) -> Result<Box<dyn anovex_route::outbound::OutboundStream>, InboundError> {
+    let sniff = ctx.sniff;
+    let mut route_target = target.clone();
+    if sniff.enabled {
+        if let Some(result) = sniff::sniff_stream(client, sniff.timeout).await {
+            tracing::debug!(inbound = %ctx.tag, domain = %result.domain, protocol = ?result.protocol, "sniffed hostname");
+            let domain = result.domain;
+            if sniff.override_destination {
+                route_target = SocksAddr::new_domain(domain.clone(), target.port());
+            }
+            // Route using the sniffed domain while keeping the real IP as the dial target.
+            return open_tcp_inner(ctx, &route_target, source, network, Some(&domain)).await;
+        }
+    }
+    open_tcp_inner(ctx, target, source, network, None).await
+}
+
+/// Core TCP opener. `sniffed_domain`, when present, is used for route matching in addition to
+/// the target's own domain; the dial target is always `target`.
+async fn open_tcp_inner(
+    ctx: &InboundContext,
+    target: &SocksAddr,
+    source: SocketAddr,
+    network: &str,
+    sniffed_domain: Option<&str>,
+) -> Result<Box<dyn anovex_route::outbound::OutboundStream>, InboundError> {
     let process = ctx.process_for(source);
+    let route_domain = sniffed_domain.or_else(|| target.domain());
     let route_ctx = RouteContext {
-        domain: target.domain(),
+        domain: route_domain,
         dest: target.as_socket_addr(),
         source: Some(source),
         inbound: Some(&ctx.tag),
@@ -136,7 +184,7 @@ pub async fn open_tcp(
         domain: target.domain().map(|d| d.to_string()),
         port: target.port(),
     };
-    tracing::debug!(inbound = %ctx.tag, target = %ob_target.display(), outbound = outbound.tag(), "routing tcp");
+    tracing::debug!(inbound = %ctx.tag, target = %ob_target.display(), route_domain = ?route_domain, outbound = outbound.tag(), "routing tcp");
     let stream = outbound.connect(&ob_target).await?;
     // Wrap the data plane so the control API can observe bytes/lifetime and force-close.
     let meta = anovex_common::connection::ConnectionMeta {
@@ -145,7 +193,7 @@ pub async fn open_tcp(
         network: network.to_string(),
         source: Some(source),
         destination: target.as_socket_addr(),
-        host: target.domain().map(|d| d.to_string()).unwrap_or_default(),
+        host: route_domain.map(|d| d.to_string()).unwrap_or_default(),
         outbound: outbound.tag().to_string(),
         chain: vec![outbound.tag().to_string()],
         rule: String::new(),
