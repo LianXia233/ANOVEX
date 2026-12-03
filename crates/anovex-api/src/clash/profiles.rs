@@ -4,6 +4,7 @@
 //! durable, rest-of-the-core-independent registry. Applying a profile merges its outbounds and
 //! route into the *current* configuration, keeping the user's inbounds, DNS and API settings.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -508,6 +509,21 @@ fn parse_share_links(text: &str) -> Result<Vec<Table>, String> {
             out.push(table);
         }
     }
+    // Share links often omit or repeat names; duplicate TOML outbound tags would fail
+    // validation, so make every tag unique while preserving the first occurrence.
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for table in &mut out {
+        let base = table
+            .get("tag")
+            .and_then(|t| t.as_str())
+            .unwrap_or("node")
+            .to_string();
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            table.insert("tag".into(), tstr(format!("{base} ({count})")));
+        }
+    }
     Ok(out)
 }
 
@@ -746,8 +762,11 @@ fn parse_uri(line: &str, kind: &str) -> Option<Table> {
 }
 
 fn parse_ss(line: &str) -> Option<Table> {
-    let raw = line.strip_prefix("ss://")?;
-    let raw = raw.split('#').next().unwrap_or(raw);
+    let (raw, fragment) = match line.split_once('#') {
+        Some((raw, fragment)) => (raw, fragment),
+        None => (line, ""),
+    };
+    let raw = raw.strip_prefix("ss://")?;
     let (method, password, host, port) = if let Some((cred, netloc)) = raw.rsplit_once('@') {
         let decoded = decode_base64_text(cred).unwrap_or_else(|| percent_decode(cred));
         let (method, password) = decoded.split_once(':')?;
@@ -760,8 +779,13 @@ fn parse_ss(line: &str) -> Option<Table> {
         let (host, port) = split_host_port(netloc)?;
         (method.to_string(), password.to_string(), host, port)
     };
+    let tag = if fragment.is_empty() {
+        "ss".to_string()
+    } else {
+        percent_decode(fragment)
+    };
     let mut ob = Table::new();
-    ob.insert("tag".into(), tstr("ss"));
+    ob.insert("tag".into(), tstr(tag));
     ob.insert("type".into(), tstr("shadowsocks"));
     ob.insert("server".into(), tstr(host));
     ob.insert("server_port".into(), tint(port));
@@ -839,4 +863,35 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ss_links_get_unique_tags() {
+        let cred = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:pw");
+        let text = format!(
+            "ss://{cred}@127.0.0.1:1080#HK-01\nss://{cred}@127.0.0.1:1081\nss://{cred}@127.0.0.1:1082\n"
+        );
+        let converted = convert_subscription(&text).expect("ss subscription converts");
+        assert!(
+            converted.toml.contains("tag = \"HK-01\""),
+            "{}",
+            converted.toml
+        );
+        assert_eq!(converted.nodes, 3);
+        // Two links had no fragment: the fallback tag must be de-duplicated.
+        assert!(
+            converted.toml.contains("tag = \"ss\""),
+            "{}",
+            converted.toml
+        );
+        assert!(
+            converted.toml.contains("tag = \"ss (2)\""),
+            "{}",
+            converted.toml
+        );
+    }
 }

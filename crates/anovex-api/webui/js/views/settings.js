@@ -494,10 +494,19 @@
         }
       };
       ctx.api.saveConfig(patch)
-        .then(function () {
+        .then(function (reply) {
           ctx.state.config = patch;
           pendingSwitch = {};
-          ui.toast('设置已保存(重启后依然生效)', 'ok');
+          const warnings = (reply && reply.warnings) || [];
+          if (warnings.length) {
+            ui.toast('设置已保存,但以下项被忽略: ' + warnings.join('；'));
+          } else if (reply && reply.restarting) {
+            ui.toast('设置已保存,内核正在重启…', 'ok');
+          } else if (reply && reply.restartRequired) {
+            ui.toast('设置已保存,需重启内核后生效', 'ok');
+          } else {
+            ui.toast('设置已保存', 'ok');
+          }
           return ctx.refreshStatus().catch(function () {});
         })
         .catch(function (error) {

@@ -181,7 +181,16 @@
           button.disabled = true;
           api.applyProfile(button.getAttribute('data-apply'))
             .then(settle)
-            .then(function () { ui.toast('配置已启用,内核已加载', 'ok'); return ctx.reloadProfiles(); })
+            .then(function (reply) {
+              if (reply && reply.restartRequired) {
+                ui.toast('配置已写入,但内核未以 --supervise 运行,需重启内核后生效', 'error');
+              } else if (reply && reply.restarting) {
+                ui.toast('配置已应用,内核正在重启…', 'ok');
+              } else {
+                ui.toast('配置已启用,内核已加载', 'ok');
+              }
+              return ctx.reloadProfiles();
+            })
             .catch(function (error) { ui.toast('启用失败: ' + error.message, 'error'); button.disabled = false; });
         });
       });
