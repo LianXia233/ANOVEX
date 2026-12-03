@@ -1,6 +1,6 @@
 //! Small in-memory task registry for operations the WebUI waits on (e.g. probe.batch).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
@@ -37,6 +37,7 @@ impl Task {
 
 pub struct TaskRegistry {
     tasks: RwLock<HashMap<String, Task>>,
+    cancelled: RwLock<HashSet<String>>,
     next: AtomicU64,
 }
 
@@ -44,6 +45,7 @@ impl Default for TaskRegistry {
     fn default() -> Self {
         Self {
             tasks: RwLock::new(HashMap::new()),
+            cancelled: RwLock::new(HashSet::new()),
             next: AtomicU64::new(1),
         }
     }
@@ -80,6 +82,9 @@ impl TaskRegistry {
     }
 
     pub fn finish(&self, id: &str, result: Value) {
+        if self.is_cancelled(id) {
+            return;
+        }
         if let Some(task) = self.tasks.write().get_mut(id) {
             task.state = "done".into();
             task.progress = 100;
@@ -94,6 +99,17 @@ impl TaskRegistry {
             task.error = Some(error.into());
             task.updated = unix_now();
         }
+    }
+
+    /// Marks a task cancelled so its worker stops issuing work and cannot flip the state back
+    /// to `done` afterwards.
+    pub fn cancel(&self, id: &str) {
+        self.cancelled.write().insert(id.to_string());
+        self.fail(id, "已取消");
+    }
+
+    pub fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled.read().contains(id)
     }
 
     pub fn get(&self, id: &str) -> Option<Task> {

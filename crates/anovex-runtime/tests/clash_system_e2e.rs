@@ -226,6 +226,48 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         .unwrap();
     assert_eq!(bad_mode.status(), reqwest::StatusCode::BAD_REQUEST);
 
+    // Transparent-proxy actions must never stop the core itself.
+    let proxy_stop = old
+        .post(format!("{base}/anovex/api/proxy/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_stop.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    let still_running: Value = old
+        .get(format!("{base}/anovex/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still_running["running"], json!(true));
+
+    // Unsupported settings changes are rejected instead of silently ignored.
+    let unsupported_tun = old
+        .put(format!("{base}/anovex/api/config"))
+        .json(&json!({"tun": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsupported_tun.status(), reqwest::StatusCode::BAD_REQUEST);
+    let same_tun = old
+        .put(format!("{base}/anovex/api/config"))
+        .json(&json!({"tun": false, "ipv6": true, "quic": "proxy", "ipv6Mode": "proxy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_tun.status(), reqwest::StatusCode::OK);
+
+    // The ACL editor has no enforcement path yet: saving must fail, not fake success.
+    let acl_save = old
+        .put(format!("{base}/anovex/api/proxy/acl"))
+        .json(&json!({"acl": {"ips": ["203.0.113.9"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acl_save.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+
     // Profiles: import-local creates a durable profile, raw read and delete work.
     let yaml = "mixed-port: 7890\nproxies:\n  - name: local-ss\n    type: ss\n    server: 127.0.0.1\n    port: 1080\n    cipher: aes-128-gcm\n    password: pw\n";
     let saved = old

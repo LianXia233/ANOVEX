@@ -456,17 +456,21 @@ async fn proxy_mode(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    if !matches!(body.mode.as_str(), "off" | "redirect" | "tproxy" | "tun") {
-        return bad(format!("未知透明代理模式 `{}`", body.mode));
+    match body.mode.as_str() {
+        // Nothing is installed by this core, so "off" is already true.
+        "off" => Json(json!({"ok": true, "mode": "off", "applied": true})).into_response(),
+        "redirect" | "tproxy" | "tun" => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "supported": false,
+                "mode": body.mode,
+                "error": "透明代理需要宿主机安装 nftables/TPROXY 或 TUN 设备，ANOVEX 内核不修改系统网络",
+            })),
+        )
+            .into_response(),
+        other => bad(format!("未知透明代理模式 `{other}`")),
     }
-    // Netfilter/TUN ownership belongs to the host; report acceptance but no runtime rewire.
-    Json(json!({
-        "ok": true,
-        "mode": body.mode,
-        "applied": false,
-        "note": "透明代理需要宿主机配置 nftables/TPROXY 或 TUN，ANOVEX 内核不自行修改系统网络",
-    }))
-    .into_response()
 }
 
 async fn proxy_action(
@@ -478,16 +482,18 @@ async fn proxy_action(
         return deny();
     }
     match action.as_str() {
-        "start" => Json(json!({"ok": true, "running": true})).into_response(),
-        "stop" => {
-            let shutdown = s.shutdown.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                shutdown.cancel();
-            });
-            Json(json!({"ok": true, "stopping": true})).into_response()
-        }
-        "restart" => restart_response(&s, json!({"ok": true})),
+        // Transparent takeover is host-owned: never touch the runtime shutdown token here.
+        // (Only /service/{stop,restart} manage the core process itself.)
+        "start" | "stop" | "restart" => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "supported": false,
+                "action": action,
+                "error": "透明代理接管需要宿主机配置 nftables/TPROXY 或 TUN；内核不会因此启动或停止",
+            })),
+        )
+            .into_response(),
         other => bad(format!("未知操作 `{other}`")),
     }
 }
@@ -557,57 +563,28 @@ async fn acl_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Respon
             "bypassPorts": [],
             "localTakeover": super::has_tun(&s),
         },
-        "applies": super::has_tun(&s),
-        "note": "ANOVEX 的 ACL 作用于当前内核连接；透明代理未启用时规则仅在启用后生效",
+        "applies": false,
+        "supported": false,
+        "read_only": true,
+        "note": "ANOVEX 内核目前只在建立连接时做路由匹配，没有按客户端 IP/MAC 的准入执行器；本页仅展示只读状态",
         "rules": rules,
     }))
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
-struct AclBody {
-    #[serde(default)]
-    acl: Option<Value>,
-    #[serde(default)]
-    ips: Option<Vec<String>>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    local_takeover: Option<bool>,
-}
-
-async fn acl_put(
-    State(s): State<Arc<ClashState>>,
-    headers: HeaderMap,
-    Json(body): Json<AclBody>,
-) -> Response {
+async fn acl_put(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let acl = body.acl.unwrap_or_else(|| json!({}));
-    let ips = acl
-        .get("ips")
-        .and_then(|v| v.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .or(body.ips)
-        .unwrap_or_default();
-    let mut rules = s.system.acl.write();
-    let _ = (&body.mode, body.local_takeover);
-    rules.retain(|rule| !(rule.action == "reject" && rule.matcher == "ip"));
-    for (idx, ip) in ips.into_iter().enumerate() {
-        rules.push(super::system::AclRule {
-            id: format!("acl-ui-{idx}"),
-            action: "reject".into(),
-            matcher: "ip".into(),
-            value: ip,
-        });
-    }
-    let applies = super::has_tun(&s);
-    Json(json!({"ok": true, "reapplied": applies})).into_response()
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "supported": false,
+            "error": "按客户端 IP/MAC 的准入策略尚未在路由层执行；为避免静默忽略，保存已被拒绝",
+        })),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -810,18 +787,173 @@ pub(crate) fn write_config_text(state: &ClashState, text: &str) -> Result<PathBu
 
 /// Applies the WebUI's partial config patch onto the live TOML document.
 pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Value, String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mode_only =
+        patch.get("mode").is_some() && patch.as_object().map(|obj| obj.len() == 1).unwrap_or(false);
     if let Some(mode) = patch.get("mode").and_then(|v| v.as_str()) {
-        if patch.as_object().map(|obj| obj.len() == 1).unwrap_or(false) {
-            apply_mode(state, mode)?;
+        apply_mode(state, mode)?;
+        if mode_only {
             return Ok(json!({"ok": true, "mode": mode, "restartRequired": false}));
         }
     }
+
+    // Values the core cannot enact must not be silently acknowledged. Accept them only when
+    // the request merely restates the current state (the Settings form always submits them).
+    let current_flags: [(&str, bool); 3] = [
+        ("tun", super::has_tun(state)),
+        ("ipv6", true),
+        ("systemProxy", false),
+    ];
+    for (key, current) in current_flags {
+        if let Some(value) = patch.get(key) {
+            let requested = value
+                .as_bool()
+                .or_else(|| match value.as_str() {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(current);
+            if requested != current {
+                return Err(format!(
+                    "`{key}` 需要宿主网络权限或对应内核能力，ANOVEX 无法修改；请先用手工配置启用"
+                ));
+            }
+        }
+    }
+    if let Some(value) = patch.get("ipv6Mode").and_then(|v| v.as_str()) {
+        if value != "proxy" {
+            return Err(format!(
+                "`ipv6Mode={value}` 不受支持；ANOVEX 固定按 proxy 处理 IPv6 出站"
+            ));
+        }
+    }
+    if let Some(value) = patch.get("quic").and_then(|v| v.as_str()) {
+        if value != "proxy" {
+            return Err(format!(
+                "`quic={value}` 不受支持；ANOVEX 没有独立的 QUIC 拦截器"
+            ));
+        }
+    }
+    if let Some(value) = patch.get("tunStack").and_then(|v| v.as_str()) {
+        if value != "mixed" && value != "gvisor" {
+            return Err(format!(
+                "`tunStack={value}` 不受支持；ANOVEX 的 TUN 使用内置 userspace 栈"
+            ));
+        }
+    }
+
+    let dns_patch = patch.get("dns").and_then(|v| v.as_object());
+    if let Some(dns) = dns_patch {
+        if dns
+            .get("enhanced-mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|mode| mode != "redir-host")
+        {
+            warnings.push("DNS enhanced-mode 仅支持 redir-host，fake-ip 未应用".into());
+        }
+        for key in [
+            "fake-ip-range",
+            "fake-ip-filter",
+            "fallback",
+            "fallback-filter",
+            "default-nameserver",
+        ] {
+            let meaningful = dns
+                .get(key)
+                .map(|v| match v {
+                    Value::Array(items) => !items.is_empty(),
+                    Value::String(s) => !s.is_empty() && key != "fake-ip-range",
+                    Value::Bool(b) => *b,
+                    Value::Object(o) => !o.is_empty(),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if meaningful {
+                warnings.push(format!("DNS 字段 `{key}` 无法映射到 ANOVEX 配置，已忽略"));
+            }
+        }
+    }
+
+    // Compare against the live state first: a no-op save must not require a config path
+    // (tests/embedded callers) and must not trigger a restart.
+    let ui_dns_now = super::ui_dns(state);
+    let mut changed = false;
+    if let Some(level) = patch.get("logLevel").and_then(|v| v.as_str()) {
+        if level != super::log_level(state) {
+            changed = true;
+        }
+    }
+    if let Some(port) = patch.get("mixedPort").and_then(|v| v.as_u64()) {
+        if Some(port as u16) != state.mixed_port {
+            changed = true;
+        }
+    }
+    if let Some(allow) = patch.get("allowLan").and_then(|v| v.as_bool()) {
+        if allow != super::allow_lan(state) {
+            changed = true;
+        }
+    }
+    if let Some(dns) = dns_patch {
+        if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
+            let wanted: Vec<String> = names
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect();
+            let current: Vec<String> = ui_dns_now
+                .get("nameserver")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if wanted != current {
+                changed = true;
+            }
+        }
+        if let Some(psn) = dns
+            .get("proxy-server-nameserver")
+            .and_then(|v| v.as_array())
+        {
+            let wanted: Vec<String> = psn
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect();
+            let current: Vec<String> = ui_dns_now
+                .get("proxy-server-nameserver")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if wanted != current {
+                changed = true;
+            }
+        }
+        if dns.get("enable").and_then(|v| v.as_bool()) == Some(false)
+            && ui_dns_now.get("enable").and_then(|v| v.as_bool()) == Some(true)
+        {
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(json!({
+            "ok": true,
+            "restartRequired": false,
+            "warnings": warnings,
+        }));
+    }
+
     let text = state_config_text(state)?;
     let mut table: toml::Table = toml::from_str(&text).map_err(|e| format!("配置解析失败: {e}"))?;
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(mode) = patch.get("mode").and_then(|v| v.as_str()) {
-        apply_mode(state, mode)?;
-    }
     if let Some(level) = patch.get("logLevel").and_then(|v| v.as_str()) {
         let log = table
             .entry("log")
@@ -856,7 +988,7 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
             }
         }
     }
-    if let Some(dns) = patch.get("dns").and_then(|v| v.as_object()) {
+    if let Some(dns) = dns_patch {
         let dns_table = table
             .entry("dns")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -892,26 +1024,6 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
             if dns.get("enable").and_then(|v| v.as_bool()) == Some(false) {
                 dns_table.remove("listen_port");
             }
-            for key in [
-                "fake-ip-range",
-                "fake-ip-filter",
-                "fallback",
-                "ipv6",
-                "fallback-filter",
-            ] {
-                if dns.contains_key(key) {
-                    warnings.push(format!(
-                        "DNS 字段 `{key}` 无法映射到 ANOVEX 类型化配置，已忽略"
-                    ));
-                }
-            }
-        }
-    }
-    for key in ["tun", "tunStack", "ipv6", "ipv6Mode", "quic", "systemProxy"] {
-        if patch.get(key).is_some() {
-            warnings.push(format!(
-                "`{key}` 需要宿主网络权限或不属于 ANOVEX 配置，已忽略"
-            ));
         }
     }
     let merged = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
@@ -977,22 +1089,35 @@ async fn probe_batch(
     let response_id = task.id.clone();
     let total = members.len();
     let state = s.clone();
-    let concurrency = body.concurrency.unwrap_or(8).max(1);
+    let concurrency = body.concurrency.unwrap_or(8).clamp(1, 64);
     tokio::spawn(async move {
-        let mut delays = Vec::new();
+        use futures::StreamExt;
+        let mut completed = 0usize;
         let mut success = 0usize;
-        for (idx, member) in members.iter().enumerate() {
-            let value = delay_for_node(&state, member).await.unwrap_or(0);
+        let mut delays = Vec::new();
+        let probes = members.into_iter().map(|member| {
+            let state = state.clone();
+            async move {
+                let value = delay_for_node(&state, &member).await.unwrap_or(0);
+                (member, value)
+            }
+        });
+        let mut stream = futures::stream::iter(probes).buffer_unordered(concurrency);
+        while let Some((_member, value)) = stream.next().await {
+            if state.tasks.is_cancelled(&task_id) {
+                return;
+            }
+            completed += 1;
             if value > 0 {
                 success += 1;
                 delays.push(value);
             }
-            if idx % concurrency == 0 {
-                state
-                    .tasks
-                    .set_progress(&task_id, (((idx + 1) * 100) / total) as u8);
-                tokio::task::yield_now().await;
-            }
+            state
+                .tasks
+                .set_progress(&task_id, ((completed * 100) / total) as u8);
+        }
+        if state.tasks.is_cancelled(&task_id) {
+            return;
         }
         delays.sort_unstable();
         let pick = |p: f64| -> u64 {
@@ -1028,7 +1153,7 @@ async fn probe_cancel(
         return deny();
     }
     if let Some(task_id) = body.get("taskId").and_then(|v| v.as_str()) {
-        s.tasks.fail(task_id, "已取消");
+        s.tasks.cancel(task_id);
     }
     Json(json!({"ok": true})).into_response()
 }
