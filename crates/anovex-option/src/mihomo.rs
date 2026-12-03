@@ -525,6 +525,23 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
             );
             apply_transport(&mut table, proxy, warnings, name);
         }
+        "anytls" => {
+            // AnyTls is fully implemented in the core (option → protocol → runtime); the
+            // mihomo converter simply lacked this arm. Map the standard fields like trojan.
+            if map_str(proxy, "client-fingerprint").is_some() {
+                warnings.push(format!(
+                    "proxy `{name}`: client-fingerprint (uTLS) is not exposed per outbound; ignored"
+                ));
+            }
+            table.insert("type".into(), tstr("anytls"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+        }
         "trojan" => {
             table.insert("type".into(), tstr("trojan"));
             table.insert("server".into(), tstr(server));
@@ -2021,5 +2038,50 @@ rules:
         assert_eq!(sub_rules.len(), 2);
         assert!(sub_rules[1].is_logical());
         assert!(sub_rules[1].invert);
+    }
+
+    #[test]
+    fn anytls_proxy_is_converted_not_skipped() {
+        // AnyTls is implemented in option/protocol/runtime; the converter must map it
+        // instead of dropping it with an "anytls is not implemented" warning.
+        let yaml = r#"
+proxies:
+  - name: at-node
+    type: anytls
+    server: at.example.test
+    port: 443
+    password: at-pass
+    tls: true
+    servername: at.example.test
+    client-fingerprint: chrome
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [at-node]
+rules:
+  - MATCH,PROXY
+"#;
+        let result = mihomo_to_toml(yaml).expect("anytls yaml must convert");
+        let omitted = result
+            .warnings
+            .iter()
+            .find(|w| w.contains("anytls") && w.contains("skipped"));
+        assert!(
+            omitted.is_none(),
+            "anytls must not be skipped: {:?}",
+            result.warnings
+        );
+        assert!(
+            result.toml.contains("type = \"anytls\""),
+            "converted TOML must carry an anytls outbound:\n{}",
+            result.toml
+        );
+        let config = Config::parse_str(&result.toml).expect("converted TOML must validate");
+        let at = config
+            .outbounds
+            .iter()
+            .find(|o| o.tag == "at-node")
+            .expect("anytls outbound present");
+        assert_eq!(at.outbound_type(), "anytls");
     }
 }

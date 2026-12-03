@@ -65,7 +65,9 @@ final = "direct"
     let ok = get(api_port, "/status", Some("topsecret")).await;
     assert!(ok.starts_with("HTTP/1.1 200"), "expected 200, got: {ok}");
     assert!(ok.contains("\"inbounds\":[\"socks-in\"]"), "body: {ok}");
-    assert!(ok.contains("\"dns_enabled\":false"), "body: {ok}");
+    // A config with no [dns] now receives the built-in mainstream public DNS (domestic +
+    // international), so the DNS engine is active out of the box.
+    assert!(ok.contains("\"dns_enabled\":true"), "body: {ok}");
 
     runtime.shutdown();
     runtime.wait().await;

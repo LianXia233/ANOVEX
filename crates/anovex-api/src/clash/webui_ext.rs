@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::process::Command as TokioCommand;
 
 use anovex_dns::tls_client::{client_config, server_name, TlsClientOptions};
 use anovex_probe::{ProbeRequest, Target};
@@ -454,6 +455,35 @@ struct ModeBody {
     mode: String,
 }
 
+/// Applies a transparent-proxy mode through the configured host hook. The core itself never
+/// touches netfilter/routing; `transparent_hook` is an operator-provided executable invoked as
+/// `HOOK <mode>`. This keeps WebUI mode switching real without hardcoding any system behavior.
+async fn apply_transparent_hook(s: &ClashState, mode: &str) -> Result<(), String> {
+    let hook = s.transparent_hook.as_ref().ok_or_else(|| {
+        "未配置 experimental.clash_api.transparent_hook，无法切换透明代理模式".to_string()
+    })?;
+    if hook.is_empty() {
+        return Err("transparent_hook 为空".to_string());
+    }
+    let output = TokioCommand::new(hook)
+        .arg(mode)
+        .output()
+        .await
+        .map_err(|e| format!("执行透明代理钩子 `{hook}` 失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "透明代理钩子 `{hook} {mode}` 返回 {}: {} {}",
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    *s.transparent_mode.write() = mode.to_string();
+    Ok(())
+}
+
 async fn proxy_mode(
     State(s): State<Arc<ClashState>>,
     headers: HeaderMap,
@@ -462,20 +492,33 @@ async fn proxy_mode(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    match body.mode.as_str() {
-        // Nothing is installed by this core, so "off" is already true.
-        "off" => Json(json!({"ok": true, "mode": "off", "applied": true})).into_response(),
-        "redirect" | "tproxy" | "tun" => (
+    let mode = body.mode.as_str();
+    if !matches!(mode, "off" | "redirect" | "tproxy" | "tun" | "both") {
+        return bad(format!("未知透明代理模式 `{mode}`"));
+    }
+    if s.transparent_hook.is_none() {
+        return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
                 "ok": false,
                 "supported": false,
-                "mode": body.mode,
-                "error": "透明代理需要宿主机安装 nftables/TPROXY 或 TUN 设备，ANOVEX 内核不修改系统网络",
+                "mode": mode,
+                "error": "透明代理需要宿主机钩子：请配置 experimental.clash_api.transparent_hook 指向代理规则脚本",
             })),
         )
+            .into_response();
+    }
+    match apply_transparent_hook(&s, mode).await {
+        Ok(()) => Json(json!({
+            "ok": true, "supported": true, "mode": mode,
+            "applied": true, "current": s.transparent_mode.read().clone(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "supported": true, "mode": mode, "error": e})),
+        )
             .into_response(),
-        other => bad(format!("未知透明代理模式 `{other}`")),
     }
 }
 
@@ -487,20 +530,40 @@ async fn proxy_action(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    match action.as_str() {
-        // Transparent takeover is host-owned: never touch the runtime shutdown token here.
-        // (Only /service/{stop,restart} manage the core process itself.)
-        "start" | "stop" | "restart" => (
+    // Map legacy start/stop/restart actions onto the transparent mode hook so the WebUI's
+    // existing controls work against the real host integration.
+    let current = s.transparent_mode.read().clone();
+    let fallback = if current == "off" {
+        "redirect".to_string()
+    } else {
+        current
+    };
+    let mode: &str = match action.as_str() {
+        "stop" => "off",
+        "start" | "restart" => &fallback,
+        other => return bad(format!("未知透明代理操作 `{other}`")),
+    };
+    if s.transparent_hook.is_none() {
+        return (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
-                "ok": false,
-                "supported": false,
-                "action": action,
-                "error": "透明代理接管需要宿主机配置 nftables/TPROXY 或 TUN；内核不会因此启动或停止",
+                "ok": false, "supported": false, "action": action,
+                "error": "透明代理需要宿主机钩子：请配置 experimental.clash_api.transparent_hook",
             })),
         )
+            .into_response();
+    }
+    match apply_transparent_hook(&s, mode).await {
+        Ok(()) => Json(json!({
+            "ok": true, "supported": true, "action": action,
+            "mode": mode, "current": s.transparent_mode.read().clone(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "supported": true, "action": action, "error": e})),
+        )
             .into_response(),
-        other => bad(format!("未知操作 `{other}`")),
     }
 }
 

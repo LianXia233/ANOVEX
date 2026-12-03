@@ -152,6 +152,11 @@ pub struct ClashState {
     pub ip_info: Arc<RwLock<Option<Value>>>,
     pub ip_refreshing: Arc<AtomicBool>,
     pub ip_sampled_at: Arc<AtomicU64>,
+    /// Host-side transparent-proxy hook path (from `experimental.clash_api.transparent_hook`).
+    /// None means this build has no host integration and mode-switch endpoints report so.
+    pub transparent_hook: Option<String>,
+    /// Currently applied transparent mode (`off` when none), set after a successful hook call.
+    pub transparent_mode: Arc<RwLock<String>>,
 }
 
 impl ClashState {
@@ -333,6 +338,50 @@ fn dns_addresses(entries: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Reports whether IPv6 is actually enabled in the running configuration. Honest fallback:
+/// when no explicit `ipv6` flag is present, infer it from the presence of IPv6 DNS servers or
+/// listeners rather than always claiming true.
+fn cfg_has_ipv6(cfg: &Value) -> bool {
+    if let Some(v) = cfg.get("ipv6").and_then(|v| v.as_bool()) {
+        return v;
+    }
+    let has_v6 = |s: &str| s.contains(':');
+    let dns_ipv6 = cfg
+        .get("dns")
+        .and_then(|d| d.get("servers"))
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter().any(|s| {
+                s.get("address")
+                    .or_else(|| s.get("server"))
+                    .and_then(|v| v.as_str())
+                    .map(has_v6)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    let listen_ipv6 = cfg
+        .get("dns")
+        .and_then(|d| d.get("listen"))
+        .and_then(|v| v.as_str())
+        .map(has_v6)
+        .unwrap_or(false);
+    dns_ipv6 || listen_ipv6
+}
+
+/// Collects every domain-shaped matcher from a DNS rule into `out`.
+fn push_rule_domains(rule: &Value, out: &mut Vec<String>) {
+    for key in ["domain", "domain_suffix", "domain_keyword", "domain_regex"] {
+        if let Some(values) = rule.get(key).and_then(|v| v.as_array()) {
+            for d in values.iter().filter_map(|v| v.as_str()) {
+                if !out.iter().any(|e| e == d) {
+                    out.push(d.to_string());
+                }
+            }
+        }
+    }
+}
+
 /// Maps the typed DNS options onto the object the WebUI settings page reads.
 pub(crate) fn ui_dns(state: &ClashState) -> Value {
     let cfg = config_json(state);
@@ -348,19 +397,95 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         .cloned()
         .unwrap_or_default();
     let listen_port = dns.get("listen_port").and_then(|v| v.as_u64());
+    // Derive fake-ip state from the real configured servers rather than hardcoding it.
+    let fakeip = servers.iter().find(|s| {
+        s.get("type").and_then(|v| v.as_str()) == Some("fakeip")
+            || s.as_str()
+                .map(|v| v.starts_with("fakeip://"))
+                .unwrap_or(false)
+    });
+    let fakeip_range = fakeip
+        .and_then(|s| s.get("inet4_range").or_else(|| s.get("inet6_range")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let enhanced_mode = if fakeip.is_some() {
+        "fake-ip"
+    } else {
+        "redir-host"
+    };
+    // Fallback / direct nameservers are real `dns.servers` entries carrying those roles.
+    let fallbacks: Vec<Value> = servers
+        .iter()
+        .filter(|s| {
+            s.get("tag")
+                .and_then(|v| v.as_str())
+                .map(|t| t.contains("fallback"))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    // Direct nameservers are real `dns.servers` entries tagged for direct resolution.
+    let directs: Vec<Value> = servers
+        .iter()
+        .filter(|s| {
+            s.get("tag")
+                .and_then(|v| v.as_str())
+                .map(|t| t.contains("direct"))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    // DNS rules are the single source of truth for nameserver-policy, fake-ip-filter and
+    // fallback-filter. A rule targeting a non-fakeip server is a fake-ip exclusion; rules
+    // carrying ipcidr/geosite/geoip feed the fallback-filter view.
+    let mut policy = serde_json::Map::new();
+    let mut fake_ip_filter: Vec<String> = Vec::new();
+    let mut filter_domain: Vec<String> = Vec::new();
+    let mut filter_ipcidr: Vec<String> = Vec::new();
+    let mut filter_geoip = false;
+    if let Some(rules) = dns.get("rules").and_then(|v| v.as_array()) {
+        for rule in rules {
+            let server = rule.get("server").and_then(|v| v.as_str()).unwrap_or("");
+            if server != "fakeip" && !server.is_empty() {
+                push_rule_domains(rule, &mut fake_ip_filter);
+            }
+            for key in ["domain", "domain_suffix", "domain_keyword", "domain_regex"] {
+                if let Some(values) = rule.get(key).and_then(|v| v.as_array()) {
+                    for d in values.iter().filter_map(|v| v.as_str()) {
+                        policy.insert(d.to_string(), json!([server]));
+                        filter_domain.push(d.to_string());
+                    }
+                }
+            }
+            if let Some(ipcidr) = rule.get("ipcidr").and_then(|v| v.as_array()) {
+                for cidr in ipcidr.iter().filter_map(|v| v.as_str()) {
+                    filter_ipcidr.push(cidr.to_string());
+                }
+            }
+            if rule.get("geoip").is_some() || rule.get("geosite").is_some() {
+                filter_geoip = true;
+            }
+        }
+    }
     json!({
         "enable": listen_port.is_some() || !servers.is_empty(),
-        "enhanced-mode": "redir-host",
+        "enhanced-mode": enhanced_mode,
         "nameserver": dns_addresses(&servers),
-        "default-nameserver": [],
-        "fake-ip-range": "",
-        "fake-ip-filter": [],
-        "fallback": [],
+        "default-nameserver": dns_addresses(&psn),
+        "fake-ip-range": fakeip_range,
+        "fake-ip-filter": fake_ip_filter,
+        "fallback": dns_addresses(&fallbacks),
         "proxy-server-nameserver": dns_addresses(&psn),
-        "direct-nameserver": [],
-        "ipv6": true,
-        "fallback-filter": {"geoip": false, "geoip-code": "", "ipcidr": [], "domain": []},
-        "nameserver-policy": {},
+        "direct-nameserver": dns_addresses(&directs),
+        "ipv6": cfg_has_ipv6(&cfg),
+        "fallback-filter": {
+            "geoip": filter_geoip,
+            "geoip-code": "",
+            "ipcidr": filter_ipcidr,
+            "domain": filter_domain
+        },
+        "nameserver-policy": policy,
         "listen": dns.get("listen").cloned().unwrap_or(json!("")),
         "listen_port": listen_port,
     })
@@ -527,18 +652,18 @@ fn status_snapshot(state: &ClashState) -> Value {
         "ipSampledAt": state.ip_sampled_at.load(Ordering::Relaxed),
         "localIp": local_ip(),
         "systemProxy": false,
-        "tun": has_tun(state),
+        "tun": has_tun(state) || state.transparent_mode.read().as_str() == "tun",
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
-        "ipv6": true,
+        "ipv6": cfg_has_ipv6(&config_json(state)),
         "logLevel": log_level(state),
         "coreType": "anovex",
         "coreVersion": VERSION,
-        "dnsMode": "redir-host",
+        "dnsMode": ui_dns(state).get("enhanced-mode").cloned().unwrap_or(json!("redir-host")),
         "tunStack": tun_stack(state),
-        "firewallBackend": "",
-        "proxyMode": mode,
-        "ipv6Mode": "proxy",
+        "firewallBackend": if state.transparent_hook.is_some() { "host-hook" } else { "none" },
+        "proxyMode": state.transparent_mode.read().clone(),
+        "ipv6Mode": if cfg_has_ipv6(&config_json(state)) { "proxy" } else { "off" },
         "quic": "proxy",
         "dns": ui_dns(state),
         "profile": active_profile(state),
@@ -1115,4 +1240,24 @@ async fn not_implemented(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cfg_has_ipv6;
+    use serde_json::json;
+
+    /// WebUI status must reflect the real config, not a hardcoded `ipv6: true`.
+    #[test]
+    fn cfg_has_ipv6_reflects_real_config() {
+        assert!(cfg_has_ipv6(&json!({"ipv6": true})));
+        assert!(!cfg_has_ipv6(&json!({"ipv6": false})));
+        // No explicit flag: infer from real IPv6 DNS server addresses.
+        assert!(cfg_has_ipv6(&json!({
+            "dns": {"servers": [{"address": "https://dns.google/dns-query"}]}
+        })));
+        assert!(!cfg_has_ipv6(&json!({
+            "dns": {"servers": [{"address": "223.5.5.5"}], "listen": "127.0.0.1"}
+        })));
+    }
 }

@@ -268,6 +268,8 @@ impl Runtime {
                     ip_info: Arc::new(parking_lot::RwLock::new(None)),
                     ip_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     ip_sampled_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    transparent_hook: clash_opts.transparent_hook.clone(),
+                    transparent_mode: Arc::new(parking_lot::RwLock::new("off".to_string())),
                 });
                 let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
                     BuildError::Config(format!("experimental.clash_api.listen: {e}"))

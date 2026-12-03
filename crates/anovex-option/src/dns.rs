@@ -61,6 +61,11 @@ pub struct DnsOptions {
     /// legacy system-resolver behaviour instead.
     #[serde(default = "default_true_dns")]
     pub proxy_server_nameserver_fallback: bool,
+    /// Built-in mainstream public DNS servers (domestic + international) injected into
+    /// `servers` when neither config nor subscription supplies any. Set `false` to run with
+    /// no built-in resolvers and rely entirely on configured upstreams.
+    #[serde(default = "default_true_dns")]
+    pub public_dns_fallback: bool,
     #[serde(default)]
     pub optimistic: Option<OptimisticOptions>,
     /// Periodic cache requery for hot domains (`[dns.prewarm]`, AtomDNS `requery` alignment).
@@ -108,6 +113,86 @@ pub fn default_proxy_server_nameserver() -> Vec<DnsServer> {
         .enumerate()
         .filter_map(|(idx, url)| proxy_server_nameserver_from_url(idx, url).ok())
         .collect()
+}
+
+/// Mainstream public DNS servers (domestic + international) used as the built-in default
+/// `dns.servers` when neither the config nor a subscription supplies any. IP-form DoH/DoT
+/// URLs are bootstrap-free, so general-purpose resolution works out of the box without
+/// depending on the system resolver. Domestic endpoints are listed first so the default
+/// upstream (first server) stays fast/resilient inside mainland China.
+///
+/// This is the GENERAL resolver pool, deliberately separate from
+/// [`DEFAULT_PROXY_SERVER_NAMESERVER`] which resolves only node domains (direct-only,
+/// scoped to the active profile).
+pub const DEFAULT_PUBLIC_DNS_SERVERS: &[(&str, &str)] = &[
+    ("public-cn-ali", "https://223.5.5.5/dns-query"),
+    ("public-cn-tencent", "https://120.53.53.53/dns-query"),
+    ("public-global-cloudflare", "https://1.1.1.1/dns-query"),
+    ("public-global-google", "https://8.8.8.8/dns-query"),
+    ("public-global-quad9", "https://9.9.9.9/dns-query"),
+];
+
+/// Builds the mainstream public DNS server list (domestic + international).
+pub fn default_public_dns_servers() -> Vec<DnsServer> {
+    DEFAULT_PUBLIC_DNS_SERVERS
+        .iter()
+        .map(|(tag, address)| DnsServer {
+            tag: (*tag).to_string(),
+            address: Some((*address).to_string()),
+            ..DnsServer::default()
+        })
+        .collect()
+}
+
+/// Injects the built-in public DNS servers into a config when `dns.servers` is empty and
+/// `dns.public_dns_fallback` is enabled. Both the typed options and the raw TOML table are
+/// updated so every consumer (DNS engine, WebUI `/dns/config`, config export) sees the same
+/// real values — no empty or hardcoded placeholders in the UI.
+pub fn ensure_default_public_dns(dns: &mut DnsOptions, raw: &mut Table) {
+    // Resolve the flag from the raw TOML: an explicit `public_dns_fallback = false` opts out,
+    // while an absent `[dns]` section (whose derived Default is false) still means "enabled"
+    // because serde's `default_true_dns` is the real config default.
+    let dns_section = raw.get("dns").and_then(|v| v.as_table());
+    let explicitly_off = match dns_section {
+        // A real [dns] section: trust the parsed typed flag (serde applied default_true_dns).
+        Some(_) => !dns.public_dns_fallback,
+        // No [dns] section at all: derived Default is false but that is NOT an explicit opt-out.
+        None => false,
+    };
+    if explicitly_off || !dns.servers.is_empty() {
+        return;
+    }
+    let servers = default_public_dns_servers();
+    dns.servers = servers.clone();
+
+    let Some(dns_table) = raw
+        .entry("dns")
+        .or_insert_with(|| toml::Value::Table(Table::new()))
+        .as_table_mut()
+    else {
+        return;
+    };
+    let entries: Vec<toml::Value> = servers
+        .iter()
+        .map(|s| {
+            let mut t = Table::new();
+            t.insert("tag".into(), toml::Value::String(s.tag.clone()));
+            t.insert(
+                "address".into(),
+                toml::Value::String(s.address.clone().unwrap_or_default()),
+            );
+            toml::Value::Table(t)
+        })
+        .collect();
+    // Replace only an empty/missing list; never clobber a user/subscription-provided one.
+    let empty = dns_table
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if empty {
+        dns_table.insert("servers".into(), toml::Value::Array(entries));
+    }
 }
 
 /// Parses one Mihomo-style nameserver URL into a typed DNS upstream. Only direct-capable
@@ -218,7 +303,7 @@ pub struct PrewarmOptions {
 
 /// A DNS upstream. `server_type` is either explicit (`type = "tls"`) or derived from the
 /// address scheme, matching the reference project's behaviour.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsServer {
     pub tag: String,
@@ -364,5 +449,100 @@ impl DnsServer {
             .map(|(_, r)| r)
             .unwrap_or(upstream);
         rest.find('/').map(|idx| rest[idx..].to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_public_dns_covers_domestic_and_international() {
+        let servers = default_public_dns_servers();
+        assert!(
+            servers.len() >= 4,
+            "default public DNS must include multiple providers"
+        );
+        assert!(
+            servers.iter().any(|s| s.tag.contains("-cn-")),
+            "must include a domestic endpoint"
+        );
+        assert!(
+            servers.iter().any(|s| s.tag.contains("-global-")),
+            "must include an international endpoint"
+        );
+        for s in &servers {
+            let upstream = s.upstream().unwrap_or_default();
+            assert!(
+                upstream.starts_with("https://") || upstream.starts_with("tls://"),
+                "default resolver `{upstream}` must use encrypted transport"
+            );
+            // IP-form URLs are bootstrap-free: no chicken-and-egg on a DNS hostname.
+            let host = s.upstream_host().unwrap_or_default();
+            assert!(
+                host.parse::<std::net::IpAddr>().is_ok(),
+                "default resolver host `{host}` must be an IP literal (bootstrap-free)"
+            );
+            assert_eq!(
+                s.resolve_type().unwrap(),
+                if upstream.starts_with("tls://") {
+                    "tls"
+                } else {
+                    "https"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_default_public_dns_injects_into_options_and_raw() {
+        // Real parsing uses serde `default_true_dns`; derive Default yields false, so opt in.
+        let mut dns = DnsOptions {
+            public_dns_fallback: true,
+            ..DnsOptions::default()
+        };
+        assert!(dns.servers.is_empty());
+        let mut raw = Table::new();
+        ensure_default_public_dns(&mut dns, &mut raw);
+        assert!(!dns.servers.is_empty());
+        let raw_servers = raw
+            .get("dns")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("servers"))
+            .and_then(|v| v.as_array())
+            .expect("raw dns.servers injected");
+        assert_eq!(raw_servers.len(), dns.servers.len());
+    }
+
+    #[test]
+    fn ensure_default_public_dns_respects_opt_out() {
+        let mut dns = DnsOptions {
+            public_dns_fallback: false,
+            ..DnsOptions::default()
+        };
+        // Real parsing of `[dns] public_dns_fallback = false` produces this raw shape.
+        let mut dns_table = Table::new();
+        dns_table.insert("public_dns_fallback".into(), toml::Value::Boolean(false));
+        let mut raw = Table::new();
+        raw.insert("dns".into(), toml::Value::Table(dns_table));
+        ensure_default_public_dns(&mut dns, &mut raw);
+        assert!(dns.servers.is_empty());
+        assert!(raw
+            .get("dns")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("servers"))
+            .is_none());
+    }
+
+    #[test]
+    fn ensure_default_public_dns_never_clobbers_configured_servers() {
+        let mut dns = DnsOptions::default();
+        dns.servers
+            .push(proxy_server_nameserver_from_url(0, "https://example.test/dns-query").unwrap());
+        let original = dns.servers.len();
+        let mut raw = Table::new();
+        ensure_default_public_dns(&mut dns, &mut raw);
+        assert_eq!(dns.servers.len(), original);
+        assert!(raw.get("dns").is_none());
     }
 }

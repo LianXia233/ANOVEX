@@ -142,6 +142,14 @@ pub struct ClashApiOptions {
     pub external_ui: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
+    /// Optional host-side hook invoked by the WebUI "transparent mode" controls.
+    ///
+    /// The core never edits netfilter/routing itself. When this path is set and executable,
+    /// `PUT /proxy/mode {mode}` invokes it as `HOOK <mode>` (mode = off|redirect|tproxy|tun|
+    /// both). The hook is responsible for installing/removing the host's nft rules and route
+    /// marks. When absent, transparent-mode endpoints report `supported:false` honestly.
+    #[serde(default)]
+    pub transparent_hook: Option<String>,
 }
 
 /// v2ray StatsService gRPC API options (`experimental.v2ray_api`).
@@ -397,7 +405,7 @@ impl Config {
             outbounds.push(Outbound::parse(table)?);
         }
 
-        let config = Config {
+        let mut config = Config {
             log: raw.log,
             dns: raw.dns,
             inbounds,
@@ -409,6 +417,10 @@ impl Config {
             raw: table,
             source_path: path,
         };
+        // Built-in mainstream public DNS (domestic + international) when the config and
+        // subscription both leave dns.servers empty. Inject into typed options AND raw TOML
+        // so the DNS engine, WebUI and config export all see identical real values.
+        crate::dns::ensure_default_public_dns(&mut config.dns, &mut config.raw);
         config.validate()?;
         Ok(config)
     }
@@ -548,5 +560,97 @@ fn set_path(table: &mut Table, segments: &[&str], value: Value) -> Result<(), St
             "cannot apply override into `{key}` because it is a {}",
             other.type_str()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::default_public_dns_servers;
+
+    #[test]
+    fn minimal_config_gets_default_public_dns_everywhere() {
+        // A config with no [dns] section at all must still resolve domains out of the box,
+        // and the injected servers must be visible in the raw table the WebUI reads.
+        let text = r#"
+[log]
+level = "info"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1"
+listen_port = 7890
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let cfg = Config::parse_str(text).unwrap();
+        let expected = default_public_dns_servers();
+        assert_eq!(cfg.dns.servers.len(), expected.len());
+        assert_eq!(cfg.dns.servers[0].tag, expected[0].tag);
+
+        // WebUI / export path: raw TOML carries the same real servers.
+        let raw_servers = cfg
+            .raw
+            .get("dns")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("servers"))
+            .and_then(|v| v.as_array())
+            .expect("raw dns.servers");
+        assert_eq!(raw_servers.len(), expected.len());
+        let raw_tags: Vec<&str> = raw_servers
+            .iter()
+            .filter_map(|v| v.as_table()?.get("tag")?.as_str())
+            .collect();
+        assert_eq!(raw_tags[0], expected[0].tag);
+        assert!(raw_tags.iter().any(|t| t.contains("-cn-")));
+        assert!(raw_tags.iter().any(|t| t.contains("-global-")));
+    }
+
+    #[test]
+    fn config_with_dns_servers_keeps_its_own_resolvers() {
+        let text = r#"
+[dns]
+final = "my-dns"
+
+[[dns.servers]]
+tag = "my-dns"
+address = "https://example.test/dns-query"
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1"
+listen_port = 7890
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let cfg = Config::parse_str(text).unwrap();
+        assert_eq!(cfg.dns.servers.len(), 1);
+        assert_eq!(cfg.dns.servers[0].tag, "my-dns");
+    }
+
+    #[test]
+    fn opt_out_keeps_dns_empty() {
+        let text = r#"
+[dns]
+public_dns_fallback = false
+
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen = "127.0.0.1"
+listen_port = 7890
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let cfg = Config::parse_str(text).unwrap();
+        assert!(cfg.dns.servers.is_empty());
     }
 }
