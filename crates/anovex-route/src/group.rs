@@ -19,6 +19,52 @@ use crate::outbound::{
 
 const MAX_CHAIN_DEPTH: usize = 8;
 
+fn parse_http_test_url(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse::<u16>().ok()?),
+        _ => (
+            authority.trim_matches(|c| c == '[' || c == ']').to_string(),
+            80,
+        ),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, path))
+}
+
+async fn probe_http_through_outbound(
+    outbound: &Arc<dyn Outbound>,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Option<f64> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = OutboundTarget::domain(host, port);
+    let req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ANOVEX\r\nConnection: close\r\n\r\n"
+    );
+    let start = std::time::Instant::now();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut stream = outbound.connect(&target).await.ok()?;
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).await.ok()?;
+        if n > 0 && buf[..n].starts_with(b"HTTP/") {
+            Some(start.elapsed().as_secs_f64() * 1000.0)
+        } else {
+            None
+        }
+    })
+    .await;
+    res.ok().flatten()
+}
+
 fn lookup(registry: &OutboundRegistry, tag: &str) -> Result<Arc<dyn Outbound>, OutboundError> {
     registry
         .read()
@@ -113,14 +159,16 @@ impl Outbound for SelectorGroup {
     }
 }
 
-/// Picks the member with the lowest latency, measured by the shared probe engine against the
-/// member's own endpoint. It does not tunnel the probe through the proxy yet (see DEBT).
+/// Picks the member with the lowest latency. When `test_url` is configured (`http://...`),
+/// probes each member *through its own outbound tunnel* (real end-to-end HTTP RTT); otherwise
+/// falls back to the shared probe engine against the member's endpoint.
 pub struct UrlTestGroup {
     tag: String,
     registry: OutboundRegistry,
     candidates: Vec<String>,
     probe: Arc<ProbeEngine>,
     targets: RwLock<HashMap<String, ProbeRequest>>,
+    test_url: Option<String>,
     current: RwLock<Option<String>>,
     tolerance_ms: f64,
 }
@@ -139,9 +187,15 @@ impl UrlTestGroup {
             candidates,
             probe,
             targets: RwLock::new(HashMap::new()),
+            test_url: None,
             current: RwLock::new(None),
             tolerance_ms,
         }
+    }
+
+    pub fn with_test_url(mut self, url: Option<String>) -> Self {
+        self.test_url = url;
+        self
     }
 
     pub fn set_target(&self, tag: impl Into<String>, request: ProbeRequest) {
@@ -155,30 +209,55 @@ impl UrlTestGroup {
     /// Probes every candidate concurrently and switches to the fastest one, unless the current
     /// member is within `tolerance_ms` of the best (avoids flapping).
     pub async fn refresh(&self) -> Option<String> {
-        let requests: Vec<(String, ProbeRequest)> = {
-            let targets = self.targets.read();
-            self.candidates
-                .iter()
-                .filter_map(|tag| targets.get(tag).map(|req| (tag.clone(), req.clone())))
-                .collect()
-        };
-        if requests.is_empty() {
-            return self.current();
-        }
-        let reports = self
-            .probe
-            .run_many(requests.iter().map(|(_, r)| r.clone()).collect())
-            .await;
-        let mut latencies: Vec<(String, f64)> = Vec::new();
-        for ((tag, _), result) in requests.iter().zip(reports.iter()) {
-            if let Ok(report) = result {
-                if report.success {
-                    if let Some(p50) = report.p50_ms {
-                        latencies.push((tag.clone(), p50));
+        let mut latencies: Vec<(String, f64)> = if let Some((host, port, path)) =
+            self.test_url.as_deref().and_then(parse_http_test_url)
+        {
+            let mut set = tokio::task::JoinSet::new();
+            for tag in &self.candidates {
+                if let Some(ob) = self.registry.read().get(tag).cloned() {
+                    let tag = tag.clone();
+                    let host = host.clone();
+                    let path = path.clone();
+                    set.spawn(async move {
+                        let ms = probe_http_through_outbound(&ob, &host, port, &path).await?;
+                        Some((tag, ms))
+                    });
+                }
+            }
+            let mut out = Vec::new();
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(item)) = res {
+                    out.push(item);
+                }
+            }
+            out
+        } else {
+            let requests: Vec<(String, ProbeRequest)> = {
+                let targets = self.targets.read();
+                self.candidates
+                    .iter()
+                    .filter_map(|tag| targets.get(tag).map(|req| (tag.clone(), req.clone())))
+                    .collect()
+            };
+            if requests.is_empty() {
+                return self.current();
+            }
+            let reports = self
+                .probe
+                .run_many(requests.iter().map(|(_, r)| r.clone()).collect())
+                .await;
+            let mut out = Vec::new();
+            for ((tag, _), result) in requests.iter().zip(reports.iter()) {
+                if let Ok(report) = result {
+                    if report.success {
+                        if let Some(p50) = report.p50_ms {
+                            out.push((tag.clone(), p50));
+                        }
                     }
                 }
             }
-        }
+            out
+        };
         if latencies.is_empty() {
             tracing::warn!(group = %self.tag, "urltest found no healthy member");
             return self.current();

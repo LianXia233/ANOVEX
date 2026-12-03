@@ -427,19 +427,11 @@ impl SsStream {
         Ok(this)
     }
 
-    /// Server handshake: read the first frame, which carries the requested destination.
+    /// Server handshake: read the exact target address bytes from the first frame, leaving any
+    /// piggybacked 0-RTT payload in the reader's buffer for subsequent `read()` calls.
     pub async fn accept(stream: TcpStream, key: SsKey) -> io::Result<(Self, SocksAddr)> {
-        use tokio::io::AsyncReadExt;
         let mut this = Self::from_stream(stream, key);
-        let mut buf = vec![0u8; 259];
-        let n = this.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "shadowsocks handshake closed",
-            ));
-        }
-        let target = decode_target(&buf[..n])?;
+        let target = read_target_stream(&mut this).await?;
         Ok((this, target))
     }
 
@@ -498,6 +490,45 @@ pub fn encode_target(target: &SocksAddr) -> Vec<u8> {
         }
     }
     buf
+}
+
+/// Reads the exact wire length of a SOCKS-style ATYP target from an `AsyncRead` without
+/// over-reading into any piggybacked payload that follows in the same AEAD chunk.
+async fn read_target_stream<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<SocksAddr> {
+    use tokio::io::AsyncReadExt;
+    let mut atyp = [0u8; 1];
+    r.read_exact(&mut atyp).await?;
+    match atyp[0] {
+        1 => {
+            let mut rest = [0u8; 6];
+            r.read_exact(&mut rest).await?;
+            let ip = std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
+            let port = u16::from_be_bytes([rest[4], rest[5]]);
+            Ok(SocksAddr::Ip(ip.into(), port))
+        }
+        4 => {
+            let mut rest = [0u8; 18];
+            r.read_exact(&mut rest).await?;
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&rest[..16]);
+            let port = u16::from_be_bytes([rest[16], rest[17]]);
+            Ok(SocksAddr::Ip(std::net::Ipv6Addr::from(octets).into(), port))
+        }
+        3 => {
+            let mut len_buf = [0u8; 1];
+            r.read_exact(&mut len_buf).await?;
+            let len = len_buf[0] as usize;
+            let mut rest = vec![0u8; len + 2];
+            r.read_exact(&mut rest).await?;
+            let domain = String::from_utf8_lossy(&rest[..len]).into_owned();
+            let port = u16::from_be_bytes([rest[len], rest[len + 1]]);
+            Ok(SocksAddr::Domain(domain, port))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported ss address type {other}"),
+        )),
+    }
 }
 
 pub fn decode_target(buf: &[u8]) -> io::Result<SocksAddr> {
@@ -701,5 +732,38 @@ impl Outbound for ShadowsocksOutbound {
             .await
             .map_err(OutboundError::Io)?;
         Ok(Box::new(session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn accept_preserves_piggybacked_payload_in_first_chunk() {
+        let key = SsKey::new("secret", SsMethod::Aes128Gcm);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_key = key.clone();
+        let client_task = tokio::spawn(async move {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut ss = SsStream::from_stream(stream, client_key);
+            let target = SocksAddr::Domain("example.com".into(), 80);
+            let mut combined = encode_target(&target);
+            combined.extend_from_slice(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            ss.write_all(&combined).await.unwrap();
+            ss.shutdown().await.unwrap();
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let (mut ss, target) = SsStream::accept(server_stream, key).await.unwrap();
+        assert_eq!(target, SocksAddr::Domain("example.com".into(), 80));
+        let mut payload = Vec::new();
+        ss.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        client_task.await.unwrap();
     }
 }

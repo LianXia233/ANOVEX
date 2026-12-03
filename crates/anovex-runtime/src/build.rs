@@ -1405,6 +1405,9 @@ fn build_route(
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
+                let cipher =
+                    anovex_protocol::vmess::VmessCipher::from_config(opts.security.as_deref())
+                        .unwrap_or_default();
                 Arc::new(
                     anovex_protocol::vmess::VmessOutbound::new(
                         outbound.tag.clone(),
@@ -1416,6 +1419,7 @@ fn build_route(
                         alpn,
                         Duration::from_secs(10),
                     )
+                    .with_cipher(cipher)
                     .with_resolver(psn_resolver.clone()),
                 )
             }
@@ -1688,13 +1692,16 @@ fn build_route(
                 opts.outbounds.clone(),
             )),
             OutboundKind::UrlTest(opts) => {
-                let group = Arc::new(UrlTestGroup::new(
-                    outbound.tag.clone(),
-                    registry.clone(),
-                    opts.outbounds.clone(),
-                    Arc::clone(probe),
-                    opts.tolerance.unwrap_or(50) as f64,
-                ));
+                let group = Arc::new(
+                    UrlTestGroup::new(
+                        outbound.tag.clone(),
+                        registry.clone(),
+                        opts.outbounds.clone(),
+                        Arc::clone(probe),
+                        opts.tolerance.unwrap_or(50) as f64,
+                    )
+                    .with_test_url(opts.url.clone()),
+                );
                 let period = opts
                     .interval
                     .map(|v| v.get())

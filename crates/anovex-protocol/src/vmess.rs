@@ -33,8 +33,118 @@ use tokio::net::TcpStream;
 
 pub const OPT_STANDARD: u8 = 0x01;
 pub const SEC_AES128_GCM: u8 = 0x03;
+pub const SEC_CHACHA20_POLY1305: u8 = 0x04;
+pub const SEC_NONE: u8 = 0x05;
 pub const CMD_TCP: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x02;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VmessCipher {
+    #[default]
+    Aes128Gcm,
+    ChaCha20Poly1305,
+    None,
+}
+
+impl VmessCipher {
+    pub fn from_config(name: Option<&str>) -> Option<Self> {
+        match name.unwrap_or("auto") {
+            "" | "auto" | "aes-128-gcm" => Some(Self::Aes128Gcm),
+            "chacha20-poly1305" => Some(Self::ChaCha20Poly1305),
+            "none" | "zero" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn from_wire(sec: u8) -> Option<Self> {
+        match sec {
+            SEC_AES128_GCM => Some(Self::Aes128Gcm),
+            SEC_CHACHA20_POLY1305 => Some(Self::ChaCha20Poly1305),
+            SEC_NONE => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn wire_byte(self) -> u8 {
+        match self {
+            Self::Aes128Gcm => SEC_AES128_GCM,
+            Self::ChaCha20Poly1305 => SEC_CHACHA20_POLY1305,
+            Self::None => SEC_NONE,
+        }
+    }
+
+    fn tag_len(self) -> usize {
+        match self {
+            Self::Aes128Gcm | Self::ChaCha20Poly1305 => 16,
+            Self::None => 0,
+        }
+    }
+}
+
+fn chacha20_key(key: &[u8; 16]) -> [u8; 32] {
+    let k1 = Md5::digest(key);
+    let k2 = Md5::digest(k1);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&k1);
+    out[16..].copy_from_slice(&k2);
+    out
+}
+
+fn seal_chunk(
+    cipher_kind: VmessCipher,
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    plain: &[u8],
+) -> io::Result<Vec<u8>> {
+    use aes_gcm::aead::Payload;
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+    match cipher_kind {
+        VmessCipher::Aes128Gcm => seal(key, nonce, plain, &[]),
+        VmessCipher::ChaCha20Poly1305 => {
+            let k = chacha20_key(key);
+            let cipher = ChaCha20Poly1305::new_from_slice(&k)
+                .map_err(|_| io::Error::other("vmess: bad chacha20 key"))?;
+            cipher
+                .encrypt(
+                    nonce.into(),
+                    Payload {
+                        msg: plain,
+                        aad: &[],
+                    },
+                )
+                .map_err(|_| io::Error::other("vmess: chacha20 seal failed"))
+        }
+        VmessCipher::None => Ok(plain.to_vec()),
+    }
+}
+
+fn open_chunk(
+    cipher_kind: VmessCipher,
+    key: &[u8; 16],
+    nonce: &[u8; 12],
+    sealed: &[u8],
+) -> io::Result<Vec<u8>> {
+    use aes_gcm::aead::Payload;
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+    match cipher_kind {
+        VmessCipher::Aes128Gcm => open(key, nonce, sealed, &[]),
+        VmessCipher::ChaCha20Poly1305 => {
+            let k = chacha20_key(key);
+            let cipher = ChaCha20Poly1305::new_from_slice(&k)
+                .map_err(|_| io::Error::other("vmess: bad chacha20 key"))?;
+            cipher
+                .decrypt(
+                    nonce.into(),
+                    Payload {
+                        msg: sealed,
+                        aad: &[],
+                    },
+                )
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vmess: auth failed"))
+        }
+        VmessCipher::None => Ok(sealed.to_vec()),
+    }
+}
 const VERSION: u8 = 1;
 const MAX_CHUNK: usize = 16 * 1024;
 
@@ -414,16 +524,27 @@ pub struct ChunkWriter {
     inner: OwnedWriteHalf,
     key: [u8; 16],
     iv: [u8; 16],
+    cipher: VmessCipher,
     counter: u16,
     out: Vec<u8>,
 }
 
 impl ChunkWriter {
     pub fn new(inner: OwnedWriteHalf, key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self::with_cipher(inner, key, iv, VmessCipher::Aes128Gcm)
+    }
+
+    pub fn with_cipher(
+        inner: OwnedWriteHalf,
+        key: [u8; 16],
+        iv: [u8; 16],
+        cipher: VmessCipher,
+    ) -> Self {
         Self {
             inner,
             key,
             iv,
+            cipher,
             counter: 0,
             out: Vec::new(),
         }
@@ -438,7 +559,7 @@ impl ChunkWriter {
 
     fn encode(&mut self, data: &[u8]) -> io::Result<()> {
         let nonce = self.nonce();
-        let sealed = seal(&self.key, &nonce, data, &[])?;
+        let sealed = seal_chunk(self.cipher, &self.key, &nonce, data)?;
         self.out
             .extend_from_slice(&(data.len() as u16).to_be_bytes());
         self.out.extend_from_slice(&sealed);
@@ -519,6 +640,7 @@ pub struct ChunkReader {
     inner: OwnedReadHalf,
     key: [u8; 16],
     iv: [u8; 16],
+    cipher: VmessCipher,
     counter: u16,
     plain: Vec<u8>,
     pos: usize,
@@ -527,10 +649,20 @@ pub struct ChunkReader {
 
 impl ChunkReader {
     pub fn new(inner: OwnedReadHalf, key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self::with_cipher(inner, key, iv, VmessCipher::Aes128Gcm)
+    }
+
+    pub fn with_cipher(
+        inner: OwnedReadHalf,
+        key: [u8; 16],
+        iv: [u8; 16],
+        cipher: VmessCipher,
+    ) -> Self {
         Self {
             inner,
             key,
             iv,
+            cipher,
             counter: 0,
             plain: Vec::new(),
             pos: 0,
@@ -583,7 +715,7 @@ impl AsyncRead for ChunkReader {
                     "vmess chunk too large",
                 )));
             }
-            let total = len + 16;
+            let total = len + self.cipher.tag_len();
             let mut sealed = vec![0u8; total];
             let mut rb = ReadBuf::new(&mut sealed);
             while rb.filled().len() < total {
@@ -599,7 +731,7 @@ impl AsyncRead for ChunkReader {
                 }
             }
             let nonce = self.nonce();
-            let plain = open(&self.key, &nonce, &sealed, &[])?;
+            let plain = open_chunk(self.cipher, &self.key, &nonce, &sealed)?;
             self.counter = self.counter.wrapping_add(1);
             self.plain = plain;
             self.pos = 0;
@@ -661,6 +793,7 @@ pub struct VmessOutbound {
     insecure: bool,
     tls: bool,
     alpn: Vec<String>,
+    cipher: VmessCipher,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
 }
@@ -685,9 +818,15 @@ impl VmessOutbound {
             insecure,
             tls,
             alpn,
+            cipher: VmessCipher::Aes128Gcm,
             dialer: DirectDialer::new("vmess-out", timeout),
             timeout,
         }
+    }
+
+    pub fn with_cipher(mut self, cipher: VmessCipher) -> Self {
+        self.cipher = cipher;
+        self
     }
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
@@ -731,6 +870,7 @@ impl Outbound for VmessOutbound {
                 insecure: self.insecure,
                 tls: self.tls,
                 alpn: self.alpn.clone(),
+                cipher: self.cipher,
                 dialer: Arc::clone(&self.dialer),
                 timeout: self.timeout,
             },
@@ -756,6 +896,7 @@ impl VmessOutbound {
             self.insecure,
             self.tls,
             &self.alpn,
+            self.cipher,
             self.timeout,
             command,
             socks_target,
@@ -775,6 +916,7 @@ async fn vmess_chunk_stream(
     insecure: bool,
     tls: bool,
     alpn: &[String],
+    cipher: VmessCipher,
     timeout: Duration,
     command: u8,
     socks_target: &SocksAddr,
@@ -794,7 +936,7 @@ async fn vmess_chunk_stream(
         key: rand::random(),
         response_v: rand::random(),
         option: OPT_STANDARD,
-        security: SEC_AES128_GCM,
+        security: cipher.wire_byte(),
         command,
         target: socks_target.clone(),
     };
@@ -827,8 +969,13 @@ async fn vmess_chunk_stream(
             .await
             .map_err(OutboundError::Io)?;
         let (read_half, write_half) = tokio::io::split(tls_stream);
-        let reader = SplitChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
-        let writer = SplitChunkWriter::new(write_half, header.key, header.iv);
+        let reader = SplitChunkReader::with_cipher(
+            read_half,
+            resp_key(&header.key),
+            resp_iv(&header.iv),
+            cipher,
+        );
+        let writer = SplitChunkWriter::with_cipher(write_half, header.key, header.iv, cipher);
         return Ok(Box::new(VmessStreamGeneric { reader, writer }));
     }
 
@@ -842,8 +989,13 @@ async fn vmess_chunk_stream(
         .await
         .map_err(OutboundError::Io)?;
     let (read_half, write_half) = stream.into_split();
-    let reader = ChunkReader::new(read_half, resp_key(&header.key), resp_iv(&header.iv));
-    let writer = ChunkWriter::new(write_half, header.key, header.iv);
+    let reader = ChunkReader::with_cipher(
+        read_half,
+        resp_key(&header.key),
+        resp_iv(&header.iv),
+        cipher,
+    );
+    let writer = ChunkWriter::with_cipher(write_half, header.key, header.iv, cipher);
     Ok(Box::new(VmessStream::new(reader, writer)))
 }
 
@@ -855,6 +1007,7 @@ struct VmessUdpParams {
     insecure: bool,
     tls: bool,
     alpn: Vec<String>,
+    cipher: VmessCipher,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
 }
@@ -891,6 +1044,7 @@ impl OutboundUdp for VmessUdpSession {
                     p.insecure,
                     p.tls,
                     &p.alpn,
+                    p.cipher,
                     p.timeout,
                     CMD_UDP,
                     target,
@@ -961,6 +1115,7 @@ pub struct SplitChunkReader<R> {
     inner: R,
     key: [u8; 16],
     iv: [u8; 16],
+    cipher: VmessCipher,
     counter: u16,
     plain: Vec<u8>,
     pos: usize,
@@ -969,10 +1124,15 @@ pub struct SplitChunkReader<R> {
 
 impl<R> SplitChunkReader<R> {
     pub fn new(inner: R, key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self::with_cipher(inner, key, iv, VmessCipher::Aes128Gcm)
+    }
+
+    pub fn with_cipher(inner: R, key: [u8; 16], iv: [u8; 16], cipher: VmessCipher) -> Self {
         Self {
             inner,
             key,
             iv,
+            cipher,
             counter: 0,
             plain: Vec::new(),
             pos: 0,
@@ -985,16 +1145,22 @@ pub struct SplitChunkWriter<W> {
     inner: W,
     key: [u8; 16],
     iv: [u8; 16],
+    cipher: VmessCipher,
     counter: u16,
     out: Vec<u8>,
 }
 
 impl<W> SplitChunkWriter<W> {
     pub fn new(inner: W, key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self::with_cipher(inner, key, iv, VmessCipher::Aes128Gcm)
+    }
+
+    pub fn with_cipher(inner: W, key: [u8; 16], iv: [u8; 16], cipher: VmessCipher) -> Self {
         Self {
             inner,
             key,
             iv,
+            cipher,
             counter: 0,
             out: Vec::new(),
         }
@@ -1046,7 +1212,7 @@ where
                 self.eof = true;
                 return Poll::Ready(Ok(()));
             }
-            let total = len + 16;
+            let total = len + self.cipher.tag_len();
             let mut sealed = vec![0u8; total];
             let mut rb = ReadBuf::new(&mut sealed);
             while rb.filled().len() < total {
@@ -1064,7 +1230,7 @@ where
             let mut nonce = [0u8; 12];
             nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
             nonce[2..].copy_from_slice(&self.iv[2..12]);
-            let plain = open(&self.key, &nonce, &sealed, &[])?;
+            let plain = open_chunk(self.cipher, &self.key, &nonce, &sealed)?;
             self.counter = self.counter.wrapping_add(1);
             self.plain = plain;
             self.pos = 0;
@@ -1095,7 +1261,7 @@ where
         let mut nonce = [0u8; 12];
         nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
         nonce[2..].copy_from_slice(&this.iv[2..12]);
-        let sealed = seal(&this.key, &nonce, &buf[..take], &[])?;
+        let sealed = seal_chunk(this.cipher, &this.key, &nonce, &buf[..take])?;
         this.counter = this.counter.wrapping_add(1);
         this.out.extend_from_slice(&(take as u16).to_be_bytes());
         this.out.extend_from_slice(&sealed);

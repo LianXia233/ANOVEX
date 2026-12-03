@@ -965,8 +965,8 @@ mod tests {
             "add": "127.0.0.1",
             "port": "443",
             "id": "11111111-1111-1111-1111-111111111111",
-            "scy": "auto",
-            "ps": "VMess-Auto"
+            "scy": "chacha20-poly1305",
+            "ps": "VMess-ChaCha"
         });
         let vmess_b64 = base64::engine::general_purpose::STANDARD.encode(vmess_json.to_string());
         let text = format!(
@@ -982,7 +982,7 @@ mod tests {
             converted.toml
         );
         assert!(
-            converted.toml.contains("security = \"aes-128-gcm\""),
+            converted.toml.contains("security = \"chacha20-poly1305\""),
             "{}",
             converted.toml
         );

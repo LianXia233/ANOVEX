@@ -16,9 +16,7 @@ use super::{open_tcp, Inbound, InboundContext, InboundError};
 use anovex_common::addr::SocksAddr;
 use anovex_route::outbound::OutboundUdp;
 
-use crate::vmess::{
-    encode_response_header, parse_header_len, parse_request, CMD_TCP, CMD_UDP, SEC_AES128_GCM,
-};
+use crate::vmess::{encode_response_header, parse_header_len, parse_request, CMD_TCP, CMD_UDP};
 
 pub struct VmessInbound {
     tag: String,
@@ -146,12 +144,12 @@ impl VmessInbound {
                 header.command
             )));
         }
-        if header.security != SEC_AES128_GCM {
-            return Err(InboundError::Unsupported(format!(
-                "vmess security {} is not implemented (aes-128-gcm only)",
+        let cipher = crate::vmess::VmessCipher::from_wire(header.security).ok_or_else(|| {
+            InboundError::Unsupported(format!(
+                "vmess security {} is not implemented",
                 header.security
-            )));
-        }
+            ))
+        })?;
 
         // Send the response header before any payload (both TCP and UDP modes).
         let response = encode_response_header(&header.response_v, &header.key, &header.iv);
@@ -160,7 +158,15 @@ impl VmessInbound {
 
         if header.command == CMD_UDP {
             return self
-                .handle_udp(stream, ctx, peer, header.target, header.key, header.iv)
+                .handle_udp(
+                    stream,
+                    ctx,
+                    peer,
+                    header.target,
+                    header.key,
+                    header.iv,
+                    cipher,
+                )
                 .await;
         }
 
@@ -169,8 +175,9 @@ impl VmessInbound {
         let (read_half, write_half) = tokio::io::split(stream);
         let key = resp_key(&header.key);
         let iv = resp_iv(&header.iv);
-        let reader = crate::vmess::SplitChunkReader::new(read_half, header.key, header.iv);
-        let writer = crate::vmess::SplitChunkWriter::new(write_half, key, iv);
+        let reader =
+            crate::vmess::SplitChunkReader::with_cipher(read_half, header.key, header.iv, cipher);
+        let writer = crate::vmess::SplitChunkWriter::with_cipher(write_half, key, iv, cipher);
         let mut vmess = crate::vmess::VmessStreamGeneric::new(reader, writer);
         tokio::io::copy_bidirectional(&mut vmess, &mut remote).await?;
         Ok(())
@@ -178,6 +185,7 @@ impl VmessInbound {
 
     /// VMess UDP binds one AEAD chunk stream to one destination. Each chunk read from the client
     /// is one datagram; replies from the UDP session are written back as chunks.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_udp(
         &self,
         stream: Box<dyn anovex_route::outbound::OutboundStream>,
@@ -186,6 +194,7 @@ impl VmessInbound {
         target: SocksAddr,
         key: [u8; 16],
         iv: [u8; 16],
+        cipher: crate::vmess::VmessCipher,
     ) -> Result<(), InboundError> {
         let session: Arc<Box<dyn OutboundUdp>> =
             match super::open_udp_session(&ctx, &target, peer).await {
@@ -200,9 +209,13 @@ impl VmessInbound {
         // UDP replies are written back as chunks. Note the reader decrypts with the request key
         // while the writer encrypts with the derived response key (same as TCP mode).
         let (read_half, write_half) = tokio::io::split(stream);
-        let mut reader = crate::vmess::SplitChunkReader::new(read_half, key, iv);
-        let mut writer =
-            crate::vmess::SplitChunkWriter::new(write_half, resp_key(&key), resp_iv(&iv));
+        let mut reader = crate::vmess::SplitChunkReader::with_cipher(read_half, key, iv, cipher);
+        let mut writer = crate::vmess::SplitChunkWriter::with_cipher(
+            write_half,
+            resp_key(&key),
+            resp_iv(&iv),
+            cipher,
+        );
 
         let reader_session = Arc::clone(&session);
         let reply_task = tokio::spawn(async move {

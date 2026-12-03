@@ -206,11 +206,17 @@ impl Config {
                             ));
                         }
                         match user.security.as_deref() {
-                            None | Some("") | Some("auto") | Some("aes-128-gcm") => {}
+                            None
+                            | Some("")
+                            | Some("auto")
+                            | Some("aes-128-gcm")
+                            | Some("chacha20-poly1305")
+                            | Some("none")
+                            | Some("zero") => {}
                             Some(other) => {
                                 return Err(ConfigError::unsupported(
                                     format!("inbounds[{}].users.security", inbound.tag),
-                                    format!("vmess security `{other}` is not implemented (aes-128-gcm only)"),
+                                    format!("vmess security `{other}` is not implemented"),
                                 ))
                             }
                         }
@@ -636,13 +642,17 @@ impl Config {
                         ));
                     }
                     match o.security.as_deref() {
-                        None | Some("") | Some("auto") | Some("aes-128-gcm") => {}
+                        None
+                        | Some("")
+                        | Some("auto")
+                        | Some("aes-128-gcm")
+                        | Some("chacha20-poly1305")
+                        | Some("none")
+                        | Some("zero") => {}
                         Some(other) => {
                             return Err(ConfigError::unsupported(
                                 format!("outbounds[{}].security", outbound.tag),
-                                format!(
-                                "vmess security `{other}` is not implemented (aes-128-gcm only)"
-                            ),
+                                format!("vmess security `{other}` is not implemented"),
                             ))
                         }
                     }
