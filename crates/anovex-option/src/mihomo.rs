@@ -1,18 +1,20 @@
 //! Conversion from MetaCubeX/mihomo (Clash.Meta) YAML to anovex TOML.
 //!
 //! The converter is deliberately explicit about everything it cannot carry over: unsupported
-//! proxy types, Clash-only features (rule/proxy providers, fallback-filter, sniffing, fake-ip
-//! DNS hijacking semantics, ...) and lossy mappings are reported as warnings; structurally
-//! invalid input is reported as an error. Nothing is dropped silently.
+//! proxy types, Clash-only features (proxy-providers, fallback-filter, sniffing, fake-ip
+//! DNS hijacking semantics, .mrs binary providers, ...) and lossy mappings are reported as
+//! warnings; structurally invalid input is reported as an error. Nothing is dropped silently.
 //!
 //! Supported surface:
 //! * listeners: `mixed-port`, `port`, `socks-port`, `allow-lan`/`bind-address`, `tun`
 //! * proxies: ss, vmess, vless, trojan, hysteria2, tuic, socks5, http, wireguard, ssh
-//!   (ssr / snell / hysteria v1 / mieru / REALITY-over-VLESS are reported and skipped)
+//!   (ssr / snell / hysteria v1 / mieru are reported and skipped)
 //! * transports: ws, grpc, h2, http (on vmess/vless/trojan)
 //! * proxy-groups: select, url-test, fallback, load-balance
+//! * rule-providers: http (`remote`), file (`local`), inline (`inline`) with `yaml`/`text`/`srs`
 //! * rules: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX, IP-CIDR(6), GEOIP, GEOSITE,
-//!   SRC-IP-CIDR, DST-PORT, SRC-PORT, NETWORK, PROCESS-NAME, PROCESS-PATH, MATCH
+//!   SRC-IP-CIDR, DST-PORT, SRC-PORT, NETWORK, PROCESS-NAME, PROCESS-PATH, RULE-SET,
+//!   AND, OR, NOT (including nested logical rules), MATCH
 //! * dns: nameserver, proxy-server-nameserver, fallback, nameserver-policy, fake-ip,
 //!   default-nameserver (bootstrap is unnecessary because our upstreams are URL/IP based)
 //! * log-level, mode, external-controller, secret, find-process-mode
@@ -309,19 +311,29 @@ pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
         }
     }
 
-    // ---- route / rules --------------------------------------------------
+    // ---- route / rule-providers & rules ---------------------------------
     let mut route = Table::new();
+    let (rule_sets, provider_tags) = build_rule_sets(&root, &mut result.warnings);
+    if !rule_sets.is_empty() {
+        route.insert("rule_set".into(), Toml::Array(rule_sets));
+    }
     let mut rules: Vec<Toml> = Vec::new();
     let mut final_target: Option<String> = None;
     if let Some(list) = map_get(&root, "rules") {
         for (idx, rule) in seq(list).iter().enumerate() {
             let Some(raw) = rule.as_str() else {
-                result.warnings.push(format!(
-                    "rules[{idx}] is not a string; structured (AND/OR/NOT) rules are not converted"
-                ));
+                result
+                    .warnings
+                    .push(format!("rules[{idx}] is not a string; skipped"));
                 continue;
             };
-            match convert_rule(raw, &tag_by_name, &group_by_name, &mut result) {
+            match convert_rule(
+                raw,
+                &tag_by_name,
+                &group_by_name,
+                &provider_tags,
+                &mut result,
+            ) {
                 RuleOutcome::Rule(table) => rules.push(Toml::Table(table)),
                 RuleOutcome::Final(target) => final_target = Some(target),
                 RuleOutcome::Skip => {}
@@ -400,7 +412,6 @@ pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
 
     for feature in [
         "proxy-providers",
-        "rule-providers",
         "sniffer",
         "tcp-concurrent",
         "unified-delay",
@@ -1018,8 +1029,204 @@ fn dns_table(dns: &Mapping, warnings: &mut Vec<String>) -> Option<Table> {
 }
 
 // ---------------------------------------------------------------------------
-// rules
+// rule-providers & rules
 // ---------------------------------------------------------------------------
+
+fn build_rule_sets(
+    root: &Mapping,
+    warnings: &mut Vec<String>,
+) -> (Vec<Toml>, HashMap<String, String>) {
+    let mut rule_sets = Vec::new();
+    let mut tag_by_name = HashMap::new();
+    let Some(Yaml::Mapping(providers)) = map_get(root, "rule-providers") else {
+        return (rule_sets, tag_by_name);
+    };
+    let providers = resolve_merge(providers);
+    let mut used_tags: HashSet<String> = HashSet::new();
+
+    for (k, v) in &providers {
+        let Some(name) = k.as_str() else {
+            continue;
+        };
+        let Yaml::Mapping(cfg) = v else {
+            warnings.push(format!("rule-provider `{name}` is not a mapping; skipped"));
+            continue;
+        };
+        let cfg = resolve_merge(cfg);
+        let ptype = map_str(&cfg, "type").unwrap_or("http").to_ascii_lowercase();
+        let behavior = map_str(&cfg, "behavior")
+            .unwrap_or("classical")
+            .to_ascii_lowercase();
+        if !matches!(behavior.as_str(), "domain" | "ipcidr" | "classical") {
+            warnings.push(format!(
+                "rule-provider `{name}`: unsupported behavior `{behavior}`; skipped"
+            ));
+            continue;
+        }
+        let format_raw = map_str(&cfg, "format")
+            .unwrap_or("yaml")
+            .to_ascii_lowercase();
+        let format = match format_raw.as_str() {
+            "yaml" | "yml" => "yaml",
+            "text" | "txt" => "text",
+            "srs" | "binary" => "binary",
+            "source" | "json" => "source",
+            "mrs" => {
+                warnings.push(format!(
+                    "rule-provider `{name}`: Mihomo `.mrs` binary format is not supported (use `yaml`, `text`, or sing-box `.srs`); skipped"
+                ));
+                continue;
+            }
+            other => {
+                warnings.push(format!(
+                    "rule-provider `{name}`: unsupported format `{other}`; skipped"
+                ));
+                continue;
+            }
+        };
+
+        let mut tag = sanitize_tag(name);
+        if !used_tags.insert(tag.clone()) {
+            tag = format!("{tag}-{}", used_tags.len());
+            used_tags.insert(tag.clone());
+        }
+
+        let mut table = Table::new();
+        table.insert("tag".into(), tstr(&tag));
+        match ptype.as_str() {
+            "http" => {
+                let Some(url) = map_str(&cfg, "url") else {
+                    warnings.push(format!(
+                        "rule-provider `{name}`: `http` provider missing `url`; skipped"
+                    ));
+                    continue;
+                };
+                table.insert("type".into(), tstr("remote"));
+                table.insert("url".into(), tstr(url));
+                table.insert("format".into(), tstr(format));
+                if format == "yaml" || format == "text" {
+                    table.insert("behavior".into(), tstr(&behavior));
+                }
+                if let Some(secs) = map_u64(&cfg, "interval").filter(|s| *s > 0) {
+                    table.insert("update_interval".into(), tstr(format!("{secs}s")));
+                }
+            }
+            "file" => {
+                let Some(path) = map_str(&cfg, "path") else {
+                    warnings.push(format!(
+                        "rule-provider `{name}`: `file` provider missing `path`; skipped"
+                    ));
+                    continue;
+                };
+                table.insert("type".into(), tstr("local"));
+                table.insert("path".into(), tstr(path));
+                table.insert("format".into(), tstr(format));
+                if format == "yaml" || format == "text" {
+                    table.insert("behavior".into(), tstr(&behavior));
+                }
+            }
+            "inline" => {
+                let Some(payload) = map_get(&cfg, "payload") else {
+                    warnings.push(format!(
+                        "rule-provider `{name}`: `inline` provider missing `payload`; skipped"
+                    ));
+                    continue;
+                };
+                let items: Vec<String> = seq(payload)
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let inline_rules = build_inline_provider_rules(name, &behavior, &items, warnings);
+                if inline_rules.is_empty() {
+                    warnings.push(format!(
+                        "rule-provider `{name}`: `inline` payload produced no convertible rules; skipped"
+                    ));
+                    continue;
+                }
+                table.insert("type".into(), tstr("inline"));
+                table.insert("rules".into(), Toml::Array(inline_rules));
+            }
+            other => {
+                warnings.push(format!(
+                    "rule-provider `{name}`: unknown type `{other}`; skipped"
+                ));
+                continue;
+            }
+        }
+        tag_by_name.insert(name.to_string(), tag);
+        rule_sets.push(Toml::Table(table));
+    }
+
+    (rule_sets, tag_by_name)
+}
+
+fn build_inline_provider_rules(
+    provider_name: &str,
+    behavior: &str,
+    items: &[String],
+    warnings: &mut Vec<String>,
+) -> Vec<Toml> {
+    let mut rules = Vec::new();
+    match behavior {
+        "domain" => {
+            let mut exact = Vec::new();
+            let mut suffix = Vec::new();
+            for raw in items {
+                let item = raw.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = item.strip_prefix("+.").or_else(|| item.strip_prefix('.')) {
+                    if !rest.is_empty() {
+                        suffix.push(rest.to_string());
+                    }
+                } else {
+                    exact.push(item.to_string());
+                }
+            }
+            let mut t = Table::new();
+            if !exact.is_empty() {
+                t.insert("domain".into(), str_array(&exact));
+            }
+            if !suffix.is_empty() {
+                t.insert("domain_suffix".into(), str_array(&suffix));
+            }
+            if !t.is_empty() {
+                rules.push(Toml::Table(t));
+            }
+        }
+        "ipcidr" => {
+            let cidrs: Vec<String> = items
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cidrs.is_empty() {
+                let mut t = Table::new();
+                t.insert("ip_cidr".into(), str_array(&cidrs));
+                rules.push(Toml::Table(t));
+            }
+        }
+        "classical" => {
+            let empty_providers = HashMap::new();
+            for item in items {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(t) = build_rule_condition(trimmed, &empty_providers, warnings, false) {
+                    rules.push(Toml::Table(t));
+                } else {
+                    warnings.push(format!(
+                        "rule-provider `{provider_name}`: skipped entry `{trimmed}`"
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    rules
+}
 
 enum RuleOutcome {
     Rule(Table),
@@ -1027,13 +1234,58 @@ enum RuleOutcome {
     Skip,
 }
 
+/// Splits a comma-separated rule string at parenthesis depth 0 so logical payloads such as
+/// `AND,((DOMAIN-SUFFIX,google.com),(DST-PORT,443)),PROXY` keep their inner commas intact.
+fn split_top_level_rule(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(raw[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(raw[start..].trim());
+    parts
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return trimmed;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx == trimmed.len() - 1 {
+                    return trimmed[1..trimmed.len() - 1].trim();
+                } else if depth == 0 {
+                    return trimmed;
+                }
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
 fn convert_rule(
     raw: &str,
     proxies: &HashMap<String, String>,
     groups: &HashMap<String, String>,
+    providers: &HashMap<String, String>,
     result: &mut ConversionResult,
 ) -> RuleOutcome {
-    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let parts = split_top_level_rule(raw);
     if parts.is_empty() || parts[0].is_empty() {
         return RuleOutcome::Skip;
     }
@@ -1057,11 +1309,117 @@ fn convert_rule(
             .push(format!("rule `{raw}` is missing its target; skipped"));
         return RuleOutcome::Skip;
     };
-    let no_resolve = parts
-        .get(3)
-        .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+
+    let mut table = if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        let Some(t) = build_logical_rule(&kind, value, providers, &mut result.warnings, raw) else {
+            return RuleOutcome::Skip;
+        };
+        t
+    } else {
+        let no_resolve = parts
+            .get(3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+        let Some(t) = build_leaf_condition(
+            &kind,
+            value,
+            no_resolve,
+            providers,
+            &mut result.warnings,
+            raw,
+        ) else {
+            return RuleOutcome::Skip;
+        };
+        t
+    };
+
+    match map_target(target, proxies, groups, result) {
+        Some(tag) => {
+            table.insert("outbound".into(), tstr(&tag));
+            RuleOutcome::Rule(table)
+        }
+        None => RuleOutcome::Skip,
+    }
+}
+
+fn build_logical_rule(
+    op: &str,
+    expr: &str,
+    providers: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    raw_context: &str,
+) -> Option<Table> {
+    let inner = strip_outer_parens(expr);
+    let children_raw = split_top_level_rule(inner);
+    let mut children = Vec::new();
+    for child in children_raw {
+        let stripped = strip_outer_parens(child);
+        if stripped.is_empty() {
+            continue;
+        }
+        match build_rule_condition(stripped, providers, warnings, true) {
+            Some(t) => children.push(Toml::Table(t)),
+            None => {
+                warnings.push(format!(
+                    "rule `{raw_context}`: unsupported nested condition `{stripped}`; logical rule skipped"
+                ));
+                return None;
+            }
+        }
+    }
+    if children.is_empty() {
+        warnings.push(format!(
+            "rule `{raw_context}`: logical rule has no valid sub-rules; skipped"
+        ));
+        return None;
+    }
+
     let mut table = Table::new();
-    match kind.as_str() {
+    table.insert("type".into(), tstr("logical"));
+    match op {
+        "AND" => {
+            table.insert("mode".into(), tstr("and"));
+        }
+        "OR" => {
+            table.insert("mode".into(), tstr("or"));
+        }
+        "NOT" => {
+            table.insert("mode".into(), tstr("and"));
+            table.insert("invert".into(), Toml::Boolean(true));
+        }
+        _ => return None,
+    }
+    table.insert("rules".into(), Toml::Array(children));
+    Some(table)
+}
+
+fn build_rule_condition(
+    raw: &str,
+    providers: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    allow_logical: bool,
+) -> Option<Table> {
+    let parts = split_top_level_rule(raw);
+    let kind = parts.first()?.to_ascii_uppercase();
+    let value = *parts.get(1)?;
+    if allow_logical && matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        return build_logical_rule(&kind, value, providers, warnings, raw);
+    }
+    let no_resolve = parts
+        .get(2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+    build_leaf_condition(&kind, value, no_resolve, providers, warnings, raw)
+}
+
+fn build_leaf_condition(
+    kind: &str,
+    value: &str,
+    no_resolve: bool,
+    providers: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    raw: &str,
+) -> Option<Table> {
+    let mut table = Table::new();
+    match kind {
         "DOMAIN" => {
             table.insert("domain".into(), str_array(&[value.to_string()]));
         }
@@ -1079,7 +1437,7 @@ fn convert_rule(
         }
         "GEOIP" => {
             if no_resolve {
-                result.warnings.push(format!(
+                warnings.push(format!(
                     "rule `{raw}`: `no-resolve` is ignored (anovex always matches the destination IP)"
                 ));
             }
@@ -1088,7 +1446,7 @@ fn convert_rule(
         "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" => {
             table.insert("ip_cidr".into(), str_array(&[value.to_string()]));
             if no_resolve {
-                result.warnings.push(format!(
+                warnings.push(format!(
                     "rule `{raw}`: `no-resolve` is ignored (the matcher uses the resolved IP)"
                 ));
             }
@@ -1098,10 +1456,8 @@ fn convert_rule(
         }
         "DST-PORT" => {
             let Some(port) = value.parse::<u16>().ok() else {
-                result
-                    .warnings
-                    .push(format!("rule `{raw}` has an invalid port; skipped"));
-                return RuleOutcome::Skip;
+                warnings.push(format!("rule `{raw}` has an invalid port; skipped"));
+                return None;
             };
             table.insert(
                 "port".into(),
@@ -1110,10 +1466,8 @@ fn convert_rule(
         }
         "SRC-PORT" => {
             let Some(port) = value.parse::<u16>().ok() else {
-                result
-                    .warnings
-                    .push(format!("rule `{raw}` has an invalid port; skipped"));
-                return RuleOutcome::Skip;
+                warnings.push(format!("rule `{raw}` has an invalid port; skipped"));
+                return None;
             };
             table.insert(
                 "source_port".into(),
@@ -1122,59 +1476,49 @@ fn convert_rule(
         }
         "NETWORK" => {
             if !matches!(value.to_ascii_lowercase().as_str(), "tcp" | "udp") {
-                result.warnings.push(format!(
+                warnings.push(format!(
                     "rule `{raw}`: network `{value}` is not convertible; skipped"
                 ));
-                return RuleOutcome::Skip;
+                return None;
             }
             table.insert("network".into(), str_array(&[value.to_ascii_lowercase()]));
         }
         "PROCESS-NAME" => {
             table.insert("process_name".into(), str_array(&[value.to_string()]));
-            result.warnings.push(format!(
+            warnings.push(format!(
                 "rule `{raw}`: process matching requires Linux /proc; inert on Windows/Android"
             ));
         }
         "PROCESS-PATH" => {
             table.insert("process_path".into(), str_array(&[value.to_string()]));
-            result.warnings.push(format!(
+            warnings.push(format!(
                 "rule `{raw}`: process matching requires Linux /proc; inert on Windows/Android"
             ));
         }
         "RULE-SET" => {
-            result.warnings.push(format!(
-                "rule `{raw}`: rule-providers are not convertible (convert the provider to a sing-box \
-                 rule_set and reference it manually); rule skipped"
-            ));
-            return RuleOutcome::Skip;
+            let Some(tag) = providers.get(value) else {
+                warnings.push(format!(
+                    "rule `{raw}`: rule-provider `{value}` is not defined or was skipped; rule skipped"
+                ));
+                return None;
+            };
+            table.insert("rule_set".into(), str_array(std::slice::from_ref(tag)));
         }
         "IN-TYPE" | "IN-USER" | "IN-NAME" | "SUB-RULE" | "SRC-GEOIP" | "SRC-PORT-RANGE"
         | "DST-PORT-RANGE" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
-            result.warnings.push(format!(
+            warnings.push(format!(
                 "rule `{raw}`: rule type `{kind}` is not convertible; skipped"
             ));
-            return RuleOutcome::Skip;
-        }
-        "AND" | "OR" | "NOT" => {
-            result.warnings.push(format!(
-                "rule `{raw}`: logical rules (AND/OR/NOT) are not converted; skipped"
-            ));
-            return RuleOutcome::Skip;
+            return None;
         }
         other => {
-            result.warnings.push(format!(
+            warnings.push(format!(
                 "rule `{raw}`: unknown rule type `{other}`; skipped"
             ));
-            return RuleOutcome::Skip;
+            return None;
         }
     }
-    match map_target(target, proxies, groups, result) {
-        Some(tag) => {
-            table.insert("outbound".into(), tstr(&tag));
-            RuleOutcome::Rule(table)
-        }
-        None => RuleOutcome::Skip,
-    }
+    Some(table)
 }
 
 fn map_target(
@@ -1573,5 +1917,109 @@ rules:
     fn invalid_yaml_is_an_error() {
         assert!(mihomo_to_toml("proxies: [").is_err());
         assert!(mihomo_to_toml("- just\n- a\n- list").is_err());
+    }
+
+    #[test]
+    fn rule_providers_and_logical_rules_are_converted() {
+        let yaml = r#"
+mixed-port: 7890
+proxies:
+  - name: hk
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [hk, DIRECT]
+rule-providers:
+  reject_remote:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://example.com/reject.yaml
+    interval: 3600
+  lan_file:
+    type: file
+    behavior: ipcidr
+    format: text
+    path: ./ruleset/lan.txt
+  inline_ads:
+    type: inline
+    behavior: domain
+    payload:
+      - "+.ads.example"
+      - "tracker.example"
+  mrs_unsupported:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://example.com/ads.mrs
+rules:
+  - RULE-SET,reject_remote,REJECT
+  - RULE-SET,lan_file,DIRECT,no-resolve
+  - RULE-SET,inline_ads,REJECT
+  - AND,((DOMAIN-SUFFIX,google.com),(DST-PORT,443)),PROXY
+  - OR,((DOMAIN,a.example),(IP-CIDR,10.0.0.0/8,no-resolve)),DIRECT
+  - NOT,((GEOIP,CN)),PROXY
+  - AND,((NETWORK,udp),(NOT,((DST-PORT,443)))),REJECT
+  - MATCH,PROXY
+"#;
+        let result = mihomo_to_toml(yaml).expect("conversion succeeds");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains(".mrs") && w.contains("mrs_unsupported")),
+            "expected explicit warning for .mrs provider: {:?}",
+            result.warnings
+        );
+
+        let config = Config::parse_str(&result.toml).expect("converted TOML must validate");
+        assert_eq!(config.route.rule_set.len(), 3);
+        let rs_remote = config
+            .route
+            .rule_set
+            .iter()
+            .find(|r| r.tag == "reject_remote")
+            .expect("reject_remote rule_set");
+        assert_eq!(rs_remote.set_type, "remote");
+        assert_eq!(rs_remote.format.as_deref(), Some("yaml"));
+        assert_eq!(rs_remote.behavior.as_deref(), Some("domain"));
+
+        let rs_file = config
+            .route
+            .rule_set
+            .iter()
+            .find(|r| r.tag == "lan_file")
+            .expect("lan_file rule_set");
+        assert_eq!(rs_file.set_type, "local");
+        assert_eq!(rs_file.format.as_deref(), Some("text"));
+        assert_eq!(rs_file.behavior.as_deref(), Some("ipcidr"));
+
+        let rs_inline = config
+            .route
+            .rule_set
+            .iter()
+            .find(|r| r.tag == "inline_ads")
+            .expect("inline_ads rule_set");
+        assert_eq!(rs_inline.set_type, "inline");
+        assert!(!rs_inline.rules.as_ref().unwrap().is_empty());
+
+        // 3 RULE-SET + 4 logical rules = 7 route rules
+        assert_eq!(config.route.rules.len(), 7);
+        assert!(config.route.rules[3].is_logical());
+        assert_eq!(config.route.rules[3].mode.as_deref(), Some("and"));
+        assert_eq!(config.route.rules[4].mode.as_deref(), Some("or"));
+        assert!(config.route.rules[5].invert);
+        // Nested NOT inside AND
+        let nested_and = &config.route.rules[6];
+        assert_eq!(nested_and.mode.as_deref(), Some("and"));
+        let sub_rules = nested_and.rules.as_ref().unwrap();
+        assert_eq!(sub_rules.len(), 2);
+        assert!(sub_rules[1].is_logical());
+        assert!(sub_rules[1].invert);
     }
 }

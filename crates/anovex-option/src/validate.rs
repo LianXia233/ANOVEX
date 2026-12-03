@@ -7,7 +7,8 @@ use crate::dns::{DnsServer, SUPPORTED_DNS_TYPES};
 use crate::inbound::InboundKind;
 use crate::outbound::{Outbound, OutboundKind};
 use crate::route::{
-    RuleSetOptions, FORMAT_BINARY, FORMAT_SOURCE, RULESET_INLINE, RULESET_LOCAL, RULESET_REMOTE,
+    RuleSetOptions, BEHAVIOR_CLASSICAL, BEHAVIOR_DOMAIN, BEHAVIOR_IPCIDR, FORMAT_BINARY,
+    FORMAT_SOURCE, FORMAT_TEXT, FORMAT_YAML, RULESET_INLINE, RULESET_LOCAL, RULESET_REMOTE,
 };
 use crate::rule::Rule;
 use crate::tls::OutboundTlsOptions;
@@ -1865,13 +1866,7 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
                     "local rule set requires `path`",
                 ));
             }
-            let format = set.effective_format();
-            if format != FORMAT_SOURCE && format != FORMAT_BINARY {
-                return Err(ConfigError::invalid(
-                    format!("route.rule_set[{}].format", set.tag),
-                    "format must be `source` or `binary`",
-                ));
-            }
+            validate_rule_set_format_and_behavior(set)?;
         }
         RULESET_REMOTE => {
             if set.url.is_none() {
@@ -1883,19 +1878,38 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
             if let Some(url) = &set.url {
                 validate_url(url, &format!("route.rule_set[{}].url", set.tag))?;
             }
-            let format = set.effective_format();
-            if format != FORMAT_SOURCE && format != FORMAT_BINARY {
-                return Err(ConfigError::invalid(
-                    format!("route.rule_set[{}].format", set.tag),
-                    "format must be `source` or `binary`",
-                ));
-            }
+            validate_rule_set_format_and_behavior(set)?;
         }
         other => {
             return Err(ConfigError::invalid(
                 format!("route.rule_set[{}].type", set.tag),
                 format!("unknown rule set type `{other}`"),
             ))
+        }
+    }
+    Ok(())
+}
+
+fn validate_rule_set_format_and_behavior(set: &RuleSetOptions) -> Result<(), ConfigError> {
+    let format = set.effective_format();
+    if !matches!(
+        format,
+        FORMAT_SOURCE | FORMAT_BINARY | FORMAT_YAML | FORMAT_TEXT
+    ) {
+        return Err(ConfigError::invalid(
+            format!("route.rule_set[{}].format", set.tag),
+            "format must be `source`, `binary`, `yaml`, or `text`",
+        ));
+    }
+    if let Some(behavior) = set.behavior.as_deref() {
+        if !matches!(
+            behavior,
+            BEHAVIOR_DOMAIN | BEHAVIOR_IPCIDR | BEHAVIOR_CLASSICAL
+        ) {
+            return Err(ConfigError::invalid(
+                format!("route.rule_set[{}].behavior", set.tag),
+                "behavior must be `domain`, `ipcidr`, or `classical`",
+            ));
         }
     }
     Ok(())

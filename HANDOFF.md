@@ -64,7 +64,7 @@
 | 平台能力 | Linux `TUN` / `redirect` / `tproxy` / DNS 接管 | 需 Linux + 特权/内核模块，非 Linux 显式返回 `Unsupported` |
 | TUN 数据面 | TUN `sniff` | 暂不支持，校验期显式拒绝（明文/透明入站默认支持 sniff） |
 | 匹配数据源 | 网络接口 / 网络类型匹配器 | 缺平台数据源，仍为 `PLANNED` |
-| Mihomo 转换 | `SSR` / `snell` / `hysteria` v1 / `rule-providers` / 逻辑规则 | 逐条 warning 跳过，不静默丢弃 |
+| Mihomo 转换 | `SSR` / `snell` / `hysteria` v1 / `.mrs` | 逐条 warning 跳过，不静默丢弃（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 已支持） |
 | WireGuard | Cookie reply 主动签发 | 仅消费对端 cookie reply，普通握手与互操作不受影响 |
 
 ---

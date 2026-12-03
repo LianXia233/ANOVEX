@@ -186,6 +186,145 @@ pub fn parse_source(tag: &str, text: &str) -> Result<CompiledRuleSet, RuleSetErr
     })
 }
 
+/// Parses a Mihomo/Clash rule-provider (`yaml` with `payload:` or plain `text` lines) into a
+/// compiled rule set according to `behavior` (`domain` | `ipcidr` | `classical`).
+pub fn parse_mihomo_provider(
+    tag: &str,
+    text: &str,
+    format: &str,
+    behavior: Option<&str>,
+) -> Result<CompiledRuleSet, RuleSetError> {
+    use anovex_option::route::{BEHAVIOR_CLASSICAL, BEHAVIOR_DOMAIN, BEHAVIOR_IPCIDR, FORMAT_YAML};
+
+    let entries: Vec<String> = if format == FORMAT_YAML {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum YamlProvider {
+            Map { payload: Vec<String> },
+            List(Vec<String>),
+        }
+        match serde_yaml::from_str::<YamlProvider>(text) {
+            Ok(YamlProvider::Map { payload }) => payload,
+            Ok(YamlProvider::List(items)) => items,
+            Err(e) => {
+                return Err(RuleSetError::Invalid {
+                    tag: tag.to_string(),
+                    message: format!("invalid Mihomo YAML rule provider: {e}"),
+                })
+            }
+        }
+    } else {
+        text.lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+                no_comment
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let mut source_rules = Vec::new();
+    let behavior = behavior.unwrap_or(BEHAVIOR_CLASSICAL);
+    match behavior {
+        BEHAVIOR_DOMAIN => {
+            let mut exact = Vec::new();
+            let mut suffix = Vec::new();
+            for raw in entries {
+                let item = raw.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = item.strip_prefix("+.").or_else(|| item.strip_prefix('.')) {
+                    if !rest.is_empty() {
+                        suffix.push(rest.to_string());
+                    }
+                } else {
+                    exact.push(item.to_string());
+                }
+            }
+            if !exact.is_empty() || !suffix.is_empty() {
+                source_rules.push(SourceRule {
+                    domain: (!exact.is_empty()).then_some(exact),
+                    domain_suffix: (!suffix.is_empty()).then_some(suffix),
+                    ..Default::default()
+                });
+            }
+        }
+        BEHAVIOR_IPCIDR => {
+            let cidrs: Vec<String> = entries
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cidrs.is_empty() {
+                source_rules.push(SourceRule {
+                    ip_cidr: Some(cidrs),
+                    ..Default::default()
+                });
+            }
+        }
+        BEHAVIOR_CLASSICAL => {
+            for raw in entries {
+                if let Some(rule) = parse_classical_provider_entry(&raw) {
+                    source_rules.push(rule);
+                }
+            }
+        }
+        other => {
+            return Err(RuleSetError::Invalid {
+                tag: tag.to_string(),
+                message: format!("unknown Mihomo rule-provider behavior `{other}`"),
+            })
+        }
+    }
+
+    let (domains, ips) = aggregate(&source_rules).map_err(|e| RuleSetError::Invalid {
+        tag: tag.to_string(),
+        message: e,
+    })?;
+    let mut rules = Vec::with_capacity(source_rules.len());
+    for (idx, entry) in source_rules.iter().enumerate() {
+        rules.push(build_rule(entry, idx).map_err(|e| RuleSetError::Invalid {
+            tag: tag.to_string(),
+            message: e,
+        })?);
+    }
+    Ok(CompiledRuleSet {
+        tag: tag.to_string(),
+        domains,
+        ips,
+        rules,
+    })
+}
+
+fn parse_classical_provider_entry(raw: &str) -> Option<SourceRule> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let kind = parts.first()?.to_ascii_uppercase();
+    let value = (*parts.get(1)?).to_string();
+    if value.is_empty() {
+        return None;
+    }
+    let mut rule = SourceRule::default();
+    match kind.as_str() {
+        "DOMAIN" => rule.domain = Some(vec![value]),
+        "DOMAIN-SUFFIX" => rule.domain_suffix = Some(vec![value]),
+        "DOMAIN-KEYWORD" => rule.domain_keyword = Some(vec![value]),
+        "DOMAIN-REGEX" => rule.domain_regex = Some(vec![value]),
+        "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" => rule.ip_cidr = Some(vec![value]),
+        "SRC-IP-CIDR" | "SRC-IP-CIDR6" => rule.source_ip_cidr = Some(vec![value]),
+        "DST-PORT" => rule.port = value.parse::<u16>().ok().map(|p| vec![p]),
+        "SRC-PORT" => rule.source_port = value.parse::<u16>().ok().map(|p| vec![p]),
+        "NETWORK" => rule.network = Some(vec![value.to_ascii_lowercase()]),
+        "PROCESS-NAME" => rule.process_name = Some(vec![value]),
+        "PROCESS-PATH" => rule.process_path = Some(vec![value]),
+        _ => return None,
+    }
+    Some(rule)
+}
+
 fn aggregate(entries: &[SourceRule]) -> Result<(DomainMatcher, IpMatcher), String> {
     let mut exact = Vec::new();
     let mut suffix = Vec::new();
@@ -280,8 +419,10 @@ impl RuleSetLoader {
         &self,
         opt: &anovex_option::route::RuleSetOptions,
     ) -> Result<CompiledRuleSet, RuleSetError> {
-        use anovex_option::route::{FORMAT_BINARY, RULESET_INLINE, RULESET_LOCAL, RULESET_REMOTE};
+        use anovex_option::route::{RULESET_INLINE, RULESET_LOCAL, RULESET_REMOTE};
         let tag = opt.tag.as_str();
+        let format = opt.effective_format();
+        let behavior = opt.behavior.as_deref();
         let set_type = if opt.set_type.is_empty() {
             RULESET_INLINE
         } else {
@@ -303,34 +444,26 @@ impl RuleSetLoader {
                         tag: tag.into(),
                         source,
                     })?;
-                if opt.effective_format() == FORMAT_BINARY {
-                    return crate::srs::parse_srs(tag, &bytes);
-                }
-                let text = String::from_utf8(bytes).map_err(|e| RuleSetError::Invalid {
-                    tag: tag.into(),
-                    message: format!("rule set is not valid UTF-8: {e}"),
-                })?;
-                parse_source(tag, &text)
+                self.parse_bytes(tag, &bytes, format, behavior)
             }
             RULESET_REMOTE => {
                 let url = opt.url.as_ref().ok_or_else(|| RuleSetError::Invalid {
                     tag: tag.into(),
                     message: "remote rule set requires `url`".into(),
                 })?;
-                let binary = opt.effective_format() == FORMAT_BINARY;
-                let cache_path = self.cache_path(tag, binary);
+                let cache_path = self.cache_path(tag, format);
                 let downloaded = self.download(url).await;
                 match downloaded {
                     Ok(bytes) => {
                         if let Err(e) = self.write_cache(&cache_path, &bytes).await {
                             tracing::warn!(tag, error = %e, "failed to write rule set cache");
                         }
-                        self.parse_bytes(tag, &bytes, binary)
+                        self.parse_bytes(tag, &bytes, format, behavior)
                     }
                     Err(e) => match tokio::fs::read(&cache_path).await {
                         Ok(bytes) => {
                             tracing::warn!(tag, url, error = %e, "download failed, using cached rule set");
-                            self.parse_bytes(tag, &bytes, binary)
+                            self.parse_bytes(tag, &bytes, format, behavior)
                         }
                         Err(_) => Err(e),
                     },
@@ -352,19 +485,24 @@ impl RuleSetLoader {
         &self,
         tag: &str,
         bytes: &[u8],
-        binary: bool,
+        format: &str,
+        behavior: Option<&str>,
     ) -> Result<CompiledRuleSet, RuleSetError> {
-        if binary {
+        use anovex_option::route::{FORMAT_BINARY, FORMAT_TEXT, FORMAT_YAML};
+        if format == FORMAT_BINARY {
             return crate::srs::parse_srs(tag, bytes);
         }
         let text = std::str::from_utf8(bytes).map_err(|e| RuleSetError::Invalid {
             tag: tag.into(),
             message: format!("rule set is not valid UTF-8: {e}"),
         })?;
-        parse_source(tag, text)
+        match format {
+            FORMAT_YAML | FORMAT_TEXT => parse_mihomo_provider(tag, text, format, behavior),
+            _ => parse_source(tag, text),
+        }
     }
 
-    fn cache_path(&self, tag: &str, binary: bool) -> PathBuf {
+    fn cache_path(&self, tag: &str, format: &str) -> PathBuf {
         let safe: String = tag
             .chars()
             .map(|c| {
@@ -375,7 +513,12 @@ impl RuleSetLoader {
                 }
             })
             .collect();
-        let ext = if binary { "srs" } else { "json" };
+        let ext = match format {
+            "binary" => "srs",
+            "yaml" => "yaml",
+            "text" => "txt",
+            _ => "json",
+        };
         self.cache_dir.join(format!("{safe}.{ext}"))
     }
 
@@ -410,5 +553,53 @@ impl RuleSetLoader {
         let tmp = path.with_extension("tmp");
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mihomo_yaml_and_text_providers_compile_and_match() {
+        let yaml_domain = "payload:\n  - '+.ads.example'\n  - 'exact.example'\n";
+        let set = parse_mihomo_provider("ads", yaml_domain, "yaml", Some("domain"))
+            .expect("yaml domain provider");
+        assert!(set.matches(&MatchContext {
+            domain: Some("sub.ads.example"),
+            ..Default::default()
+        }));
+        assert!(set.matches(&MatchContext {
+            domain: Some("exact.example"),
+            ..Default::default()
+        }));
+        assert!(!set.matches(&MatchContext {
+            domain: Some("clean.example"),
+            ..Default::default()
+        }));
+
+        let text_ipcidr = "# comment\n192.168.0.0/16\n10.0.0.0/8\n";
+        let ip_set = parse_mihomo_provider("lan", text_ipcidr, "text", Some("ipcidr"))
+            .expect("text ipcidr provider");
+        assert!(ip_set.matches(&MatchContext {
+            dest_ip: Some("192.168.1.10".parse().unwrap()),
+            ..Default::default()
+        }));
+        assert!(!ip_set.matches(&MatchContext {
+            dest_ip: Some("1.1.1.1".parse().unwrap()),
+            ..Default::default()
+        }));
+
+        let yaml_classical = "payload:\n  - DOMAIN-SUFFIX,google.com\n  - DST-PORT,443\n";
+        let cls_set = parse_mihomo_provider("cls", yaml_classical, "yaml", Some("classical"))
+            .expect("yaml classical provider");
+        assert!(cls_set.matches(&MatchContext {
+            domain: Some("mail.google.com"),
+            ..Default::default()
+        }));
+        assert!(cls_set.matches(&MatchContext {
+            dest_port: Some(443),
+            ..Default::default()
+        }));
     }
 }

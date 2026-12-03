@@ -54,6 +54,7 @@
 - [x] `PROTO-008` TUIC `0-RTT`（`into_0rtt`）与 `udp_over_stream` + Hysteria2 端口跳跃（`server_ports`、`hop_interval`、`?mport=`）
 - [x] `PROTO-009` Shadowsocks-2022（`2022-blake3-*` TCP+UDP）+ SIP003 插件（`v2ray-plugin`、`obfs-local`）
 - [x] `PROTO-010` VLESS `xtls-rprx-vision` + XUDP（`CMD_MUX`）+ Xray 原生兼容 `vless.tls.reality`（Ed25519 + HMAC-SHA512）+ `tls.utls` 指纹
+- [x] `CFG-005` Mihomo 转换补齐 `rule-providers`（`http`/`file`/`inline`，支持 `yaml`/`text`/`srs` + `anovex-match` 加载器）与逻辑规则（`AND`/`OR`/`NOT` 含嵌套）
 - [x] `DOCS-001` 全仓文档美化排版与真实状态同步（`README.md`、`CHANGELOG.md`、`ROADMAP.md`、`docs/*`、`HANDOFF.md`、`.project/*`）
 
 ---
@@ -62,4 +63,3 @@
 - [ ] `PROTO-011` 入站 `shadowtls` v3（镜像出站 v3 状态机并 E2E）
 - [ ] `PROTO-012` 入站 `ssh`（`russh` server `direct-tcpip`/session）
 - [ ] `MATCH-004` 接口名 / 网络类型（Wi-Fi / Cellular）路由匹配数据源
-- [ ] `CFG-005` Mihomo 转换补齐 `rule-providers` 与逻辑规则（`AND`/`OR`/`NOT`）

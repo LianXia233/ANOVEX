@@ -11,6 +11,12 @@ pub const RULESET_REMOTE: &str = "remote";
 
 pub const FORMAT_SOURCE: &str = "source";
 pub const FORMAT_BINARY: &str = "binary";
+pub const FORMAT_YAML: &str = "yaml";
+pub const FORMAT_TEXT: &str = "text";
+
+pub const BEHAVIOR_DOMAIN: &str = "domain";
+pub const BEHAVIOR_IPCIDR: &str = "ipcidr";
+pub const BEHAVIOR_CLASSICAL: &str = "classical";
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +64,9 @@ pub struct RuleSetOptions {
     pub set_type: String,
     #[serde(default)]
     pub format: Option<String>,
+    /// Mihomo rule-provider behavior (`domain`, `ipcidr`, `classical`) for `yaml`/`text` formats.
+    #[serde(default)]
+    pub behavior: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
