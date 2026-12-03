@@ -12,12 +12,15 @@
 //! without the kernel rules no traffic is redirected to it.
 
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use anovex_common::addr::SocksAddr;
 use async_trait::async_trait;
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use socket2::SockRef;
+use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
@@ -360,7 +363,9 @@ fn recv_from_orig_dst(
     socket: &UdpSocket,
 ) -> std::io::Result<Option<(Vec<u8>, SocketAddr, SocketAddr)>> {
     let mut buf = [0u8; 64 * 1024];
-    let (n, peer) = socket.recv_from(&mut buf)?;
+    // The caller awaits readability first, so a non-blocking try_recv is sufficient
+    // and keeps this fallback signature synchronous on all platforms.
+    let (n, peer) = socket.try_recv_from(&mut buf)?;
     Ok(Some((buf[..n].to_vec(), peer, socket.local_addr()?)))
 }
 
