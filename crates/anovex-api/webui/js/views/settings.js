@@ -4,8 +4,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function settings(ctx) {
     const api = ctx.api;
@@ -127,7 +127,7 @@
     };
 
     /* Vendor presets are just textarea prefill; the exact servers are
-     * persisted in flclash.dns UCI by the backend, so subscription updates
+     * persisted in anovex.dns UCI by the backend, so subscription updates
      * cannot overwrite them. */
     const DNS_PRESETS = {
       ali: [
@@ -404,8 +404,8 @@
       });
     }
     const onThemeChange = function (event) { paintThemeSeg(event.detail); };
-    document.addEventListener('flclash:theme', onThemeChange);
-    ctx.onTeardown(function () { document.removeEventListener('flclash:theme', onThemeChange); });
+    document.addEventListener('anovex:theme', onThemeChange);
+    ctx.onTeardown(function () { document.removeEventListener('anovex:theme', onThemeChange); });
 
     ui.$('[data-act="dashcards"]', root).addEventListener('click', function () {
       if (ctx.openLayoutEditor) ctx.openLayoutEditor();
@@ -494,10 +494,19 @@
         }
       };
       ctx.api.saveConfig(patch)
-        .then(function () {
+        .then(function (reply) {
           ctx.state.config = patch;
           pendingSwitch = {};
-          ui.toast('设置已保存(重启后依然生效)', 'ok');
+          const warnings = (reply && reply.warnings) || [];
+          if (warnings.length) {
+            ui.toast('设置已保存,但以下项被忽略: ' + warnings.join('；'));
+          } else if (reply && reply.restarting) {
+            ui.toast('设置已保存,内核正在重启…', 'ok');
+          } else if (reply && reply.restartRequired) {
+            ui.toast('设置已保存,需重启内核后生效', 'ok');
+          } else {
+            ui.toast('设置已保存', 'ok');
+          }
           return ctx.refreshStatus().catch(function () {});
         })
         .catch(function (error) {
@@ -521,6 +530,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.settings = settings;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.settings = settings;
 })();

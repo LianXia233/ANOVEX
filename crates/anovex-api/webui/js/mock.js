@@ -1,5 +1,5 @@
 /* Demo backend used by ?mock=1 — mirrors the Go service's JSON contract. */
-window.FlClashMock = (function () {
+window.ANOVEXMock = (function () {
   'use strict';
 
   const KB = 1024;
@@ -44,7 +44,7 @@ window.FlClashMock = (function () {
       used: '1.3 GB', total: '600 GB', proxies: 128, groups: 4, rules: 921, active: true
     },
     {
-      id: 'p2', name: '本地备份', type: 'file', url: '/etc/flclash/backup.yaml',
+      id: 'p2', name: '本地备份', type: 'file', url: '/etc/anovex/backup.yaml',
       updatedAt: '昨天', expireDays: 0, usedShare: 0,
       used: '0 B', total: '0 B', proxies: 42, groups: 3, rules: 318, active: false
     }
@@ -222,7 +222,7 @@ window.FlClashMock = (function () {
 
   // Only advance the mock world when mock mode is actually on (?mock=1):
   // the unconditional timer used to idle-spin on every production load.
-  if (window.FlClashConfig && window.FlClashConfig.mock) {
+  if (window.ANOVEXConfig && window.ANOVEXConfig.mock) {
     window.setInterval(tick, 1000);
   }
 
@@ -414,7 +414,7 @@ window.FlClashMock = (function () {
     },
     systemProxy: function () {
       return Promise.resolve({
-        backend: 'flclash',
+        backend: 'anovex',
         mixed_port: 7892,
         clash_api_port: 9097,
         tun_name: '',
@@ -539,7 +539,7 @@ window.FlClashMock = (function () {
      * reach the real backend. */
     diagnostics: function () {
       return Promise.resolve({
-        text: 'flclash diagnostics (demo data)\n' +
+        text: 'anovex diagnostics (demo data)\n' +
               'core: ' + (state.coreType || 'mihomo') + '\n' +
               'running: ' + (state.running ? 'yes' : 'no') + '\n'
       });

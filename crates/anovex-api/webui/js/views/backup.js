@@ -4,8 +4,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function backup(ctx) {
     const api = ctx.api;
@@ -154,6 +154,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.backup = backup;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.backup = backup;
 })();

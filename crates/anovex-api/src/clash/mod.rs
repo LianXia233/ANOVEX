@@ -1,35 +1,120 @@
-//! Clash-compatible control API, extended with the FlClash WebUI contract.
+//! Clash-compatible control API, extended with the ANOVEX WebUI contract.
 //!
 //! This module is a presentation layer only: it never implements proxy logic itself. All data
 //! comes from the runtime's connection tracker, router and typed configuration. Features that
 //! are meaningful only to other cores (e.g. switching between mihomo/sing-box binaries) are
 //! reported honestly rather than faked with success responses.
 
+pub mod logbuf;
+pub mod profiles;
 pub mod system;
+pub mod tasks;
 pub mod warp;
+pub mod webui_ext;
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use anovex_common::connection::ConnectionTracker;
 use anovex_dns::engine::DnsEngine;
 use anovex_dns::router::{DnsQueryMeta, Strategy};
+use anovex_probe::ProbeEngine;
 use anovex_route::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 pub const VERSION: &str = "1.0.0-anovex";
 
-/// Everything the Clash/FlClash endpoints need, assembled once by the runtime.
+/// Rolling traffic sample used by `/status.traffic` and the WebSocket traffic topic.
+pub struct TrafficMeter {
+    inner: Mutex<MeterInner>,
+}
+
+struct MeterInner {
+    last_up: u64,
+    last_down: u64,
+    last_at: Instant,
+    up_rate: u64,
+    down_rate: u64,
+    peak_up: u64,
+    peak_down: u64,
+    history_up: VecDeque<u64>,
+    history_down: VecDeque<u64>,
+}
+
+impl Default for TrafficMeter {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(MeterInner {
+                last_up: 0,
+                last_down: 0,
+                last_at: Instant::now(),
+                up_rate: 0,
+                down_rate: 0,
+                peak_up: 0,
+                peak_down: 0,
+                history_up: VecDeque::with_capacity(60),
+                history_down: VecDeque::with_capacity(60),
+            }),
+        }
+    }
+}
+
+impl TrafficMeter {
+    pub fn sample(&self, up: u64, down: u64) {
+        let mut inner = self.inner.lock();
+        let elapsed = inner.last_at.elapsed().as_secs_f64().max(0.2);
+        if up >= inner.last_up && down >= inner.last_down {
+            inner.up_rate = ((up - inner.last_up) as f64 / elapsed) as u64;
+            inner.down_rate = ((down - inner.last_down) as f64 / elapsed) as u64;
+        }
+        inner.last_up = up;
+        inner.last_down = down;
+        inner.last_at = Instant::now();
+        inner.peak_up = inner.peak_up.max(inner.up_rate);
+        inner.peak_down = inner.peak_down.max(inner.down_rate);
+        if inner.history_up.len() >= 60 {
+            inner.history_up.pop_front();
+            inner.history_down.pop_front();
+        }
+        let up_rate = inner.up_rate;
+        let down_rate = inner.down_rate;
+        inner.history_up.push_back(up_rate);
+        inner.history_down.push_back(down_rate);
+    }
+
+    pub fn snapshot(&self, up: u64, down: u64) -> Value {
+        self.sample(up, down);
+        let inner = self.inner.lock();
+        json!({
+            "up": up,
+            "down": down,
+            "upRate": inner.up_rate,
+            "downRate": inner.down_rate,
+            "peakUp": inner.peak_up,
+            "peakDown": inner.peak_down,
+            "totalUp": up,
+            "totalDown": down,
+            "history": {
+                "up": inner.history_up.iter().copied().collect::<Vec<_>>(),
+                "down": inner.history_down.iter().copied().collect::<Vec<_>>(),
+            },
+        })
+    }
+}
+
+/// Everything the Clash/ANOVEX endpoints need, assembled once by the runtime.
 #[derive(Clone)]
 pub struct ClashState {
     pub connections: Arc<ConnectionTracker>,
@@ -48,6 +133,25 @@ pub struct ClashState {
     pub http_port: Option<u16>,
     pub startup_warnings: Vec<String>,
     pub shutdown: CancellationToken,
+    pub probe: Arc<ProbeEngine>,
+    /// Path of the live TOML configuration; profile/config writes restart from here.
+    pub config_path: Option<PathBuf>,
+    /// Default outbound from the configuration (`route.final`), restored in rule mode.
+    pub default_final: String,
+    /// GLOBAL selector's current member (Clash semantics).
+    pub global_selected: Arc<RwLock<String>>,
+    /// True when the process runs under `anovex run --supervise`.
+    pub supervised: bool,
+    pub profiles: Arc<profiles::ProfileStore>,
+    pub tasks: Arc<tasks::TaskRegistry>,
+    pub traffic: Arc<TrafficMeter>,
+    /// Last measured delay per node (ms, 0 = timeout).
+    pub latency: Arc<RwLock<HashMap<String, u32>>>,
+    /// Route rules snapshot for the WebUI rules page.
+    pub rules: Arc<Vec<Value>>,
+    pub ip_info: Arc<RwLock<Option<Value>>>,
+    pub ip_refreshing: Arc<AtomicBool>,
+    pub ip_sampled_at: Arc<AtomicU64>,
 }
 
 impl ClashState {
@@ -55,9 +159,9 @@ impl ClashState {
         self.started.elapsed().as_secs()
     }
 
-    fn authorized_rest(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn authorized_rest(&self, headers: &HeaderMap) -> bool {
         let token = headers
-            .get("x-flclash-secret")
+            .get("x-anovex-secret")
             .and_then(|v| v.to_str().ok())
             .or_else(|| {
                 headers
@@ -119,7 +223,8 @@ pub(crate) fn resolved_host(
 fn proxy_groups(state: &ClashState) -> Value {
     let mut groups = Vec::new();
     let mut nodes = Vec::new();
-    let default_tag = state.router.default_outbound_tag().unwrap_or_default();
+    let global_now = state.global_selected.read().clone();
+    let latencies = state.latency.read().clone();
     for tag in state.router.tags() {
         let Some(outbound) = state.router.outbound(&tag) else {
             continue;
@@ -137,10 +242,25 @@ fn proxy_groups(state: &ClashState) -> Value {
                 "now": info.current,
                 "timeout": 5000,
                 "count": info.members.len(),
-                "nodes": info.members.iter().map(|m| json!({"name": m, "delay": 0})).collect::<Vec<_>>(),
+                "selectable": info.selectable,
+                "nodes": info.members.iter().map(|m| json!({
+                    "name": m,
+                    "delay": latencies.get(m).copied().unwrap_or(0),
+                    "tested": latencies.contains_key(m),
+                })).collect::<Vec<_>>(),
             }));
         } else {
-            nodes.push(json!({"name": tag, "type": kind, "group": "", "groups": []}));
+            let delay = latencies.get(&tag).copied().unwrap_or(0);
+            nodes.push(json!({
+                "name": tag,
+                "type": kind,
+                "delay": delay,
+                "tested": latencies.contains_key(&tag),
+                "group": "",
+                "groups": [],
+                "selectable": false,
+                "isGroup": false,
+            }));
         }
     }
     // GLOBAL group as Clash dashboards expect.
@@ -148,27 +268,26 @@ fn proxy_groups(state: &ClashState) -> Value {
     groups.push(json!({
         "name": "GLOBAL",
         "type": "select",
-        "now": default_tag,
+        "now": global_now,
         "timeout": 5000,
         "count": all_names.len(),
-        "nodes": all_names.iter().map(|n| json!({"name": n, "delay": 0})).collect::<Vec<_>>(),
+        "selectable": true,
+        "nodes": all_names.iter().map(|n| {
+            let delay = latencies.get(n).copied().unwrap_or(0);
+            json!({"name": n, "delay": delay, "tested": latencies.contains_key(n)})
+        }).collect::<Vec<_>>(),
     }));
-    json!({"groups": groups, "nodes": nodes})
+    json!({
+        "running": true,
+        "mode": state.mode.read().clone(),
+        "groups": groups,
+        "nodes": nodes,
+    })
 }
 
 fn traffic_snapshot(state: &ClashState) -> Value {
     let (up, down) = state.connections.totals();
-    json!({
-        "up": up,
-        "down": down,
-        "upRate": 0,
-        "downRate": 0,
-        "peakUp": 0,
-        "peakDown": 0,
-        "totalUp": up,
-        "totalDown": down,
-        "history": {"up": [], "down": []},
-    })
+    state.traffic.snapshot(up, down)
 }
 
 fn memory_snapshot() -> Value {
@@ -185,8 +304,161 @@ fn memory_snapshot() -> Value {
     json!({"rss": rss, "app": rss, "core": rss})
 }
 
+pub(crate) fn config_json(state: &ClashState) -> Value {
+    state.system.config.clone()
+}
+
+fn dns_addresses(entries: &[Value]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    entry
+                        .get("address")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    let server = entry.get("server")?.as_str()?;
+                    let port = entry.get("server_port").and_then(|v| v.as_u64());
+                    Some(match port {
+                        Some(port) => format!("{server}:{port}"),
+                        None => server.to_string(),
+                    })
+                })
+        })
+        .collect()
+}
+
+/// Maps the typed DNS options onto the object the WebUI settings page reads.
+pub(crate) fn ui_dns(state: &ClashState) -> Value {
+    let cfg = config_json(state);
+    let dns = cfg.get("dns").cloned().unwrap_or_else(|| json!({}));
+    let servers = dns
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let psn = dns
+        .get("proxy_server_nameserver")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let listen_port = dns.get("listen_port").and_then(|v| v.as_u64());
+    json!({
+        "enable": listen_port.is_some() || !servers.is_empty(),
+        "enhanced-mode": "redir-host",
+        "nameserver": dns_addresses(&servers),
+        "default-nameserver": [],
+        "fake-ip-range": "",
+        "fake-ip-filter": [],
+        "fallback": [],
+        "proxy-server-nameserver": dns_addresses(&psn),
+        "direct-nameserver": [],
+        "ipv6": true,
+        "fallback-filter": {"geoip": false, "geoip-code": "", "ipcidr": [], "domain": []},
+        "nameserver-policy": {},
+        "listen": dns.get("listen").cloned().unwrap_or(json!("")),
+        "listen_port": listen_port,
+    })
+}
+
+pub(crate) fn local_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| {
+            sock.connect("8.8.8.8:80")?;
+            sock.local_addr()
+        })
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_default()
+}
+
+fn inbound_flag(state: &ClashState, predicate: impl Fn(&str, &Value) -> bool) -> bool {
+    config_json(state)
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter().any(|inbound| {
+                let kind = inbound.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                predicate(kind, inbound)
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn has_tun(state: &ClashState) -> bool {
+    inbound_flag(state, |kind, _| kind == "tun")
+}
+
+pub(crate) fn allow_lan(state: &ClashState) -> bool {
+    inbound_flag(state, |_, inbound| {
+        matches!(
+            inbound.get("listen").and_then(|v| v.as_str()).unwrap_or(""),
+            "0.0.0.0" | "::" | "[::]"
+        )
+    })
+}
+
+pub(crate) fn log_level(state: &ClashState) -> String {
+    config_json(state)
+        .get("log")
+        .and_then(|log| log.get("level"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("info")
+        .to_string()
+}
+
+fn active_profile(state: &ClashState) -> Value {
+    state
+        .profiles
+        .active_id()
+        .and_then(|id| state.profiles.get_json(&id))
+        .unwrap_or(Value::Null)
+}
+
 fn status_snapshot(state: &ClashState) -> Value {
     let views = state.connections.views();
+    let ip_info = state.ip_info.read().clone();
+    let outbound_ip = ip_info
+        .as_ref()
+        .and_then(|i| i.get("ip"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let outbound_ip6 = ip_info
+        .as_ref()
+        .and_then(|i| i.get("ip6"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let country_code = ip_info
+        .as_ref()
+        .and_then(|i| i.get("country_code").or_else(|| i.get("countryCode")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let organization = ip_info
+        .as_ref()
+        .and_then(|i| i.get("isp").or_else(|| i.get("org")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let quality = json!({
+        "type": ip_info
+            .as_ref()
+            .and_then(|i| i.get("quality_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知"),
+        "level": ip_info
+            .as_ref()
+            .and_then(|i| i.get("quality_level"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("检测中"),
+    });
+    let groups = proxy_groups(state);
     json!({
         "running": true,
         "version": VERSION,
@@ -198,16 +470,41 @@ fn status_snapshot(state: &ClashState) -> Value {
         "stats": {
             "connections": views.len(),
             "requests": 0,
-            "dns": 0,
+            "dns": logbuf::total(),
         },
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
         "httpPort": state.http_port,
+        "outboundIp": outbound_ip,
+        "outboundIp6": outbound_ip6,
+        "countryCode": country_code,
+        "organization": organization,
+        "ipInfo": ip_info.unwrap_or(Value::Null),
+        "quality": quality,
+        "ipRefreshing": state.ip_refreshing.load(Ordering::Relaxed),
+        "ipSampledAt": state.ip_sampled_at.load(Ordering::Relaxed),
+        "localIp": local_ip(),
+        "systemProxy": false,
+        "tun": has_tun(state),
+        "allowLan": allow_lan(state),
+        "ipv6": true,
+        "logLevel": log_level(state),
+        "coreType": "anovex",
+        "coreVersion": VERSION,
+        "dnsMode": "redir-host",
+        "tunStack": "mixed",
+        "firewallBackend": "",
+        "proxyMode": "rule",
+        "ipv6Mode": "proxy",
+        "quic": "proxy",
+        "dns": ui_dns(state),
+        "profile": active_profile(state),
         "proxyGroups": {
             "count": state.router.tags().len(),
-            "groups": proxy_groups(state)["groups"].clone(),
+            "timeout": 5000,
+            "groups": groups["groups"].clone(),
         },
-        "apiVersion": 1,
+        "apiVersion": "1.0.0",
         "services": [],
         "startupWarnings": state.startup_warnings,
     })
@@ -221,6 +518,7 @@ async fn status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Respons
     if !s.authorized_rest(&headers) {
         return deny();
     }
+    webui_ext::kick_ip_refresh(&s);
     Json(status_snapshot(&s)).into_response()
 }
 
@@ -251,39 +549,104 @@ async fn proxies(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Respon
     Json(proxy_groups(&s)).into_response()
 }
 
+fn epoch_from_iso(text: &str) -> Option<u64> {
+    // Connection views use `YYYY-MM-DDTHH:MM:SSZ`.
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let year = num(0..4)?;
+    let month = num(5..7)?;
+    let day = num(8..10)?;
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    let second = num(17..19)?;
+    let days = days_from_civil(year, month as u32, day as u32);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    (secs >= 0).then_some(secs as u64)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn connections_snapshot(state: &ClashState) -> Value {
+    let now = tasks::unix_now();
+    let list: Vec<Value> = state
+        .connections
+        .views()
+        .iter()
+        .map(|v| {
+            let started = epoch_from_iso(&v.start).unwrap_or(now);
+            json!({
+                "id": v.id,
+                "host": resolved_host(state, v),
+                "port": v.metadata.destination_port,
+                "rule": v.rule,
+                "chain": v.chains.join(" > "),
+                "source": format!("{}:{}", v.metadata.source_ip, v.metadata.source_port),
+                "up": v.upload,
+                "down": v.download,
+                "startTime": started,
+                "network": v.metadata.network,
+                "process": v.metadata.process_path,
+                "duration": now.saturating_sub(started),
+                "closed": v.closed,
+                "aclAction": system::acl_action_for(state, v),
+            })
+        })
+        .collect();
+    Value::Array(list)
+}
+
+pub(crate) fn apply_mode(state: &ClashState, mode: &str) -> Result<(), String> {
+    let target = match mode {
+        "rule" => state.default_final.clone(),
+        "global" => state.global_selected.read().clone(),
+        "direct" => {
+            // Prefer the conventional tag, then any outbound whose kind is Direct.
+            if state.router.outbound("direct").is_some() {
+                "direct".to_string()
+            } else {
+                state
+                    .router
+                    .tags()
+                    .into_iter()
+                    .find(|tag| {
+                        state
+                            .router
+                            .outbound(tag)
+                            .map(|ob| matches!(ob.kind(), anovex_route::OutboundKind::Direct))
+                            .unwrap_or(false)
+                    })
+                    .ok_or_else(|| "配置中没有 direct 出站，无法切换到直连模式".to_string())?
+            }
+        }
+        other => return Err(format!("unknown mode `{other}`")),
+    };
+    if state.router.outbound(&target).is_none() {
+        return Err(format!("missing outbound `{target}` for `{mode}` mode"));
+    }
+    state
+        .router
+        .set_default_outbound(&target)
+        .map_err(|e| e.to_string())?;
+    *state.mode.write() = mode.to_string();
+    Ok(())
+}
+
 async fn connections(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let views = s.connections.views();
-    let list: Vec<Value> = views
-        .iter()
-        .map(|v| {
-            json!({
-                "id": v.id,
-                "host": resolved_host(&s, v),
-                "port": v.metadata.destination_port,
-                "rule": v.rule,
-                "chain": v.chains,
-                "source": format!("{}:{}", v.metadata.source_ip, v.metadata.source_port),
-                "up": v.upload,
-                "down": v.download,
-                "startTime": 0,
-                "network": v.metadata.network,
-                "process": v.metadata.process_path,
-                "duration": 0,
-                "closed": v.closed,
-                "aclAction": system::acl_action_for(&s, v),
-            })
-        })
-        .collect();
-    Json(json!({
-        "downloadTotal": s.connections.totals().1,
-        "uploadTotal": s.connections.totals().0,
-        "connections": list,
-        "memory": memory_snapshot(),
-    }))
-    .into_response()
+    Json(connections_snapshot(&s)).into_response()
 }
 
 async fn close_connection(
@@ -328,21 +691,37 @@ async fn select_proxy(
         return deny();
     }
     if body.group == "GLOBAL" {
-        return match s.router.set_default_outbound(&body.name) {
-            Ok(()) => Json(json!({"ok": true})).into_response(),
-            Err(e) => (
+        if s.router.outbound(&body.name).is_none() {
+            return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": e.to_string()})),
+                Json(json!({"ok": false, "error": "outbound not found"})),
             )
-                .into_response(),
-        };
+                .into_response();
+        }
+        *s.global_selected.write() = body.name.clone();
+        if s.mode.read().as_str() == "global" {
+            if let Err(e) = s.router.set_default_outbound(&body.name) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": e.to_string()})),
+                )
+                    .into_response();
+            }
+        }
+        return Json(json!({"ok": true, "group": "GLOBAL", "name": body.name})).into_response();
     }
     match s
         .router
         .outbound(&body.group)
         .and_then(|o| o.select_member(&body.name).ok().map(|_| ()))
     {
-        Some(()) => Json(json!({"ok": true})).into_response(),
+        Some(()) => Json(json!({
+            "ok": true,
+            "group": body.group,
+            "name": body.name,
+            "pending": false,
+        }))
+        .into_response(),
         None => (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": "group or member not found / not selectable"})),
@@ -355,7 +734,7 @@ async fn select_proxy(
 struct DelayRequest {
     name: String,
     #[serde(default, rename = "group")]
-    _group: Option<String>,
+    group: Option<String>,
 }
 
 async fn test_delay(
@@ -366,40 +745,92 @@ async fn test_delay(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Delay testing through the proxy requires the real probe engine against the node's own
-    // endpoint; that binding lives in the runtime, not in this presentation layer. Report an
-    // explicit unsupported status rather than returning a fabricated latency.
-    unsupported(&format!("proxy delay test for `{}`", body.name))
+    let _ = &body.group;
+    match webui_ext::delay_for_node(&s, &body.name).await {
+        Ok(value) => Json(json!({
+            "name": body.name,
+            "value": value,
+            "delay": value,
+            "tested": true,
+        }))
+        .into_response(),
+        Err(error) => Json(json!({
+            "name": body.name,
+            "value": 0,
+            "delay": 0,
+            "tested": true,
+            "error": error,
+        }))
+        .into_response(),
+    }
+}
+
+async fn group_delay(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<GroupDelayRequest>,
+) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let members: Vec<String> = s
+        .router
+        .outbound(&body.group)
+        .and_then(|outbound| outbound.group_info().map(|info| info.members))
+        .unwrap_or_default();
+    let mut delays = serde_json::Map::new();
+    for member in members {
+        let value = webui_ext::delay_for_node(&s, &member).await.unwrap_or(0);
+        delays.insert(member, json!(value));
+    }
+    Json(Value::Object(delays)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupDelayRequest {
+    group: String,
 }
 
 async fn rules(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Rule introspection is not exposed by Router yet; report empty with a clear marker rather
-    // than inventing rule payloads.
-    Json(json!({"rules": [], "supported": false})).into_response()
+    Json(json!({"rules": s.rules.as_ref()})).into_response()
+}
+
+pub(crate) fn ui_config(state: &ClashState) -> Value {
+    json!({
+        "mode": state.mode.read().clone(),
+        "proxyMode": "rule",
+        "ipv6Mode": "proxy",
+        "quic": "proxy",
+        "mixedPort": state.mixed_port,
+        "socksPort": state.socks_port,
+        "httpPort": state.http_port,
+        "logLevel": log_level(state),
+        "allowLan": allow_lan(state),
+        "ipv6": true,
+        "tun": has_tun(state),
+        "tunStack": "mixed",
+        "firewallBackend": "",
+        "coreType": "anovex",
+        "dnsMode": "redir-host",
+        "dns": ui_dns(state),
+    })
 }
 
 async fn config(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    Json(json!({
-        "mode": s.mode.read().clone(),
-        "mixedPort": s.mixed_port,
-        "socksPort": s.socks_port,
-        "httpPort": s.http_port,
-        "logLevel": "info",
-    }))
-    .into_response()
+    Json(ui_config(&s)).into_response()
 }
 
 async fn dns_config(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    Json(json!({"running": true, "dns": {"enable": true, "nameserver": []}})).into_response()
+    Json(json!({"running": s.dns.is_some(), "dns": ui_dns(&s)})).into_response()
 }
 
 async fn dns_resolve(
@@ -543,9 +974,9 @@ async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
         return deny();
     }
     Json(json!({
-        "enabled": true,
-        "rulesActive": true,
-        "tun": false,
+        "enabled": false,
+        "rulesActive": false,
+        "tun": has_tun(&s),
     }))
     .into_response()
 }
@@ -569,25 +1000,26 @@ async fn logs(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response 
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Log streaming is not wired into the Clash presentation layer yet; return an empty feed
-    // with an explicit marker instead of fabricating log lines.
-    Json(json!({"logs": [], "supported": false})).into_response()
+    Json(logbuf::snapshot(logbuf::CAPACITY)).into_response()
 }
 
 async fn tasks(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Background tasks (e.g. subscription updates) are not part of the native TOML model.
-    Json(json!({"tasks": []})).into_response()
+    let tasks: Vec<Value> = s.tasks.list().iter().map(|task| task.to_json()).collect();
+    Json(json!({"tasks": tasks})).into_response()
 }
 
 async fn hello() -> Response {
     Json(json!({"hello": "clash", "core": "anovex"})).into_response()
 }
 
-/// Builds the complete Clash WebUI router, mounted under `/flclash/api` by the caller.
+/// Builds the complete Clash WebUI router, mounted under `/anovex/api` by the caller.
 pub fn router(state: Arc<ClashState>) -> AxumRouter {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        webui_ext::spawn_profile_scheduler(Arc::clone(&state));
+    }
     AxumRouter::new()
         .route("/", get(hello))
         .route("/status", get(status))
@@ -596,7 +1028,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/proxies", get(proxies))
         .route("/proxies/select", post(select_proxy))
         .route("/proxies/delay", post(test_delay))
-        .route("/proxies/group-delay", post(test_delay))
+        .route("/proxies/group-delay", post(group_delay))
         .route("/connections", get(connections).delete(close_all))
         .route("/connections/{id}", axum::routing::delete(close_connection))
         .route("/rules", get(rules))
@@ -613,6 +1045,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/dns/upstreams", get(dns_upstreams))
         .route("/ws", get(ws::websocket))
         .merge(system::router())
+        .merge(webui_ext::router())
         .merge(warp::router())
         .fallback(not_implemented)
         .with_state(state)

@@ -6,8 +6,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function dnsAdvanced(ctx) {
     const api = ctx.api;
@@ -157,6 +157,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.dnsAdvanced = dnsAdvanced;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.dnsAdvanced = dnsAdvanced;
 })();

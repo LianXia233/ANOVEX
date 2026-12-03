@@ -1,6 +1,6 @@
 //! DNS engine observability + AtomDNS-aligned capabilities E2E:
-//! - `/flclash/api/dns/upstreams`: per-upstream stats, cache hit ratio, hot-domain ranking
-//! - `/flclash/api/dns/queries`: WebUI-shaped query log
+//! - `/anovex/api/dns/upstreams`: per-upstream stats, cache hit ratio, hot-domain ranking
+//! - `/anovex/api/dns/queries`: WebUI-shaped query log
 //! - `[dns.prewarm]` requery keeps hot domains warm without any client query
 //! - DNS rules with `source_ip_cidr`: client-IP-based routing for DNS server inbound queries
 
@@ -60,7 +60,7 @@ async fn recording_upstream(queries: Arc<Mutex<Vec<String>>>) -> u16 {
 fn auth_client(secret: &str) -> reqwest::Client {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        "x-flclash-secret",
+        "x-anovex-secret",
         reqwest::header::HeaderValue::from_str(secret).unwrap(),
     );
     reqwest::Client::builder()
@@ -104,7 +104,7 @@ final = "direct"
     let cfg = Config::parse_str(&text).expect("config parses");
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let client = auth_client("k");
-    let base = format!("http://127.0.0.1:{clash_port}/flclash/api");
+    let base = format!("http://127.0.0.1:{clash_port}/anovex/api");
 
     // Drive a real query through the DNS server inbound (UDP, from 127.0.0.1).
     let mut query = Message::new_query(

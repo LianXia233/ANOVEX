@@ -4,8 +4,8 @@
 (function () {
   'use strict';
 
-  const ui = window.FlClashUI;
-  const icon = window.FlClashIcons.svg;
+  const ui = window.ANOVEXUI;
+  const icon = window.ANOVEXIcons.svg;
 
   function profiles(ctx) {
     const api = ctx.api;
@@ -74,7 +74,16 @@
           button.classList.add('is-spinning');
           api.updateProfile(id)
             .then(settle)
-            .then(function () { ui.toast('订阅已更新', 'ok'); return ctx.reloadProfiles(); })
+            .then(function (reply) {
+              if (reply && reply.restartRequired) {
+                ui.toast('订阅已更新并写入，但内核未以 --supervise 运行，需重启内核后生效', 'error');
+              } else if (reply && reply.restarting) {
+                ui.toast('订阅已更新，内核正在重启…', 'ok');
+              } else {
+                ui.toast('订阅已更新', 'ok');
+              }
+              return ctx.reloadProfiles();
+            })
             .catch(function (error) { ui.toast('更新失败: ' + error.message, 'error'); })
             .then(function () { button.classList.remove('is-spinning'); });
         });
@@ -181,7 +190,16 @@
           button.disabled = true;
           api.applyProfile(button.getAttribute('data-apply'))
             .then(settle)
-            .then(function () { ui.toast('配置已启用,内核已加载', 'ok'); return ctx.reloadProfiles(); })
+            .then(function (reply) {
+              if (reply && reply.restartRequired) {
+                ui.toast('配置已写入,但内核未以 --supervise 运行,需重启内核后生效', 'error');
+              } else if (reply && reply.restarting) {
+                ui.toast('配置已应用,内核正在重启…', 'ok');
+              } else {
+                ui.toast('配置已启用,内核已加载', 'ok');
+              }
+              return ctx.reloadProfiles();
+            })
             .catch(function (error) { ui.toast('启用失败: ' + error.message, 'error'); button.disabled = false; });
         });
       });
@@ -341,6 +359,6 @@
     return root;
   }
 
-  window.FlClashViews = window.FlClashViews || {};
-  window.FlClashViews.profiles = profiles;
+  window.ANOVEXViews = window.ANOVEXViews || {};
+  window.ANOVEXViews.profiles = profiles;
 })();

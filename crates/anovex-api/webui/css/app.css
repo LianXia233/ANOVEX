@@ -1,4 +1,4 @@
-/* FlClash WebUI — design system & shell. Tokens mirror the desktop client:
+/* ANOVEX WebUI — design system & shell. Tokens mirror the desktop client:
  * light/dark Material palettes, 24px cards, pill segments, nav rail. */
 
 :root {
@@ -359,7 +359,7 @@ svg { display: block; }
 
 .dashboard .card.is-hidden { display: none; }
 
-/* Bottom nav (mobile) — FlClash floating pill with sliding highlight. */
+/* Bottom nav (mobile) — ANOVEX floating pill with sliding highlight. */
 .bottom-nav {
   display: none;
   position: fixed;

@@ -1,4 +1,4 @@
-//! FlClash WebUI WebSocket protocol: in-band auth, topic subscription and snapshot push.
+//! ANOVEX WebUI WebSocket protocol: in-band auth, topic subscription and snapshot push.
 //!
 //! Wire format (all JSON text frames):
 //!   client -> server: {"type":"hello","protocol":1,"capabilities":[...],"client":"webui"}
@@ -20,7 +20,7 @@ use axum::response::Response;
 use futures::SinkExt;
 use serde_json::{json, Value};
 
-use super::{proxy_groups, resolved_host, status_snapshot, traffic_snapshot, ClashState};
+use super::{logbuf, proxy_groups, resolved_host, status_snapshot, traffic_snapshot, ClashState};
 
 fn close_frame(code: u16, reason: &str) -> Message {
     Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -67,6 +67,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
     let mut authenticated = !auth_required;
     let mut topics: Vec<String> = Vec::new();
     let mut seq: u64 = 0;
+    let mut last_log_seq: u64 = 0;
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -77,7 +78,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
                 if !authenticated || topics.is_empty() {
                     continue;
                 }
-                if push_topics(&mut socket, &state, &topics, &mut seq, &boot_id).await.is_err() {
+                if push_topics(&mut socket, &state, &topics, &mut seq, &mut last_log_seq, &boot_id).await.is_err() {
                     break;
                 }
             }
@@ -124,7 +125,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
                         }
                         let _ = send_json(&mut socket, &json!({"type":"subscribed","topics":topics})).await;
                         // Immediate snapshot on subscription, as the WebUI expects.
-                        if push_topics(&mut socket, &state, &topics, &mut seq, &boot_id).await.is_err() {
+                        if push_topics(&mut socket, &state, &topics, &mut seq, &mut last_log_seq, &boot_id).await.is_err() {
                             break;
                         }
                     }
@@ -141,7 +142,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
                     }
                     "pong" | "ack" => {}
                     "sync" => {
-                        if authenticated && push_topics(&mut socket, &state, &topics, &mut seq, &boot_id).await.is_err() {
+                        if authenticated && push_topics(&mut socket, &state, &topics, &mut seq, &mut last_log_seq, &boot_id).await.is_err() {
                             break;
                         }
                     }
@@ -160,8 +161,10 @@ async fn push_topics(
     state: &Arc<ClashState>,
     topics: &[String],
     seq: &mut u64,
+    last_log_seq: &mut u64,
     boot_id: &str,
 ) -> Result<(), ()> {
+    super::webui_ext::kick_ip_refresh(state);
     if topics.iter().any(|t| t == "status") {
         let status = status_snapshot(state);
         let frame = json!({
@@ -214,14 +217,30 @@ async fn push_topics(
         send_json(socket, &frame).await.map_err(|_| ())?;
     }
     if topics.iter().any(|t| t == "logs") {
-        // Log streaming is not wired into this presentation layer yet; send an empty snapshot
-        // with an explicit marker so the UI cannot mistake it for a live log feed.
-        let frame = json!({
-            "type": "logs.append",
-            "data": {"lines": [], "supported": false},
-            "sequence": *seq,
-        });
-        send_json(socket, &frame).await.map_err(|_| ())?;
+        let (lines, last) = logbuf::since_seq(*last_log_seq, 300);
+        if !lines.is_empty() {
+            *last_log_seq = last;
+            let frame = json!({
+                "type": "logs.append",
+                "data": {"lines": lines, "supported": true},
+                "sequence": *seq,
+            });
+            send_json(socket, &frame).await.map_err(|_| ())?;
+        }
+    }
+    if topics.iter().any(|t| t == "tasks") {
+        let now = super::tasks::unix_now();
+        for task in state.tasks.list() {
+            if task.state != "running" && now.saturating_sub(task.updated) > 10 {
+                continue;
+            }
+            let frame = json!({
+                "type": "task",
+                "data": task.to_json(),
+                "sequence": *seq,
+            });
+            send_json(socket, &frame).await.map_err(|_| ())?;
+        }
     }
     let _ = boot_id;
     *seq = seq.wrapping_add(1);

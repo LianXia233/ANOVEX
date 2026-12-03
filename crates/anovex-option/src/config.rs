@@ -21,7 +21,7 @@ pub const BACKOFF_MODES: &[&str] = &["exponential", "fixed", "linear"];
 /// `external_controller` is omitted. A high port keeps it clear of privileged listeners.
 pub const DEFAULT_WEBUI_CONTROLLER: &str = "127.0.0.1:9090";
 /// Path under which the built-in WebUI is served on the Clash API listener.
-pub const WEBUI_PATH: &str = "/flclash/";
+pub const WEBUI_PATH: &str = "/anovex/";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -454,10 +454,9 @@ pub fn apply_env_overrides(table: &mut Table) -> Result<(), ConfigError> {
     for (path, value) in overrides {
         let segments: Vec<&str> = path.split("__").collect();
         if segments.len() < 2 {
-            return Err(ConfigError::invalid(
-                format!("env {PREFIX}{path}"),
-                "environment override must use SECTION__FIELD form (e.g. ANOVEX_log__level)",
-            ));
+            // Internal process variables (ANOVEX_CONFIG_PATH / ANOVEX_SUPERVISED /
+            // ANOVEX_PROFILE_DIR) share the prefix but are not config overrides.
+            continue;
         }
         let parsed = parse_scalar(&value);
         set_path(table, &segments, parsed)
