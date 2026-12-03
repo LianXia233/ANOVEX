@@ -49,7 +49,7 @@
             '<div class="row"><span class="profile-name">' + ui.esc(item.name) + '</span>' +
               (item.active ? '<span class="chip is-ok"><i class="chip-dot"></i>使用中</span>' : '') +
               '<span class="chip">' + (isLocal ? '本地' : '订阅') + '</span>' +
-              (item.singboxReady ? '<span class="chip chip-plain">mihomo + sing-box</span>' : '') +
+              (item.singboxReady ? '<span class="chip chip-plain">ANOVEX</span>' : '') +
               (item.interval >= 60 ? '<span class="chip chip-plain">自动 ' + Math.round(item.interval / 60) + ' 分钟</span>' : '') + '</div>' +
             '<div class="profile-meta"><span>更新于 ' + ui.esc(item.updatedAt || '—') + '</span>' +
               (item.expireDays ? '<span>剩余 ' + ui.esc(item.expireDays) + ' 天</span>' : '') +

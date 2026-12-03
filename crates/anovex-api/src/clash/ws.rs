@@ -51,6 +51,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
             "protocol": 1,
             "server": {"bootId": boot_id},
             "authRequired": auth_required,
+            "capabilities": super::capabilities::capabilities(true),
         }
     });
     if send_json(&mut socket, &hello).await.is_err() {

@@ -78,7 +78,7 @@
       const node = ui.$('[data-role="core"]', root);
       if (!node) return;
       if (info && info.running === false) node.textContent = '未运行';
-      else if (info && info.version) node.textContent = info.version + (info.meta ? ' (Meta)' : '');
+      else if (info && info.version) node.textContent = info.version;
     }).catch(function () { /* keep sampled value */ });
 
     ui.$('[data-act="geo"]', root).addEventListener('click', function () {

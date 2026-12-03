@@ -5,6 +5,7 @@
 //! are meaningful only to other cores (e.g. switching between mihomo/sing-box binaries) are
 //! reported honestly rather than faked with success responses.
 
+pub mod capabilities;
 pub mod logbuf;
 pub mod profiles;
 pub mod system;

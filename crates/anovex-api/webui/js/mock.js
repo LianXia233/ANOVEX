@@ -17,12 +17,13 @@ window.ANOVEXMock = (function () {
     socksPort: 7891,
     httpPort: 7892,
     logLevel: 'info',
-    coreType: 'mihomo',
+    coreType: 'anovex',
+    coreVersion: '1.0.0-anovex',
     dnsMode: 'fake-ip',
     tunStack: 'mixed',
     firewallBackend: 'nftables',
     updateState: 'idle',
-    updateCore: 'mihomo',
+    updateCore: 'anovex',
     startedAt: Date.now() - 1000 * 60 * 48,
     upRate: 42 * KB,
     downRate: 1.4 * MB,
@@ -268,7 +269,7 @@ window.ANOVEXMock = (function () {
       ipv6Enabled: state.ipv6,
       logLevel: state.logLevel,
       coreType: state.coreType,
-      coreVersion: state.coreType === 'sing-box' ? 'v1.11.0' : 'v1.19.33',
+      coreVersion: state.coreVersion,
       dnsMode: state.dnsMode,
       tunStack: state.tunStack,
       firewallBackend: state.firewallBackend,
@@ -540,7 +541,7 @@ window.ANOVEXMock = (function () {
     diagnostics: function () {
       return Promise.resolve({
         text: 'anovex diagnostics (demo data)\n' +
-              'core: ' + (state.coreType || 'mihomo') + '\n' +
+              'core: anovex\n' +
               'running: ' + (state.running ? 'yes' : 'no') + '\n'
       });
     },
@@ -552,31 +553,23 @@ window.ANOVEXMock = (function () {
     },
     coreInfo: function () {
       return Promise.resolve({
-        active: state.coreType,
-        mihomo_installed: true,
-        singbox_installed: true,
-        mihomo_version: 'v1.19.33',
-        singbox_version: 'v1.11.0'
+        active: 'anovex',
+        core: 'anovex',
+        coreType: 'anovex',
+        coreVersion: state.coreVersion,
+        displayName: 'ANOVEX',
+        available: ['anovex']
       });
     },
-    coreUpdate: function (core) {
-      state.updateCore = core || 'mihomo';
-      state.updateState = 'running';
-      const self = this;
-      window.setTimeout(function () {
-        state.updateState = 'done';
-        if (self && state.coreType === state.updateCore) { /* no-op */ }
-      }, 2600);
-      return Promise.resolve({ code: 0, state: 'running', core: state.updateCore });
+    coreUpdate: function () {
+      return Promise.reject(new Error('ANOVEX 内核请通过 Release 产物更新'));
     },
     coreUpdateStatus: function () {
       return Promise.resolve({
-        state: state.updateState,
-        core_type: state.coreType,
-        core_version: state.coreType === 'sing-box' ? 'v1.11.0' : 'v1.19.33',
-        log: state.updateState === 'done'
-          ? '[update] installed: ' + (state.updateCore === 'sing-box' ? 'sing-box 1.11.0' : 'mihomo 1.19.33') + '\n[update] done'
-          : '[update] downloading…'
+        state: 'idle',
+        core_type: 'anovex',
+        core_version: state.coreVersion,
+        log: ''
       });
     },
     warpStatus: function () {
@@ -621,12 +614,9 @@ window.ANOVEXMock = (function () {
         mtu: (body && body.mtu) || 1280
       });
     },
-    coreSwitch: function (core) {
-      if (core !== 'mihomo' && core !== 'sing-box') {
-        return Promise.reject(new Error('未知内核类型'));
-      }
-      state.coreType = core;
-      return Promise.resolve({ code: 0, core: core, running: state.running });
+    coreSwitch: function () {
+      // ANOVEX ships a single built-in core — no switching is possible.
+      return Promise.reject(new Error('ANOVEX 为内置单内核，无需切换'));
     }
   };
 })();

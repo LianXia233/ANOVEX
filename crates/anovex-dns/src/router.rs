@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anovex_match::{CompiledRule, MatchContext, RuleAction, RuleKind, RuleSetTable};
+use anovex_match::{CompiledRule, GeoDatabase, MatchContext, RuleAction, RuleKind, RuleSetTable};
 
 use crate::client::Exchange;
 use crate::fakeip::FakeIpPool;
@@ -69,6 +69,9 @@ pub struct DnsRouter {
     hosts: Arc<Hosts>,
     strategy: Strategy,
     rule_sets: Arc<RuleSetTable>,
+    /// Optional legacy geoip.dat / geosite.dat database. When present, DNS rules
+    /// may use `geosite:` / `geoip:` matchers for domestic/foreign split DNS.
+    geo: Option<Arc<GeoDatabase>>,
 }
 
 impl std::fmt::Debug for DnsRouter {
@@ -99,7 +102,16 @@ impl DnsRouter {
             hosts,
             strategy,
             rule_sets,
+            geo: None,
         }
+    }
+
+    /// Attaches a geo database so DNS rules can use `geosite:` / `geoip:` matchers.
+    /// The runtime builds this from the configured `route.geoip` / `route.geosite`
+    /// dat paths and shares it with the route router.
+    pub fn with_geo(mut self, geo: Arc<GeoDatabase>) -> Self {
+        self.geo = Some(geo);
+        self
     }
 
     pub fn strategy(&self) -> Strategy {
@@ -138,6 +150,7 @@ impl DnsRouter {
             network: meta.network.or(Some("udp")),
             query_type: Some(qtype),
             rule_sets: Some(self.rule_sets.as_ref()),
+            geo: self.geo.as_deref(),
             ..Default::default()
         };
         for rule in &self.rules {
@@ -199,4 +212,80 @@ pub fn compile_dns_rules(
         );
     }
     Ok(compiled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, Name, RecordType};
+    use anovex_option::rule::Rule;
+
+    // Minimal protobuf writers for a GeoSiteList with one category and domain entries.
+    fn put_varint(mut n: u64, out: &mut Vec<u8>) {
+        while n >= 0x80 {
+            out.push((n as u8) | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+    fn field_varint(field: u32, value: u64, out: &mut Vec<u8>) {
+        put_varint((field as u64) << 3, out); // wire type 0
+        put_varint(value, out);
+    }
+    fn field_bytes(field: u32, value: &[u8], out: &mut Vec<u8>) {
+        put_varint(((field as u64) << 3) | 2, out);
+        put_varint(value.len() as u64, out);
+        out.extend_from_slice(value);
+    }
+    fn geosite_dat(category: &str, domains: &[&str]) -> Vec<u8> {
+        let mut site = Vec::new();
+        field_bytes(1, category.as_bytes(), &mut site);
+        for d in domains {
+            let mut obj = Vec::new();
+            field_varint(1, 2, &mut obj); // DomainType.Domain (suffix)
+            field_bytes(2, d.as_bytes(), &mut obj);
+            field_bytes(2, &obj, &mut site);
+        }
+        let mut list = Vec::new();
+        field_bytes(1, &site, &mut list);
+        list
+    }
+
+    #[test]
+    fn geo_aware_dns_rule_splits_domestic_and_foreign() {
+        let path = std::env::temp_dir().join(format!("anovex-dns-geo-{}.dat", std::process::id()));
+        std::fs::write(&path, geosite_dat("cn", &["baidu.com"])).unwrap();
+        let geo = Arc::new(GeoDatabase::from_paths(None, Some(path.to_str().unwrap())).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        let rule = Rule {
+            geosite: Some(vec!["geosite:cn".into()]),
+            server: Some("cn-ns".into()),
+            ..Rule::default()
+        };
+        let store = Arc::new(RuleSetTable::new());
+        let rules = compile_dns_rules(&[rule], &store).unwrap();
+
+        let servers: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+        // Empty server maps are fine: route() only inspects tags for selection.
+        let router = DnsRouter::new(
+            rules,
+            Some("global-ns".into()),
+            servers,
+            None,
+            Arc::new(Hosts::new()),
+            Strategy::PreferIpv4,
+            store,
+        )
+        .with_geo(geo);
+
+        let meta = DnsQueryMeta::default();
+        let cn = Message::new_query(1, Name::parse("www.baidu.com").unwrap(), RecordType::A);
+        assert_eq!(router.route(&cn, &meta), DnsTarget::Server("cn-ns".into()));
+        let foreign = Message::new_query(2, Name::parse("www.google.com").unwrap(), RecordType::A);
+        assert_ne!(
+            router.route(&foreign, &meta),
+            DnsTarget::Server("cn-ns".into())
+        );
+    }
 }

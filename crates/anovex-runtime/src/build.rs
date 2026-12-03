@@ -250,6 +250,21 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     // tunnel through them. Probe is built first (it does not need DNS yet), outbounds next, then
     // DNS (which may reference an outbound by tag), and finally the probe gets its DNS engine.
     let probe = build_probe(config, counters.clone())?;
+
+    // Legacy geoip.dat / geosite.dat databases are loaded once and shared by the
+    // route router and the DNS router. Absent/empty databases leave geo rules
+    // unmatched (never a start-up failure); a malformed one is a hard error.
+    let geoip_path = config.route.geoip.as_ref().and_then(|g| g.path.as_deref());
+    let geosite_path = config
+        .route
+        .geosite
+        .as_ref()
+        .and_then(|g| g.path.as_deref());
+    let geo = match anovex_match::GeoDatabase::from_paths(geoip_path, geosite_path) {
+        Ok(db) => Arc::new(db),
+        Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
+    };
+
     let mut urltest_refresh = None;
     let (outbounds, router, outbound_tags, outbound_registry) = build_route(
         config,
@@ -257,6 +272,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         &probe,
         &mut urltest_refresh,
         psn_resolver,
+        Arc::clone(&geo),
     )?;
     let _ = outbounds;
 
@@ -265,6 +281,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         rule_sets.clone(),
         counters.clone(),
         &outbound_registry,
+        geo,
     )?;
     if let Some(engine) = &dns {
         probe.set_dns_engine(Arc::clone(engine));
@@ -767,6 +784,7 @@ fn build_dns(
     rule_sets: Arc<RuleSetTable>,
     counters: Arc<Counters>,
     outbound_registry: &OutboundRegistry,
+    geo: Arc<anovex_match::GeoDatabase>,
 ) -> Result<DnsBuild, BuildError> {
     if opts.servers.is_empty() && opts.rules.is_empty() {
         return Ok((None, None));
@@ -856,7 +874,8 @@ fn build_dns(
         Arc::new(hosts),
         strategy,
         rule_sets,
-    );
+    )
+    .with_geo(geo);
     let cache = if opts.disable_cache {
         None
     } else {
@@ -1271,6 +1290,7 @@ fn build_route(
     probe: &Arc<ProbeEngine>,
     urltest_refresh: &mut Option<Arc<RefreshHandle>>,
     psn_resolver: Option<Arc<dyn DomainResolver>>,
+    geo: Arc<anovex_match::GeoDatabase>,
 ) -> Result<RouteBuild, BuildError> {
     let registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
     let mut simple: Vec<Arc<dyn Outbound>> = Vec::new();
@@ -1819,18 +1839,9 @@ fn build_route(
         .clone()
         .or_else(|| tags.first().cloned());
 
-    // Load legacy geoip.dat / geosite.dat databases when configured. Absent or empty
-    // databases simply leave geo rules unmatched (they are never a start-up failure).
-    let geoip_path = config.route.geoip.as_ref().and_then(|g| g.path.as_deref());
-    let geosite_path = config
-        .route
-        .geosite
-        .as_ref()
-        .and_then(|g| g.path.as_deref());
-    let geo = match anovex_match::GeoDatabase::from_paths(geoip_path, geosite_path) {
-        Ok(db) => Arc::new(db),
-        Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
-    };
+    // The geo database is loaded once in `build()` and shared with both the
+    // route router and the DNS router, so `geosite:`/`geoip:` rules behave
+    // identically for connection routing and DNS upstream selection.
 
     let mut builder = RouterBuilder::new(rule_sets)
         .rules(config.route.rules.clone())

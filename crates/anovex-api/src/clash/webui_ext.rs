@@ -664,17 +664,20 @@ async fn core_info(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Resp
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    Json(json!({
-        "active": "anovex",
-        "core": "anovex",
-        "version": VERSION,
-        "mihomo_installed": false,
-        "singbox_installed": false,
-        "mihomo_version": "",
-        "singbox_version": "",
-        "available": ["anovex"],
-    }))
-    .into_response()
+    // Single source of truth: the capabilities module is the only place that
+    // names the kernel. No `mihomo_installed` / `singbox_installed` fields —
+    // the WebUI must never render other cores or claim they are "not installed".
+    Json(super::capabilities::identity()).into_response()
+}
+
+/// `GET /core/capabilities` — the real ANOVEX capability matrix, derived from
+/// the shared capabilities module so REST and WebSocket never drift.
+async fn core_capabilities(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let running = config_json(&s).get("experimental").is_some();
+    Json(super::capabilities::capabilities(running)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2246,6 +2249,7 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
         .route("/proxy/{action}", post(proxy_action))
         .route("/service/{action}", post(service_action))
         .route("/core", get(core_info))
+        .route("/core/capabilities", get(core_capabilities))
         .route("/core/switch", post(core_switch))
         .route("/core/update", post(core_update))
         .route("/core/update/status", get(core_update_status))

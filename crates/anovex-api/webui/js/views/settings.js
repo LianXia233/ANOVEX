@@ -70,13 +70,10 @@
         '</div></div>' +
       '<div class="settings-group"><div class="settings-title">内核</div>' +
         '<div class="settings-card">' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">内核类型</div><div class="row-desc">mihomo(Meta) / sing-box 智能内核</div></div>' +
-            '<select class="select" data-cfg="coreType"><option value="mihomo">mihomo (Meta)</option><option value="sing-box">sing-box</option></select></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">已安装版本</div><div class="row-desc" data-role="core-version">—</div></div>' +
-            '<button class="btn btn-sm" data-act="core-update" type="button">在线更新</button></div>' +
-          '<div class="update-progress" data-role="update-progress" hidden>' +
-            '<div class="update-bar"><span data-role="update-bar-fill"></span></div>' +
-            '<pre class="update-log" data-role="update-log"></pre></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">内核类型</div><div class="row-desc">本产品内置的高性能 Rust 网络内核</div></div>' +
+            '<span class="chip chip-plain" data-role="core-type">ANOVEX</span></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">内核版本</div><div class="row-desc" data-role="core-version">—</div></div>' +
+            '<span class="chip chip-plain">内置内核</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">虚拟网卡(TUN)</div><div class="row-desc">接管全局流量,需内核支持</div></div>' +
             '<button class="switch" role="switch" aria-checked="false" aria-label="tun" data-cfg="tun" type="button"><span class="thumb"></span></button></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">TUN 协议栈</div><div class="row-desc">gvisor 兼容 / system 性能 / mixed 均衡</div></div>' +
@@ -125,7 +122,6 @@
       dnsFakeRange: ui.$('[data-cfg="dnsFakeRange"]', root),
       dnsFilter: ui.$('[data-cfg="dnsFilter"]', root),
       proxyLan: ui.$('[data-cfg="proxyLan"]', root),
-      coreType: ui.$('[data-cfg="coreType"]', root),
       tunStack: ui.$('[data-cfg="tunStack"]', root)
     };
 
@@ -149,24 +145,28 @@
       ]
     };
 
-    /* Installed cores come from the same-origin REST bridge (binary probe +
-     * UCI), so the row never shows a hard-coded version. */
+    /* ANOVEX ships a single built-in Rust core — there is no mihomo/sing-box
+     * to install or switch. The version comes from the same-origin REST bridge
+     * so the row always shows the real running binary, never a hard-coded one. */
     function fillCoreInfo() {
       const node = ui.$('[data-role="core-version"]', root);
+      const typeNode = ui.$('[data-role="core-type"]', root);
+      const st = ctx.state.status || {};
+      const fallbackName = st.coreType ? st.coreType.toUpperCase() : 'ANOVEX';
+      if (typeNode) typeNode.textContent = fallbackName;
       if (!node) return;
+      /* Kernel identity comes from /core, backed by the core's capabilities
+       * module — the UI never invents a kernel name or lists other cores. */
       ctx.api.coreInfo().then(function (info) {
-        const parts = [];
-        parts.push(info.mihomo_installed ? (info.mihomo_version || 'mihomo 已安装') : 'mihomo 未安装');
-        parts.push(info.singbox_installed ? (info.singbox_version || 'sing-box 已安装') : 'sing-box 未安装');
-        node.textContent = parts.join(' · ') + ' · 运行中: ' + (info.active || 'mihomo');
-        const select = controls.coreType;
-        if (select) {
-          ui.$$('option', select).forEach(function (opt) {
-            const installed = opt.value === 'sing-box' ? info.singbox_installed : info.mihomo_installed;
-            opt.textContent = (opt.value === 'sing-box' ? 'sing-box' : 'mihomo (Meta)') + (installed ? '' : '（未安装）');
-          });
-        }
-      }).catch(function () { node.textContent = '读取失败'; });
+        const name = (info && info.displayName) || (info && info.coreType
+          ? String(info.coreType).toUpperCase() : fallbackName);
+        const version = (info && info.coreVersion) || (info && info.version)
+          || st.coreVersion || '—';
+        if (typeNode) typeNode.textContent = name;
+        node.textContent = name + ' ' + version + ' · 运行中: ' + ((info && info.active) || 'anovex');
+      }).catch(function () {
+        node.textContent = fallbackName + ' ' + (st.coreVersion || '—');
+      });
     }
 
     function fill() {
@@ -190,10 +190,12 @@
       controls.dnsDefaults.value = (dns['default-nameserver'] || []).join('\n');
       controls.dnsFakeRange.value = dns['fake-ip-range'] || '198.18.0.1/16';
       controls.dnsFilter.value = (dns['fake-ip-filter'] || []).join('\n');
-      controls.coreType.value = cfgNow.coreType || statusNow.coreType || 'mihomo';
       controls.tunStack.value = cfgNow.tunStack || statusNow.tunStack || 'mixed';
       const core = ui.$('[data-role="core-version"]', root);
-      if (core) core.textContent = statusNow.coreVersion || '—';
+      if (core && statusNow.coreVersion) {
+        const name = statusNow.coreType ? String(statusNow.coreType).toUpperCase() : 'ANOVEX';
+        core.textContent = name + ' ' + statusNow.coreVersion;
+      }
       const fw = statusNow.firewallBackend || cfgNow.firewallBackend;
       const fwChip = ui.$('[data-role="firewall-chip"]', root);
       if (fwChip) fwChip.textContent = fw ? fw.toUpperCase() : '—';
@@ -306,87 +308,9 @@
         })
         .then(function () { sw.dataset.busy = ''; });
     });
-    /* Core switch changes the running kernel (requires the binary installed).
-     * It is a dedicated action, not part of the generic "save settings". */
-    controls.coreType.addEventListener('change', function () {
-      const next = controls.coreType.value;
-      const prev = (ctx.state.config && ctx.state.config.coreType) || status.coreType || 'mihomo';
-      if (next === prev) return;
-      /* Restore immediately: cancelling (or dismissing) the bubble leaves the
-       * select on the running kernel; only a confirmed switch proceeds. */
-      controls.coreType.value = prev;
-      const label = function (value) { return value === 'sing-box' ? 'sing-box' : 'mihomo'; };
-      ui.confirmSheet('切换内核',
-        '确定从 ' + label(prev) + ' 切换到 ' + label(next) + ' 吗？内核将重启并建立新连接。',
-        function () {
-          controls.coreType.disabled = true;
-          ctx.api.coreSwitch(next)
-            .then(function () {
-              ctx.state.status = ctx.state.status || {};
-              ctx.state.status.coreType = next;
-              // Clear the stale version; refreshStatus() below repopulates the
-              // real one from the core, never a hard-coded wrong version.
-              ctx.state.status.coreVersion = '';
-              ctx.state.config = ctx.state.config || {};
-              ctx.state.config.coreType = next;
-              ui.toast('已切换到 ' + label(next) + ' 内核', 'ok');
-              fill();
-              fillCoreInfo();
-              return ctx.refreshStatus();
-            })
-            .catch(function (error) {
-              controls.coreType.value = prev;
-              ui.toast('切换失败: ' + error.message, 'error');
-            })
-            .then(function () { controls.coreType.disabled = false; });
-        }, false, controls.coreType);
-    });
-
-    /* Online core update: start the backend updater and poll its state,
-     * showing the live log + progress until it reaches done/failed. */
-    const updateBtn = ui.$('[data-act="core-update"]', root);
-    if (updateBtn) updateBtn.addEventListener('click', function () {
-      const core = controls.coreType.value;
-      updateBtn.disabled = true;
-      const progress = ui.$('[data-role="update-progress"]', root);
-      const bar = ui.$('[data-role="update-bar-fill"]', root);
-      const log = ui.$('[data-role="update-log"]', root);
-      progress.hidden = false;
-      if (bar) bar.style.width = '15%';
-      if (log) log.textContent = '正在连接更新源…';
-      ctx.api.coreUpdate(core)
-        .then(function () {
-          ui.toast('开始更新 ' + (core === 'sing-box' ? 'sing-box' : 'mihomo') + ' 内核', 'ok');
-          return new Promise(function (resolve) {
-            let settled = false;
-            function finish(info) {
-              if (settled) return;
-              settled = true;
-              ui.stop('core-update-poll');
-              resolve(info);
-            }
-            ui.every('core-update-poll', function () {
-              ctx.api.coreUpdateStatus().then(function (info) {
-                if (log && info.log) log.textContent = info.log;
-                if (bar) bar.style.width = info.state === 'done' ? '100%' : '55%';
-                if (info.state === 'done' || info.state === 'failed') finish(info);
-              }).catch(function () {});
-            }, 1500);
-            // Safety net: never leave the button disabled if polling is torn
-            // down by navigation before the backend reports completion.
-            window.setTimeout(function () { finish({ state: 'failed', log: '更新状态轮询超时' }); }, 120000);
-          });
-        })
-        .then(function (info) {
-          if (info.state === 'done') {
-            ui.toast('内核更新完成', 'ok');
-            return ctx.refreshStatus().then(fill);
-          }
-          ui.toast('内核更新失败,请查看日志', 'error');
-        })
-        .catch(function (error) { ui.toast('更新失败: ' + error.message, 'error'); })
-        .then(function () { updateBtn.disabled = false; });
-    });
+    /* ANOVEX ships one built-in Rust core. There is deliberately no kernel
+     * switch and no online updater: both would point at cores we do not ship.
+     * Binary updates are handled by replacing the release artifact. */
 
     /* 3-state theme: the segmented control reflects the *preference*
      * (light/dark/auto), not the resolved palette, and stays in sync when the
