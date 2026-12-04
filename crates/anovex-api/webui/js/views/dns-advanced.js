@@ -25,12 +25,14 @@
         '<div class="row-desc">国外域名使用；主 nameserver 结果非 CN 时也回退到这里。每行一个 DoH/DoT</div></div>' +
         '<select class="select" data-role="fallbackPreset"><option value="">自定义 / 保持</option><option value="cloudflare">Cloudflare DoH/DoT</option><option value="google">Google DoH/DoT</option><option value="quad9">Quad9 DoH/DoT</option><option value="adguard">AdGuard DoH/DoT</option><option value="mixed">Cloudflare + Google</option></select></div>' +
         '<textarea class="input dns-area" data-role="fallback" rows="3" spellcheck="false" placeholder="https://1.1.1.1/dns-query&#10;tls://8.8.4.4"></textarea>' +
-        '<div class="settings-row"><div class="row-copy"><div class="row-title">代理节点域名解析</div>' +
-        '<div class="row-desc">proxy-server-nameserver：解析机场节点域名，避免循环依赖</div></div></div>' +
-        '<textarea class="input dns-area" data-role="proxyNs" rows="2" spellcheck="false" placeholder="https://223.5.5.5/dns-query"></textarea>' +
+        '<div class="settings-row"><div class="row-copy"><div class="row-title">代理节点域名解析 <span class="chip chip-plain" data-role="psn-source">读取中</span></div>' +
+        '<div class="row-desc">proxy-server-nameserver：优先使用订阅下发配置解析节点域名，加密 DNS 经公共引导 DNS 直连，不进代理，避免循环依赖</div></div>' +
+        '<select class="select" data-role="psnPreset"><option value="">自定义 / 保持</option><option value="cn-mix">阿里 + 腾讯 DoH/DoT（推荐）</option><option value="alidns">阿里云公共 DoH/DoT</option><option value="dnspod">腾讯云 DNSPod DoH/DoT</option></select></div>' +
+        '<textarea class="input dns-area" data-role="proxyNs" rows="3" spellcheck="false" placeholder="https://dns.alidns.com/dns-query&#10;https://doh.pub/dns-query"></textarea>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">直连域名解析</div>' +
-        '<div class="row-desc">direct-nameserver：直连规则命中的域名用国内 DNS</div></div></div>' +
-        '<textarea class="input dns-area" data-role="directNs" rows="2" spellcheck="false" placeholder="223.5.5.5"></textarea>' +
+        '<div class="row-desc">direct-nameserver：国内 / 直连规则（geosite:cn）命中域名使用国内公共 DNS</div></div>' +
+        '<select class="select" data-role="directPreset"><option value="">自定义 / 保持</option><option value="cn-mix">阿里 + 腾讯 DoH/DoT（推荐）</option><option value="alidns">阿里云公共 DoH/DoT</option><option value="dnspod">腾讯云 DNSPod DoH/DoT</option></select></div>' +
+        '<textarea class="input dns-area" data-role="directNs" rows="2" spellcheck="false" placeholder="https://dns.alidns.com/dns-query&#10;https://doh.pub/dns-query"></textarea>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">DNS 解析 IPv6</div>' +
         '<div class="row-desc">dns.ipv6：允许返回 AAAA 记录</div></div>' +
         '<button class="switch" role="switch" data-role="ipv6" type="button"><span class="thumb"></span></button></div>' +
@@ -62,7 +64,10 @@
     const el = {
       fallbackPreset: ui.$('[data-role="fallbackPreset"]', root),
       fallback: ui.$('[data-role="fallback"]', root),
+      psnPreset: ui.$('[data-role="psnPreset"]', root),
+      psnSource: ui.$('[data-role="psn-source"]', root),
       proxyNs: ui.$('[data-role="proxyNs"]', root),
+      directPreset: ui.$('[data-role="directPreset"]', root),
       directNs: ui.$('[data-role="directNs"]', root),
       ipv6: ui.$('[data-role="ipv6"]', root),
       geoip: ui.$('[data-role="geoip"]', root),
@@ -82,6 +87,16 @@
     bindSwitch(el.ipv6);
     bindSwitch(el.geoip);
 
+    const CN_PRESETS = {
+      'cn-mix': [
+        'https://dns.alidns.com/dns-query',
+        'https://doh.pub/dns-query',
+        'tls://dns.alidns.com',
+        'tls://dot.pub'
+      ],
+      alidns: ['https://dns.alidns.com/dns-query', 'https://223.5.5.5/dns-query', 'tls://dns.alidns.com'],
+      dnspod: ['https://doh.pub/dns-query', 'https://120.53.53.53/dns-query', 'tls://dot.pub']
+    };
     const FOREIGN_PRESETS = {
       cloudflare: ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query', 'tls://1.1.1.1'],
       google: ['https://8.8.8.8/dns-query', 'https://8.8.4.4/dns-query', 'tls://8.8.8.8'],
@@ -93,12 +108,31 @@
       const preset = FOREIGN_PRESETS[el.fallbackPreset.value];
       if (preset) el.fallback.value = preset.join('\n');
     });
+    if (el.psnPreset) {
+      el.psnPreset.addEventListener('change', function () {
+        const preset = CN_PRESETS[el.psnPreset.value];
+        if (preset) el.proxyNs.value = preset.join('\n');
+      });
+    }
+    if (el.directPreset) {
+      el.directPreset.addEventListener('change', function () {
+        const preset = CN_PRESETS[el.directPreset.value];
+        if (preset) el.directNs.value = preset.join('\n');
+      });
+    }
 
     api.dnsConfig().then(function (data) {
       const dns = data.dns || {};
       baseDns = dns;
       el.fallback.value = (dns.fallback || []).join('\n');
-      el.proxyNs.value = (dns['proxy-server-nameserver'] || []).join('\n');
+      const cfgPsn = dns['proxy-server-nameserver'] || [];
+      const effPsn = dns['effective-proxy-server-nameserver'] || cfgPsn;
+      el.proxyNs.value = (cfgPsn.length ? cfgPsn : effPsn).join('\n');
+      if (el.psnSource) {
+        const fromSub = dns['proxy-server-nameserver-source'] === 'subscription' || cfgPsn.length > 0;
+        el.psnSource.textContent = fromSub ? ('订阅/配置下发 · ' + effPsn.length + ' 项') : ('内置公共默认 · ' + effPsn.length + ' 项');
+        el.psnSource.className = 'chip ' + (fromSub ? 'is-ok' : 'chip-plain');
+      }
       el.directNs.value = (dns['direct-nameserver'] || []).join('\n');
       el.ipv6.classList.toggle('is-on', dns.ipv6 === true);
       const fb = dns['fallback-filter'] || {};

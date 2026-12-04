@@ -30,6 +30,7 @@
     let testing = false;
     let probeTask = '';
     let probeStartedAt = 0;
+    let probePollTimer = 0;
     let busy = false;
 
     root.innerHTML =
@@ -295,7 +296,34 @@
       button.innerHTML = icon('bolt', 16) + text;
     }
 
+    function stopProbePoll() {
+      if (probePollTimer) {
+        window.clearInterval(probePollTimer);
+        probePollTimer = 0;
+      }
+    }
+
+    function startProbePoll(id) {
+      stopProbePoll();
+      if (!id || !api.taskGet) return;
+      probePollTimer = window.setInterval(function () {
+        if (!testing || probeTask !== id) { stopProbePoll(); return; }
+        api.taskGet(id).then(function (task) {
+          if (!task || !testing || probeTask !== id) return;
+          if (task.state === 'running') {
+            const progress = Number(task.progress) || 0;
+            probeButton('测速中 ' + Math.round(progress) + '%');
+          } else if (task.state === 'done') {
+            finishProbe(task, false);
+          } else if (task.state === 'failed') {
+            finishProbe(task, true);
+          }
+        }).catch(function () {});
+      }, 800);
+    }
+
     function finishProbe(task, failed) {
+      stopProbePoll();
       testing = false;
       probeTask = '';
       probeStartedAt = 0;
@@ -340,6 +368,7 @@
         });
       });
       if (ctx.onTeardown && typeof offTasks === 'function') ctx.onTeardown(offTasks);
+      if (ctx.onTeardown) ctx.onTeardown(stopProbePoll);
     }
 
     ui.$('[data-act="delay"]', root).addEventListener('click', function () {
@@ -363,6 +392,7 @@
         .then(function (reply) {
           probeTask = (reply && reply.taskId) || probeTask;
           if (reply && reply.total) probeButton('测速中 0/' + reply.total);
+          if (probeTask) startProbePoll(probeTask);
         })
         .catch(function (error) {
           testing = false;

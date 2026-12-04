@@ -464,12 +464,15 @@
 
   function takeoverTile(kind, status) {
     const system = kind === 'systemProxy';
-    const on = system ? !!status.systemProxy : !!status.tun;
+    const on = system ? !!(status.proxyEnabled || status.systemProxy) : !!status.tun;
+    const subText = system
+      ? (on ? ('已启用 · ' + ui.esc(status.transparentMode || 'redirect')) : ('端口 ' + ui.esc(status.mixedPort || '—') + ' · 未接管'))
+      : (on ? '已接管全局流量' : '未启用');
     return '<section class="card takeover-tile" data-role="takeover-' + kind + '">' +
       '<span class="tile-icon' + (on ? ' is-on' : '') + '" data-role="icon" data-icon="' + (system ? 'shuffle' : 'shield') + '"></span>' +
-        '<span class="tile-copy"><span class="tile-title">' + (system ? '系统代理' : '虚拟网卡') + '</span>' +
-        '<span class="tile-sub" data-role="sub">' + (system ? '端口 ' + ui.esc(status.mixedPort || '—') : (on ? '已接管全局流量' : '未启用')) + '</span></span>' +
-      ui.switchHtml(kind, on, system ? '系统代理' : '虚拟网卡') +
+        '<span class="tile-copy"><span class="tile-title">' + (system ? '透明代理' : '虚拟网卡') + '</span>' +
+        '<span class="tile-sub" data-role="sub">' + subText + '</span></span>' +
+      ui.switchHtml(kind, on, system ? '透明代理' : '虚拟网卡') +
     '</section>';
   }
 
@@ -724,13 +727,33 @@
         const key = button.getAttribute('data-switch');
         const on = !ui.isSwitchOn(button);
         ui.setSwitch(button, on);
+        if (key === 'systemProxy') {
+          api.proxyToggle(on ? 'start' : 'stop')
+            .then(function (reply) {
+              const sub = ui.$('[data-role="takeover-systemProxy"] [data-role="sub"]', node);
+              if (sub) sub.textContent = on ? ('已启用 · ' + ((reply && reply.mode) || 'redirect')) : ('端口 ' + ((state.status && state.status.mixedPort) || '—') + ' · 未接管');
+              ui.toast(on ? '透明代理已开启' : '透明代理已关闭', 'ok');
+              return refreshStatus().catch(function () {});
+            })
+            .catch(function (error) {
+              ui.setSwitch(button, !on);
+              ui.toast('操作失败: ' + error.message, 'error');
+            })
+            .then(function () { button.dataset.busy = ''; button.disabled = false; });
+          return;
+        }
         const patch = {};
         patch[key] = on;
         api.saveConfig(patch)
-          .then(function () {
+          .then(function (reply) {
             if (key === 'tun') {
               const sub = ui.$('[data-role="takeover-tun"] [data-role="sub"]', node);
               if (sub) sub.textContent = on ? '已接管全局流量' : '未启用';
+            }
+            if (reply && reply.restartRequired) {
+              ui.toast('配置已保存，请重启内核使其生效', 'ok');
+            } else {
+              ui.toast('设置已保存', 'ok');
             }
             return refreshStatus().catch(function () {});
           })

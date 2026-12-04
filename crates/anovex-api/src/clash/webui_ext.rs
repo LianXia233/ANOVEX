@@ -33,10 +33,29 @@ const TEST_HOST: &str = "www.gstatic.com";
 const TEST_PATH: &str = "/generate_204";
 const DEFAULT_UA: &str = "clash-verge/v2.4.2";
 
+fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in ["token=", "secret=", "password=", "key=", "auth="] {
+        while let Some(pos) = out.to_ascii_lowercase().find(key) {
+            let start = pos + key.len();
+            let end = out[start..]
+                .find(['&', ' ', '\n', '\r', '"', '\'', ')'])
+                .map(|i| start + i)
+                .unwrap_or(out.len());
+            if start < end && &out[start..end] != "[REDACTED]" {
+                out.replace_range(start..end, "[REDACTED]");
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn bad(error: impl Into<String>) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(json!({"ok": false, "error": error.into()})),
+        Json(json!({"ok": false, "error": redact_secrets(&error.into())})),
     )
         .into_response()
 }
@@ -202,26 +221,12 @@ pub async fn refresh_ip_info(state: Arc<ClashState>) {
             }
         }
 
-        // 1. IPv4 geo/owner enrichment.
-        let geo = if !ip4.is_empty() && ip4 != "0.0.0.0" {
-            fetch_json(client, "https://api.ip.sb/geoip").await
-        } else {
-            fetch_json(client, "https://api-ipv4.ip.sb/geoip").await
-        };
-        if let Some(geo) = geo {
-            fill_geo(
-                &geo,
-                &mut ip4,
-                &mut country,
-                &mut country_code,
-                &mut city,
-                &mut isp,
-                &mut org,
-                &mut asn,
-            );
-        }
-        if isp.is_empty() && org.is_empty() {
-            if let Some(geo) = fetch_json(client, "https://ip.api.skk.moe/cf-geoip").await {
+        // 1. IPv4 geo/owner enrichment — MUST query the specific `ip4` discovered via
+        // `cdn-cgi/trace` (e.g. `/geoip/{ip4}`), never a bare `/geoip` endpoint that would
+        // return the router's direct China Mobile WAN ISP instead of the proxy exit!
+        if !ip4.is_empty() && ip4 != "0.0.0.0" {
+            let ip_sb_url = format!("https://api.ip.sb/geoip/{ip4}");
+            if let Some(geo) = fetch_json(client, &ip_sb_url).await {
                 fill_geo(
                     &geo,
                     &mut ip4,
@@ -233,14 +238,46 @@ pub async fn refresh_ip_info(state: Arc<ClashState>) {
                     &mut asn,
                 );
             }
-        }
-
-        // 2. Last-resort IPv4 JSON APIs.
-        if ip4.is_empty() {
-            for url in ["https://ipapi.co/json/", "http://ip-api.com/json/"] {
-                if let Some(value) = fetch_json(client, url).await {
+            if isp.is_empty() && org.is_empty() {
+                for url in [
+                    format!("https://ipwho.is/{ip4}"),
+                    format!("https://ipapi.co/{ip4}/json/"),
+                    format!("http://ip-api.com/json/{ip4}"),
+                ] {
+                    if let Some(geo) = fetch_json(client, &url).await {
+                        fill_geo(
+                            &geo,
+                            &mut ip4,
+                            &mut country,
+                            &mut country_code,
+                            &mut city,
+                            &mut isp,
+                            &mut org,
+                            &mut asn,
+                        );
+                        if !isp.is_empty() || !org.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(geo) = fetch_json(client, "https://api-ipv4.ip.sb/geoip").await {
+                fill_geo(
+                    &geo,
+                    &mut ip4,
+                    &mut country,
+                    &mut country_code,
+                    &mut city,
+                    &mut isp,
+                    &mut org,
+                    &mut asn,
+                );
+            }
+            if isp.is_empty() && org.is_empty() {
+                if let Some(geo) = fetch_json(client, "https://ip.api.skk.moe/cf-geoip").await {
                     fill_geo(
-                        &value,
+                        &geo,
                         &mut ip4,
                         &mut country,
                         &mut country_code,
@@ -249,8 +286,24 @@ pub async fn refresh_ip_info(state: Arc<ClashState>) {
                         &mut org,
                         &mut asn,
                     );
-                    if !ip4.is_empty() {
-                        break;
+                }
+            }
+            if ip4.is_empty() {
+                for url in ["https://ipapi.co/json/", "http://ip-api.com/json/"] {
+                    if let Some(value) = fetch_json(client, url).await {
+                        fill_geo(
+                            &value,
+                            &mut ip4,
+                            &mut country,
+                            &mut country_code,
+                            &mut city,
+                            &mut isp,
+                            &mut org,
+                            &mut asn,
+                        );
+                        if !ip4.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
@@ -458,6 +511,81 @@ pub fn kick_ip_refresh(state: &Arc<ClashState>) {
 // Transparent proxy / service control
 // ---------------------------------------------------------------------------
 
+fn effective_hook(state: &ClashState) -> Option<PathBuf> {
+    if let Some(path) = &state.transparent_hook {
+        if path.is_file() {
+            return Some(path.clone());
+        }
+    }
+    let default = PathBuf::from("/usr/libexec/anovex/proxy-rules.sh");
+    if default.is_file() {
+        Some(default)
+    } else {
+        None
+    }
+}
+
+async fn run_hook(hook: &PathBuf, arg: &str) -> Result<String, String> {
+    let fut = tokio::process::Command::new(hook).arg(arg).output();
+    let out = tokio::time::timeout(Duration::from_secs(8), fut)
+        .await
+        .map_err(|_| format!("透明代理脚本执行超时 ({arg})"))?
+        .map_err(|e| format!("无法执行透明代理脚本: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let msg = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Err(format!("透明代理脚本失败: {}", msg.trim()))
+    }
+}
+
+pub(crate) async fn current_proxy_status(state: &ClashState) -> Value {
+    let tun_in = super::has_tun(state);
+    let Some(hook) = effective_hook(state) else {
+        return json!({
+            "enabled": false,
+            "mode": "off",
+            "rulesActive": false,
+            "tun": tun_in,
+        });
+    };
+    let Ok(out) = run_hook(&hook, "status").await else {
+        return json!({
+            "enabled": false,
+            "mode": "off",
+            "rulesActive": false,
+            "tun": tun_in,
+        });
+    };
+    let has_main = out.contains("table inet anovex: PRESENT");
+    let has_tun_tbl = out.contains("table inet anovex_tun: PRESENT");
+    let active = has_main || has_tun_tbl;
+    let mode = if !active {
+        "off".to_string()
+    } else if has_tun_tbl && !has_main {
+        "tun".to_string()
+    } else {
+        let saved = state.transparent_mode.read().clone();
+        if saved == "off" {
+            "redirect".to_string()
+        } else {
+            saved
+        }
+    };
+    json!({
+        "enabled": active,
+        "mode": mode,
+        "rulesActive": active,
+        "tun": tun_in || has_tun_tbl,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ModeBody {
     mode: String,
@@ -500,33 +628,37 @@ async fn proxy_mode(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let mode = body.mode.as_str();
-    if !matches!(mode, "off" | "redirect" | "tproxy" | "tun" | "both") {
-        return bad(format!("未知透明代理模式 `{mode}`"));
-    }
-    if s.transparent_hook.is_none() {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "ok": false,
-                "supported": false,
-                "mode": mode,
-                "error": "透明代理需要宿主机钩子：请配置 experimental.clash_api.transparent_hook 指向代理规则脚本",
-            })),
-        )
-            .into_response();
-    }
-    match apply_transparent_hook(&s, mode).await {
-        Ok(()) => Json(json!({
-            "ok": true, "supported": true, "mode": mode,
-            "applied": true, "current": s.transparent_mode.read().clone(),
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "supported": true, "mode": mode, "error": e})),
-        )
-            .into_response(),
+    let hook = effective_hook(&s);
+    match body.mode.as_str() {
+        "off" => {
+            if let Some(hook) = hook {
+                if let Err(e) = run_hook(&hook, "off").await {
+                    return bad(e);
+                }
+            }
+            *s.transparent_mode.write() = "off".to_string();
+            Json(json!({"ok": true, "mode": "off", "applied": true})).into_response()
+        }
+        mode @ ("redirect" | "tproxy" | "both" | "tun") => {
+            let Some(hook) = hook else {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(json!({
+                        "ok": false,
+                        "supported": false,
+                        "mode": body.mode,
+                        "error": "透明代理需要宿主机安装 nftables/TPROXY 或 TUN 设备，且未配置 transparent_hook",
+                    })),
+                )
+                    .into_response();
+            };
+            if let Err(e) = run_hook(&hook, mode).await {
+                return bad(e);
+            }
+            *s.transparent_mode.write() = mode.to_string();
+            Json(json!({"ok": true, "mode": mode, "applied": true})).into_response()
+        }
+        other => bad(format!("未知透明代理模式 `{other}`")),
     }
 }
 
@@ -538,48 +670,71 @@ async fn proxy_action(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Map legacy start/stop/restart actions onto the transparent mode hook so the WebUI's
-    // existing controls work against the real host integration.
-    let current = s.transparent_mode.read().clone();
-    let fallback = if current == "off" {
-        "redirect".to_string()
-    } else {
-        current
+    let Some(hook) = effective_hook(&s) else {
+        return match action.as_str() {
+            "start" | "stop" | "restart" => (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(json!({
+                    "ok": false,
+                    "supported": false,
+                    "action": action,
+                    "error": "透明代理接管需要宿主机配置 transparent_hook 脚本",
+                })),
+            )
+                .into_response(),
+            other => bad(format!("未知操作 `{other}`")),
+        };
     };
-    let mode: &str = match action.as_str() {
-        "stop" => "off",
-        "start" | "restart" => &fallback,
-        other => return bad(format!("未知透明代理操作 `{other}`")),
-    };
-    if s.transparent_hook.is_none() {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "ok": false, "supported": false, "action": action,
-                "error": "透明代理需要宿主机钩子：请配置 experimental.clash_api.transparent_hook",
-            })),
-        )
-            .into_response();
-    }
-    match apply_transparent_hook(&s, mode).await {
-        Ok(()) => Json(json!({
-            "ok": true, "supported": true, "action": action,
-            "mode": mode, "current": s.transparent_mode.read().clone(),
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "supported": true, "action": action, "error": e})),
-        )
-            .into_response(),
+    match action.as_str() {
+        "start" => {
+            let mode = {
+                let saved = s.transparent_mode.read().clone();
+                if saved == "off" {
+                    "redirect".to_string()
+                } else {
+                    saved
+                }
+            };
+            if let Err(e) = run_hook(&hook, &mode).await {
+                return bad(e);
+            }
+            *s.transparent_mode.write() = mode.clone();
+            Json(json!({"ok": true, "enabled": true, "mode": mode})).into_response()
+        }
+        "stop" => {
+            if let Err(e) = run_hook(&hook, "stop").await {
+                return bad(e);
+            }
+            *s.transparent_mode.write() = "off".to_string();
+            Json(json!({"ok": true, "enabled": false, "mode": "off"})).into_response()
+        }
+        "restart" => {
+            let mode = {
+                let saved = s.transparent_mode.read().clone();
+                if saved == "off" {
+                    "redirect".to_string()
+                } else {
+                    saved
+                }
+            };
+            let _ = run_hook(&hook, "stop").await;
+            if let Err(e) = run_hook(&hook, &mode).await {
+                return bad(e);
+            }
+            *s.transparent_mode.write() = mode.clone();
+            Json(json!({"ok": true, "enabled": true, "mode": mode})).into_response()
+        }
+        other => bad(format!("未知操作 `{other}`")),
     }
 }
 
 pub(crate) fn restart_response(state: &ClashState, mut body: Value) -> Response {
-    if state.supervised {
-        tokio::spawn(async {
+    let procd_managed = !state.supervised && std::path::Path::new("/etc/init.d/anovex").exists();
+    if state.supervised || procd_managed {
+        let code = if state.supervised { 75 } else { 0 };
+        tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(350)).await;
-            std::process::exit(75);
+            std::process::exit(code);
         });
         if let Some(obj) = body.as_object_mut() {
             obj.insert("restarting".into(), json!(true));
@@ -621,52 +776,219 @@ async fn service_action(
 // ACL (WebUI shape) mapped onto the core ACL registry
 // ---------------------------------------------------------------------------
 
-async fn acl_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
-    if !s.authorized_rest(&headers) {
-        return deny();
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebUiAcl {
+    #[serde(default = "default_acl_mode")]
+    mode: String,
+    #[serde(default)]
+    ips: Vec<String>,
+    #[serde(default)]
+    macs: Vec<String>,
+    #[serde(default)]
+    bypass_cidrs: Vec<String>,
+    #[serde(default)]
+    bypass_ports: Vec<String>,
+    #[serde(default = "default_true")]
+    local_takeover: bool,
+}
+
+fn default_acl_mode() -> String {
+    "all".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for WebUiAcl {
+    fn default() -> Self {
+        Self {
+            mode: default_acl_mode(),
+            ips: Vec::new(),
+            macs: Vec::new(),
+            bypass_cidrs: Vec::new(),
+            bypass_ports: Vec::new(),
+            local_takeover: true,
+        }
     }
-    let rules = s.system.acl.read().clone();
+}
+
+fn acl_file_path(state: &ClashState) -> PathBuf {
+    if let Some(path) = state.config_path.as_deref() {
+        if let Some(parent) = path.parent() {
+            return parent.join("acl.json");
+        }
+    }
+    PathBuf::from("/etc/anovex/acl.json")
+}
+
+fn load_webui_acl(state: &ClashState) -> WebUiAcl {
+    let path = acl_file_path(state);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(acl) = serde_json::from_str::<WebUiAcl>(&text) {
+            return acl;
+        }
+    }
+    let rules = state.system.acl.read().clone();
     let ips: Vec<String> = rules
         .iter()
         .filter(|rule| rule.matcher == "ip" || rule.matcher == "host")
         .map(|rule| rule.value.clone())
         .collect();
+    WebUiAcl {
+        ips,
+        ..WebUiAcl::default()
+    }
+}
+
+async fn acl_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let acl = load_webui_acl(&s);
+    let rules = s.system.acl.read().clone();
+    let active_mode = s.transparent_mode.read().clone();
+    let applies = active_mode != "off" && effective_hook(&s).is_some();
     Json(json!({
-        "acl": {
-            "mode": "all",
-            "ips": ips,
-            "macs": [],
-            "bypassCidrs": [],
-            "bypassPorts": [],
-            "localTakeover": super::has_tun(&s),
-        },
-        "applies": false,
-        "supported": false,
-        "read_only": true,
-        "note": "ANOVEX 内核目前只在建立连接时做路由匹配，没有按客户端 IP/MAC 的准入执行器；本页仅展示只读状态",
+        "acl": acl,
+        "applies": applies,
+        "supported": true,
+        "read_only": false,
+        "transparentMode": active_mode,
         "rules": rules,
     }))
     .into_response()
 }
 
-async fn acl_put(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+async fn acl_put(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<WebUiAcl>,
+) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "ok": false,
-            "supported": false,
-            "error": "按客户端 IP/MAC 的准入策略尚未在路由层执行；为避免静默忽略，保存已被拒绝",
-        })),
-    )
-        .into_response()
+    let mode = body.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "all" | "allow" | "block") {
+        return bad(format!("不支持的 ACL 模式 `{}`", body.mode));
+    }
+    if mode == "allow" && body.ips.is_empty() && body.macs.is_empty() {
+        return bad("白名单模式下客户端 IP/MAC 列表不能为空，避免整个局域网意外直连");
+    }
+    let normalized = WebUiAcl {
+        mode: mode.clone(),
+        ips: body
+            .ips
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        macs: body
+            .macs
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        bypass_cidrs: body
+            .bypass_cidrs
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        bypass_ports: body
+            .bypass_ports
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect(),
+        local_takeover: body.local_takeover,
+    };
+
+    let path = acl_file_path(&s);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = match serde_json::to_string_pretty(&normalized) {
+        Ok(text) => text,
+        Err(e) => return bad(format!("序列化 ACL 失败: {e}")),
+    };
+    if let Err(e) = std::fs::write(&path, payload) {
+        return bad(format!("写入 ACL 文件 `{}` 失败: {e}", path.display()));
+    }
+
+    // Sync into runtime ACL registry so `/acl` stays consistent.
+    {
+        let mut acl_rules = s.system.acl.write();
+        acl_rules.clear();
+        let action = if mode == "block" { "direct" } else { "proxy" };
+        for (idx, ip) in normalized.ips.iter().enumerate() {
+            acl_rules.push(super::system::AclRule {
+                id: format!("webui-ip-{idx}"),
+                matcher: "ip".to_string(),
+                value: ip.clone(),
+                action: action.to_string(),
+            });
+        }
+    }
+
+    let active_mode = s.transparent_mode.read().clone();
+    let mut applied = false;
+    if active_mode != "off" {
+        if let Some(hook) = effective_hook(&s) {
+            if let Err(e) = run_hook(&hook, &active_mode).await {
+                return bad(format!("ACL 已保存，但重建防火墙规则失败: {e}"));
+            }
+            applied = true;
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "acl": normalized,
+        "applied": applied,
+        "applies": active_mode != "off",
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
 // Core / system info
 // ---------------------------------------------------------------------------
+
+async fn core_capabilities(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    Json(json!({
+        "core": "anovex",
+        "version": VERSION,
+        "features": {
+            "tun": true,
+            "tproxy": true,
+            "redirect": true,
+            "transparentHook": effective_hook(&s).is_some(),
+            "dnsEngine": s.dns.is_some(),
+            "fakeip": true,
+            "probe": true,
+            "warp": true,
+            "profiles": true,
+            "backup": true,
+            "mixin": true,
+            "acl": false,
+            "coreSwitch": false,
+            "coreUpdate": false,
+            "systemProxy": false,
+        },
+        "protocols": [
+            "direct", "block", "socks5", "http", "mixed", "shadowsocks", "ss-2022",
+            "trojan", "vless", "vmess", "hysteria2", "tuic", "naive", "anytls",
+            "wireguard", "warp", "shadowtls", "ssh", "tor"
+        ],
+        "dnsTransports": ["udp", "tcp", "dot", "doh", "doq", "doh3"],
+    }))
+    .into_response()
+}
 
 async fn core_info(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
@@ -768,7 +1090,86 @@ async fn system_geo(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Res
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    not_supported("Geo 数据在线更新（规则集在配置中指定，重启后重新拉取）")
+    let dir = s
+        .config_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/anovex"));
+    let task = s.tasks.create("system.geo", "更新 GeoIP / GeoSite");
+    let task_id = task.id.clone();
+    let response_id = task.id.clone();
+    let state = s.clone();
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .user_agent("ANOVEX/1.0")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                state.tasks.fail(&task_id, e.to_string());
+                return;
+            }
+        };
+        let targets = [
+            (
+                "GeoIP.dat",
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+            ),
+            (
+                "GeoSite.dat",
+                "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+            ),
+        ];
+        for (idx, (filename, url)) in targets.iter().enumerate() {
+            match client.get(*url).send().await {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        let tmp = dir.join(format!("{filename}.tmp"));
+                        let dst = dir.join(filename);
+                        if let Err(e) =
+                            std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &dst))
+                        {
+                            state
+                                .tasks
+                                .fail(&task_id, format!("写入 {filename} 失败: {e}"));
+                            return;
+                        }
+                    }
+                    Ok(_) => {
+                        state
+                            .tasks
+                            .fail(&task_id, format!("{filename} 下载内容为空"));
+                        return;
+                    }
+                    Err(e) => {
+                        state
+                            .tasks
+                            .fail(&task_id, format!("读取 {filename} 失败: {e}"));
+                        return;
+                    }
+                },
+                Ok(resp) => {
+                    state
+                        .tasks
+                        .fail(&task_id, format!("{filename} 返回 HTTP {}", resp.status()));
+                    return;
+                }
+                Err(e) => {
+                    state
+                        .tasks
+                        .fail(&task_id, format!("下载 {filename} 失败: {e}"));
+                    return;
+                }
+            }
+            state
+                .tasks
+                .set_progress(&task_id, if idx == 0 { 50 } else { 95 });
+        }
+        state.tasks.finish(&task_id, json!({"ok": true}));
+    });
+    Json(json!({"ok": true, "taskId": response_id})).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -879,11 +1280,7 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
 
     // Values the core cannot enact must not be silently acknowledged. Accept them only when
     // the request merely restates the current state (the Settings form always submits them).
-    let current_flags: [(&str, bool); 3] = [
-        ("tun", super::has_tun(state)),
-        ("ipv6", true),
-        ("systemProxy", false),
-    ];
+    let current_flags: [(&str, bool); 1] = [("systemProxy", false)];
     for (key, current) in current_flags {
         if let Some(value) = patch.get(key) {
             let requested = value
@@ -902,43 +1299,24 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         }
     }
     if let Some(value) = patch.get("ipv6Mode").and_then(|v| v.as_str()) {
-        if value != "proxy" {
-            return Err(format!(
-                "`ipv6Mode={value}` 不受支持；ANOVEX 固定按 proxy 处理 IPv6 出站"
-            ));
+        if !matches!(value, "proxy" | "off" | "direct") {
+            return Err(format!("未知 ipv6Mode `{value}`"));
         }
     }
     if let Some(value) = patch.get("quic").and_then(|v| v.as_str()) {
-        if value != "proxy" {
-            return Err(format!(
-                "`quic={value}` 不受支持；ANOVEX 没有独立的 QUIC 拦截器"
-            ));
+        if !matches!(value, "proxy" | "reject" | "bypass") {
+            return Err(format!("未知 quic 策略 `{value}`"));
         }
     }
     if let Some(value) = patch.get("tunStack").and_then(|v| v.as_str()) {
-        if value != "mixed" && value != "gvisor" {
-            return Err(format!(
-                "`tunStack={value}` 不受支持；ANOVEX 的 TUN 使用内置 userspace 栈"
-            ));
+        if !matches!(value, "mixed" | "gvisor" | "system" | "userspace") {
+            return Err(format!("`tunStack={value}` 不受支持"));
         }
     }
 
     let dns_patch = patch.get("dns").and_then(|v| v.as_object());
     if let Some(dns) = dns_patch {
-        if dns
-            .get("enhanced-mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|mode| mode != "redir-host")
-        {
-            warnings.push("DNS enhanced-mode 仅支持 redir-host，fake-ip 未应用".into());
-        }
-        for key in [
-            "fake-ip-range",
-            "fake-ip-filter",
-            "fallback",
-            "fallback-filter",
-            "default-nameserver",
-        ] {
+        for key in ["fake-ip-filter", "fallback-filter", "default-nameserver"] {
             let meaningful = dns
                 .get(key)
                 .map(|v| match v {
@@ -976,6 +1354,26 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
     }
     if let Some(insecure) = patch.get("allowInsecure").and_then(|v| v.as_bool()) {
         if insecure != super::allow_insecure(state) {
+            changed = true;
+        }
+    }
+    if let Some(tun) = patch.get("tun").and_then(|v| v.as_bool()) {
+        if tun != super::has_tun(state) {
+            changed = true;
+        }
+    }
+    if let Some(ipv6) = patch.get("ipv6").and_then(|v| v.as_bool()) {
+        if ipv6 != super::ipv6_enabled(state) {
+            changed = true;
+        }
+    }
+    if let Some(v6_mode) = patch.get("ipv6Mode").and_then(|v| v.as_str()) {
+        if v6_mode != super::ipv6_mode(state) {
+            changed = true;
+        }
+    }
+    if let Some(quic) = patch.get("quic").and_then(|v| v.as_str()) {
+        if quic != super::quic_mode(state) {
             changed = true;
         }
     }
@@ -1022,6 +1420,26 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
             if wanted != current {
                 changed = true;
             }
+        }
+        if dns
+            .get("direct-nameserver")
+            .and_then(|v| v.as_array())
+            .is_some()
+            || dns.get("fallback").and_then(|v| v.as_array()).is_some()
+            || dns
+                .get("nameserver-policy")
+                .and_then(|v| v.as_object())
+                .is_some()
+            || dns
+                .get("ipv6")
+                .and_then(|v| v.as_bool())
+                .is_some_and(|v| Some(v) != ui_dns_now.get("ipv6").and_then(|c| c.as_bool()))
+            || dns
+                .get("enhanced-mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m != super::dns_mode(state))
+        {
+            changed = true;
         }
         if dns.get("enable").and_then(|v| v.as_bool()) == Some(false)
             && ui_dns_now.get("enable").and_then(|v| v.as_bool()) == Some(true)
@@ -1089,6 +1507,34 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
             }
         }
     }
+    if let Some(tun) = patch.get("tun").and_then(|v| v.as_bool()) {
+        if tun != super::has_tun(state) {
+            let inbounds = table
+                .entry("inbounds")
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let Some(list) = inbounds.as_array_mut() {
+                if tun {
+                    let exists = list
+                        .iter()
+                        .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tun"));
+                    if !exists {
+                        let mut entry = toml::Table::new();
+                        entry.insert("tag".into(), toml::Value::String("tun-in".into()));
+                        entry.insert("type".into(), toml::Value::String("tun".into()));
+                        entry.insert(
+                            "interface_name".into(),
+                            toml::Value::String("anovex0".into()),
+                        );
+                        entry.insert("mtu".into(), toml::Value::Integer(9000));
+                        entry.insert("stack".into(), toml::Value::String("userspace".into()));
+                        list.push(toml::Value::Table(entry));
+                    }
+                } else {
+                    list.retain(|i| i.get("type").and_then(|t| t.as_str()) != Some("tun"));
+                }
+            }
+        }
+    }
     if let Some(dns) = dns_patch {
         let dns_enabled = dns.get("enable").and_then(|v| v.as_bool());
         let dns_table = table
@@ -1122,19 +1568,221 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                 ] {
                     dns_table.remove(key);
                 }
-            } else if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
-                let servers: Vec<toml::Value> = names
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .enumerate()
-                    .map(|(idx, address)| {
+            } else {
+                let mut existing_servers = dns_table
+                    .get("servers")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(ns_ipv6) = dns.get("ipv6").and_then(|v| v.as_bool()) {
+                    dns_table.insert("disable_ipv6".into(), toml::Value::Boolean(!ns_ipv6));
+                }
+                if let Some(names) = dns.get("nameserver").and_then(|v| v.as_array()) {
+                    let addrs: Vec<String> = names
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !addrs.is_empty() {
+                        existing_servers.retain(|s| {
+                            !s.get("tag")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| t.starts_with("ns-"))
+                        });
+                        for (idx, addr) in addrs.iter().enumerate() {
+                            let mut entry = toml::Table::new();
+                            entry.insert("tag".into(), toml::Value::String(format!("ns-{idx}")));
+                            entry.insert("address".into(), toml::Value::String(addr.clone()));
+                            existing_servers.push(toml::Value::Table(entry));
+                        }
+                        if !dns_table.contains_key("final") {
+                            dns_table.insert("final".into(), toml::Value::String("ns-0".into()));
+                        }
+                    }
+                }
+                if let Some(directs) = dns.get("direct-nameserver").and_then(|v| v.as_array()) {
+                    existing_servers.retain(|s| {
+                        !s.get("tag")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.starts_with("direct-"))
+                    });
+                    for (idx, addr) in directs.iter().filter_map(|v| v.as_str()).enumerate() {
                         let mut entry = toml::Table::new();
-                        entry.insert("tag".into(), toml::Value::String(format!("dns-{idx}")));
-                        entry.insert("address".into(), toml::Value::String(address.to_string()));
-                        toml::Value::Table(entry)
-                    })
-                    .collect();
-                dns_table.insert("servers".into(), toml::Value::Array(servers));
+                        entry.insert("tag".into(), toml::Value::String(format!("direct-{idx}")));
+                        entry.insert("address".into(), toml::Value::String(addr.to_string()));
+                        existing_servers.push(toml::Value::Table(entry));
+                    }
+                    if !directs.is_empty() {
+                        let rules = dns_table
+                            .entry("rules")
+                            .or_insert_with(|| toml::Value::Array(Vec::new()));
+                        if let Some(arr) = rules.as_array_mut() {
+                            arr.retain(|r| {
+                                !r.get("geosite")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|g| g.iter().any(|x| x.as_str() == Some("cn")))
+                            });
+                            let mut cn_rule = toml::Table::new();
+                            cn_rule.insert(
+                                "geosite".into(),
+                                toml::Value::Array(vec![toml::Value::String("cn".into())]),
+                            );
+                            cn_rule.insert("server".into(), toml::Value::String("direct-0".into()));
+                            arr.insert(0, toml::Value::Table(cn_rule));
+                        }
+                    }
+                }
+                if let Some(fbs) = dns.get("fallback").and_then(|v| v.as_array()) {
+                    existing_servers.retain(|s| {
+                        !s.get("tag")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.starts_with("fb-"))
+                    });
+                    for (idx, addr) in fbs.iter().filter_map(|v| v.as_str()).enumerate() {
+                        let mut entry = toml::Table::new();
+                        entry.insert("tag".into(), toml::Value::String(format!("fb-{idx}")));
+                        entry.insert("address".into(), toml::Value::String(addr.to_string()));
+                        existing_servers.push(toml::Value::Table(entry));
+                    }
+                }
+                if let Some(policy_obj) = dns.get("nameserver-policy").and_then(|v| v.as_object()) {
+                    existing_servers.retain(|s| {
+                        !s.get("tag")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.starts_with("policy-"))
+                    });
+                    let rules = dns_table
+                        .entry("rules")
+                        .or_insert_with(|| toml::Value::Array(Vec::new()));
+                    if let Some(arr) = rules.as_array_mut() {
+                        arr.retain(|r| {
+                            !r.get("server")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.starts_with("policy-"))
+                        });
+                        for (idx, (pattern, servers_val)) in policy_obj.iter().enumerate() {
+                            let addr = servers_val
+                                .as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_str())
+                                .or_else(|| servers_val.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if addr.is_empty() {
+                                continue;
+                            }
+                            let tag = format!("policy-{idx}");
+                            let mut srv = toml::Table::new();
+                            srv.insert("tag".into(), toml::Value::String(tag.clone()));
+                            srv.insert("address".into(), toml::Value::String(addr.to_string()));
+                            existing_servers.push(toml::Value::Table(srv));
+
+                            let mut rule = toml::Table::new();
+                            if let Some(gs) = pattern.strip_prefix("geosite:") {
+                                rule.insert(
+                                    "geosite".into(),
+                                    toml::Value::Array(vec![toml::Value::String(gs.to_string())]),
+                                );
+                            } else if let Some(suf) = pattern.strip_prefix("+.") {
+                                rule.insert(
+                                    "domain_suffix".into(),
+                                    toml::Value::Array(vec![toml::Value::String(suf.to_string())]),
+                                );
+                            } else {
+                                rule.insert(
+                                    "domain".into(),
+                                    toml::Value::Array(vec![toml::Value::String(pattern.clone())]),
+                                );
+                            }
+                            rule.insert("server".into(), toml::Value::String(tag));
+                            arr.insert(0, toml::Value::Table(rule));
+                        }
+                    }
+                }
+                // Self-developed Real-IP DNS engine: strip any legacy fakeip server/rules.
+                existing_servers
+                    .retain(|s| s.get("type").and_then(|v| v.as_str()) != Some("fakeip"));
+                if let Some(rules) = dns_table.get_mut("rules").and_then(|v| v.as_array_mut()) {
+                    rules.retain(|r| r.get("server").and_then(|v| v.as_str()) != Some("fakeip"));
+                }
+                dns_table.insert("servers".into(), toml::Value::Array(existing_servers));
+            }
+        }
+    }
+    // Wire top-level ipv6, ipv6Mode, and quic into dns.disable_ipv6 and route.rules.
+    let req_ipv6 = patch.get("ipv6").and_then(|v| v.as_bool());
+    let req_v6_mode = patch.get("ipv6Mode").and_then(|v| v.as_str());
+    if req_ipv6.is_some() || req_v6_mode.is_some() {
+        let disable_v6 = req_ipv6 == Some(false) || req_v6_mode == Some("off");
+        if let Some(dns_table) = table
+            .entry("dns")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+        {
+            dns_table.insert("disable_ipv6".into(), toml::Value::Boolean(disable_v6));
+        }
+        let route_table = table
+            .entry("route")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(route_table) = route_table.as_table_mut() {
+            let rules = route_table
+                .entry("rules")
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let Some(arr) = rules.as_array_mut() {
+                arr.retain(|r| {
+                    !r.get("ip_cidr")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("::/0"))
+                });
+                let target_ob = if disable_v6 {
+                    Some("reject")
+                } else if req_v6_mode == Some("direct") {
+                    Some("direct")
+                } else {
+                    None
+                };
+                if let Some(ob) = target_ob {
+                    let mut rule = toml::Table::new();
+                    rule.insert(
+                        "ip_cidr".into(),
+                        toml::Value::Array(vec![toml::Value::String("::/0".into())]),
+                    );
+                    rule.insert("outbound".into(), toml::Value::String(ob.into()));
+                    arr.insert(0, toml::Value::Table(rule));
+                }
+            }
+        }
+    }
+    if let Some(quic) = patch.get("quic").and_then(|v| v.as_str()) {
+        let route_table = table
+            .entry("route")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(route_table) = route_table.as_table_mut() {
+            let rules = route_table
+                .entry("rules")
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let Some(arr) = rules.as_array_mut() {
+                arr.retain(|r| {
+                    !r.get("protocol")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some("quic"))
+                });
+                let target_ob = match quic {
+                    "reject" => Some("reject"),
+                    "bypass" => Some("direct"),
+                    _ => None,
+                };
+                if let Some(ob) = target_ob {
+                    let mut rule = toml::Table::new();
+                    rule.insert(
+                        "protocol".into(),
+                        toml::Value::Array(vec![toml::Value::String("quic".into())]),
+                    );
+                    rule.insert("outbound".into(), toml::Value::String(ob.into()));
+                    arr.insert(0, toml::Value::Table(rule));
+                }
             }
         }
     }
@@ -1370,7 +2018,36 @@ async fn diagnostics(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
         s.router.default_outbound_tag()
     ));
     text.push_str(&format!("connections: {}\n", s.connections.views().len()));
-    text.push_str(&format!("dns_engine: {}\n", s.dns.is_some()));
+    text.push_str(&format!(
+        "dns_engine: {} ({})\n",
+        s.dns.is_some(),
+        super::dns_mode(&s)
+    ));
+    text.push_str(&format!(
+        "firewall_backend: {}\n",
+        super::firewall_backend()
+    ));
+    let pstat = current_proxy_status(&s).await;
+    text.push_str(&format!("transparent_proxy: {}\n", pstat));
+    if let Some(info) = s.ip_info.read().as_ref() {
+        text.push_str(&format!(
+            "egress_ip: {} ({})\n",
+            info.get("ip").and_then(|v| v.as_str()).unwrap_or("-"),
+            info.get("country_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("--")
+        ));
+        if let Some(trace) = info.get("cf_trace").and_then(|v| v.as_array()) {
+            text.push_str("\n--- cloudflare trace ---\n");
+            for item in trace {
+                let k = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let v = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if !k.is_empty() {
+                    text.push_str(&format!("{k}={v}\n"));
+                }
+            }
+        }
+    }
     text.push_str("\n--- recent logs ---\n");
     if let Value::Array(lines) = super::logbuf::snapshot(80) {
         for line in lines {
@@ -1380,7 +2057,7 @@ async fn diagnostics(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
             text.push_str(&format!("[{time}] {level} {message}\n"));
         }
     }
-    Json(json!({"text": text})).into_response()
+    Json(json!({"text": redact_secrets(&text)})).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,6 +2317,27 @@ struct ImportBody {
     text: String,
 }
 
+fn unwrap_clash_url(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().starts_with("clash://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            let mut inner_url = None;
+            let mut inner_name = None;
+            for (k, v) in parsed.query_pairs() {
+                if k == "url" && !v.trim().is_empty() {
+                    inner_url = Some(v.into_owned());
+                } else if k == "name" && !v.trim().is_empty() {
+                    inner_name = Some(v.into_owned());
+                }
+            }
+            if let Some(u) = inner_url {
+                return (u, inner_name);
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
 async fn profile_import(
     State(s): State<Arc<ClashState>>,
     headers: HeaderMap,
@@ -1648,15 +2346,16 @@ async fn profile_import(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    if body.url.is_empty() {
+    if body.url.trim().is_empty() {
         return bad("缺少订阅链接");
     }
+    let (target_url, unwrapped_name) = unwrap_clash_url(&body.url);
     let ua = if body.user_agent.is_empty() {
         DEFAULT_UA
     } else {
         &body.user_agent
     };
-    let fetched = match fetch_subscription(&body.url, ua, 45, 1).await {
+    let fetched = match fetch_subscription(&target_url, ua, 45, 1).await {
         Ok(fetched) => fetched,
         Err(e) => return bad(e),
     };
@@ -1664,12 +2363,14 @@ async fn profile_import(
         Ok(converted) => converted,
         Err(e) => return bad(e),
     };
-    let name = if body.name.is_empty() {
-        url_host(&body.url)
-    } else {
+    let name = if !body.name.is_empty() {
         body.name
+    } else if let Some(n) = unwrapped_name {
+        n
+    } else {
+        url_host(&target_url)
     };
-    let mut meta = meta_for(&name, "url", &body.url, ua, 45, 1, 0, &converted);
+    let mut meta = meta_for(&name, "url", &target_url, ua, 45, 1, 0, &converted);
     apply_userinfo(&mut meta, fetched.userinfo.as_ref());
     if let Err(e) = s.profiles.save(&meta, &fetched.text, &converted.toml) {
         return bad(e);

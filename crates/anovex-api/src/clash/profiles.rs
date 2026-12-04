@@ -512,6 +512,32 @@ pub fn merge_into_base(base_text: &str, profile_toml: &str) -> Result<String, St
         route.insert("final".into(), Toml::String("PROXY".into()));
         base.insert("route".into(), Toml::Table(route));
     }
+
+    // Sync subscription-delivered `proxy_server_nameserver` (and clear any stale
+    // `proxy_server_nameserver` left over from a previously applied subscription).
+    if let Some(base_dns) = base.get_mut("dns").and_then(|v| v.as_table_mut()) {
+        let new_psn = profile
+            .get("dns")
+            .and_then(|d| d.get("proxy_server_nameserver"))
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .cloned();
+        if let Some(psn) = new_psn {
+            base_dns.insert("proxy_server_nameserver".into(), Toml::Array(psn));
+        } else {
+            base_dns.remove("proxy_server_nameserver");
+        }
+        // Self-developed Real-IP DNS engine: strip any legacy fakeip server/rules.
+        if let Some(servers) = base_dns.get_mut("servers").and_then(|v| v.as_array_mut()) {
+            servers.retain(|s| s.get("type").and_then(|v| v.as_str()) != Some("fakeip"));
+        }
+        if let Some(rules) = base_dns.get_mut("rules").and_then(|v| v.as_array_mut()) {
+            rules.retain(|r| r.get("server").and_then(|v| v.as_str()) != Some("fakeip"));
+        }
+    } else if let Some(prof_dns) = profile.get("dns") {
+        base.insert("dns".into(), prof_dns.clone());
+    }
+
     let text = toml::to_string_pretty(&base).map_err(|e| e.to_string())?;
     let config =
         anovex_option::Config::parse_str(&text).map_err(|e| format!("合并后配置无效: {e}"))?;

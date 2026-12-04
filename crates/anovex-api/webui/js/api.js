@@ -152,6 +152,27 @@ window.ANOVEXAPI = (function () {
     proxies: function () { return live('proxies', '/proxies'); },
     connections: function () { return live('connections', '/connections'); },
     logs: function () { return live('logs', '/logs'); },
+    logsRaw: async function (retried) {
+      if (cfg.mock) return '';
+      const headers = { Accept: 'text/plain' };
+      if (cfg.secret) headers['X-ANOVEX-Secret'] = cfg.secret;
+      const response = await fetch(url('/logs/raw'), {
+        method: 'GET',
+        headers: headers,
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (response.status === 401 && !retried && await auth.ask('密钥错误，请重新输入。')) {
+        return window.ANOVEXAPI.logsRaw(true);
+      }
+      if (!response.ok) throw new Error('获取原始日志失败 (' + response.status + ')');
+      return response.text();
+    },
+    logsClear: function () { return live('logsClear', { path: '/logs/clear', method: 'POST' }); },
+    tasks: function () { return live('tasks', '/tasks'); },
+    taskGet: function (id) { return live('taskGet', '/tasks/' + encodeURIComponent(id)); },
+    wsStats: function () { return live('wsStats', '/ws/stats'); },
+    coreCapabilities: function () { return live('coreCapabilities', '/core/capabilities'); },
     config: function () { return live('config', '/config'); },
     version: function () { return live('version', '/version'); },
     rules: function () { return live('rules', '/rules'); },

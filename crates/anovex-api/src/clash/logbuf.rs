@@ -82,3 +82,21 @@ pub fn since_seq(after: u64, limit: usize) -> (Vec<Value>, u64) {
 pub fn total() -> usize {
     buffer().lock().map(|b| b.len()).unwrap_or(0)
 }
+
+pub fn clear() {
+    if let Ok(mut buf) = buffer().lock() {
+        buf.clear();
+    }
+}
+
+pub fn raw_text() -> String {
+    let buf = buffer().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = String::with_capacity(buf.len() * 96);
+    for line in buf.iter() {
+        out.push_str(&format!(
+            "[{}] [{}] [{}] {}\n",
+            line.time, line.level, line.target, line.message
+        ));
+    }
+    out
+}

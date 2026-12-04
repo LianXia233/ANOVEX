@@ -153,10 +153,8 @@ pub struct ClashState {
     pub ip_info: Arc<RwLock<Option<Value>>>,
     pub ip_refreshing: Arc<AtomicBool>,
     pub ip_sampled_at: Arc<AtomicU64>,
-    /// Host-side transparent-proxy hook path (from `experimental.clash_api.transparent_hook`).
-    /// None means this build has no host integration and mode-switch endpoints report so.
-    pub transparent_hook: Option<String>,
-    /// Currently applied transparent mode (`off` when none), set after a successful hook call.
+    /// Optional host script for transparent proxy rules (`proxy-rules.sh`).
+    pub transparent_hook: Option<PathBuf>,
     pub transparent_mode: Arc<RwLock<String>>,
 }
 
@@ -226,24 +224,19 @@ pub(crate) fn resolved_host(
         .unwrap_or_default()
 }
 
-/// Maps every outbound tag to the real protocol declared in the running config
-/// (`trojan`, `hysteria2`, `vless`, `vmess`, `anytls`, ...). The typed `Outbound`
-/// trait only exposes a coarse kind (`proxy`), so the config is the single
-/// source of truth for the protocol actually in use — never hard-coded.
-fn outbound_protocols(state: &ClashState) -> HashMap<String, String> {
+fn outbound_proto_map(state: &ClashState) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(list) = config_json(state)
         .get("outbounds")
         .and_then(|v| v.as_array())
     {
         for ob in list {
-            let (Some(tag), Some(proto)) = (
+            if let (Some(tag), Some(kind)) = (
                 ob.get("tag").and_then(|v| v.as_str()),
                 ob.get("type").and_then(|v| v.as_str()),
-            ) else {
-                continue;
-            };
-            map.insert(tag.to_string(), proto.to_string());
+            ) {
+                map.insert(tag.to_string(), kind.to_string());
+            }
         }
     }
     map
@@ -254,31 +247,7 @@ fn proxy_groups(state: &ClashState) -> Value {
     let mut nodes = Vec::new();
     let global_now = state.global_selected.read().clone();
     let latencies = state.latency.read().clone();
-    let protocols = outbound_protocols(state);
-
-    // First pass: collect group membership so every node can report the
-    // selectors/auto-groups it belongs to. Without this the WebUI filters all
-    // nodes out when a specific group tab is active and node switching / delay
-    // tests silently stop working.
-    let mut node_groups: HashMap<String, Vec<String>> = HashMap::new();
-    let mut node_manual: HashMap<String, bool> = HashMap::new();
-    for tag in state.router.tags() {
-        let Some(outbound) = state.router.outbound(&tag) else {
-            continue;
-        };
-        if let Some(info) = outbound.group_info() {
-            for member in &info.members {
-                node_groups
-                    .entry(member.clone())
-                    .or_default()
-                    .push(tag.clone());
-                if info.selectable {
-                    node_manual.insert(member.clone(), true);
-                }
-            }
-        }
-    }
-
+    let proto_map = outbound_proto_map(state);
     for tag in state.router.tags() {
         let Some(outbound) = state.router.outbound(&tag) else {
             continue;
@@ -286,7 +255,9 @@ fn proxy_groups(state: &ClashState) -> Value {
         let kind = match outbound.kind() {
             anovex_route::OutboundKind::Direct => "direct",
             anovex_route::OutboundKind::Block => "reject",
-            anovex_route::OutboundKind::Proxy => "proxy",
+            anovex_route::OutboundKind::Proxy => {
+                proto_map.get(&tag).map(String::as_str).unwrap_or("proxy")
+            }
             anovex_route::OutboundKind::Group => "group",
         };
         if let Some(info) = outbound.group_info() {
@@ -299,6 +270,7 @@ fn proxy_groups(state: &ClashState) -> Value {
                 "selectable": info.selectable,
                 "nodes": info.members.iter().map(|m| json!({
                     "name": m,
+                    "type": proto_map.get(m).map(String::as_str).unwrap_or("proxy"),
                     "delay": latencies.get(m).copied().unwrap_or(0),
                     "tested": latencies.contains_key(m),
                 })).collect::<Vec<_>>(),
@@ -335,9 +307,59 @@ fn proxy_groups(state: &ClashState) -> Value {
         "selectable": true,
         "nodes": all_names.iter().map(|n| {
             let delay = latencies.get(n).copied().unwrap_or(0);
-            json!({"name": n, "delay": delay, "tested": latencies.contains_key(n)})
+            json!({
+                "name": n,
+                "type": proto_map.get(n).map(String::as_str).unwrap_or("proxy"),
+                "delay": delay,
+                "tested": latencies.contains_key(n),
+            })
         }).collect::<Vec<_>>(),
     }));
+
+    // Populate each node's `groups`, primary `group`, and `selectable` flag from the
+    // groups built above so group tabs filter accurately and clicks target selectors.
+    let mut member_groups: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for g in &groups {
+        let gname = g
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let gsel = g
+            .get("selectable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(members) = g.get("nodes").and_then(|v| v.as_array()) {
+            for m in members {
+                if let Some(mname) = m.get("name").and_then(|v| v.as_str()) {
+                    member_groups
+                        .entry(mname.to_string())
+                        .or_default()
+                        .push((gname.clone(), gsel));
+                }
+            }
+        }
+    }
+    for node in &mut nodes {
+        let Some(obj) = node.as_object_mut() else {
+            continue;
+        };
+        let nname = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(gs) = member_groups.get(nname) {
+            let group_names: Vec<String> = gs.iter().map(|(g, _)| g.clone()).collect();
+            let primary = gs
+                .iter()
+                .find(|(g, sel)| *sel && g != "GLOBAL")
+                .or_else(|| gs.iter().find(|(g, _)| g != "GLOBAL"))
+                .or_else(|| gs.first());
+            if let Some((pname, psel)) = primary {
+                obj.insert("group".into(), json!(pname));
+                obj.insert("selectable".into(), json!(*psel));
+            }
+            obj.insert("groups".into(), json!(group_names));
+        }
+    }
+
     json!({
         "running": true,
         "mode": state.mode.read().clone(),
@@ -452,96 +474,107 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let listen_port = dns.get("listen_port").and_then(|v| v.as_u64());
-    // Derive fake-ip state from the real configured servers rather than hardcoding it.
-    let fakeip = servers.iter().find(|s| {
-        s.get("type").and_then(|v| v.as_str()) == Some("fakeip")
-            || s.as_str()
-                .map(|v| v.starts_with("fakeip://"))
-                .unwrap_or(false)
-    });
-    let fakeip_range = fakeip
-        .and_then(|s| s.get("inet4_range").or_else(|| s.get("inet6_range")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let enhanced_mode = if fakeip.is_some() {
-        "fake-ip"
+    let psn_list = dns_addresses(&psn);
+    let psn_source = if psn_list.is_empty() {
+        "default"
     } else {
-        "redir-host"
+        "subscription"
     };
-    // Fallback / direct nameservers are real `dns.servers` entries carrying those roles.
-    let fallbacks: Vec<Value> = servers
-        .iter()
-        .filter(|s| {
-            s.get("tag")
-                .and_then(|v| v.as_str())
-                .map(|t| t.contains("fallback"))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    // Direct nameservers are real `dns.servers` entries tagged for direct resolution.
-    let directs: Vec<Value> = servers
-        .iter()
-        .filter(|s| {
-            s.get("tag")
-                .and_then(|v| v.as_str())
-                .map(|t| t.contains("direct"))
-                .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
-    // DNS rules are the single source of truth for nameserver-policy, fake-ip-filter and
-    // fallback-filter. A rule targeting a non-fakeip server is a fake-ip exclusion; rules
-    // carrying ipcidr/geosite/geoip feed the fallback-filter view.
-    let mut policy = serde_json::Map::new();
-    let mut fake_ip_filter: Vec<String> = Vec::new();
-    let mut filter_domain: Vec<String> = Vec::new();
-    let mut filter_ipcidr: Vec<String> = Vec::new();
-    let mut filter_geoip = false;
-    if let Some(rules) = dns.get("rules").and_then(|v| v.as_array()) {
-        for rule in rules {
-            let server = rule.get("server").and_then(|v| v.as_str()).unwrap_or("");
-            if server != "fakeip" && !server.is_empty() {
-                push_rule_domains(rule, &mut fake_ip_filter);
-            }
-            for key in ["domain", "domain_suffix", "domain_keyword", "domain_regex"] {
-                if let Some(values) = rule.get(key).and_then(|v| v.as_array()) {
-                    for d in values.iter().filter_map(|v| v.as_str()) {
-                        policy.insert(d.to_string(), json!([server]));
-                        filter_domain.push(d.to_string());
-                    }
-                }
-            }
-            if let Some(ipcidr) = rule.get("ipcidr").and_then(|v| v.as_array()) {
-                for cidr in ipcidr.iter().filter_map(|v| v.as_str()) {
-                    filter_ipcidr.push(cidr.to_string());
-                }
-            }
-            if rule.get("geoip").is_some() || rule.get("geosite").is_some() {
-                filter_geoip = true;
+    let effective_psn: Vec<String> = if psn_list.is_empty() {
+        anovex_option::dns::DEFAULT_PROXY_SERVER_NAMESERVER
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        psn_list.clone()
+    };
+
+    let mut tag_addr: HashMap<String, String> = HashMap::new();
+    let mut fallback_list: Vec<String> = Vec::new();
+    let mut direct_list: Vec<String> = Vec::new();
+    for s in &servers {
+        let tag = s.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let addr = s.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        if !tag.is_empty() && !addr.is_empty() {
+            tag_addr.insert(tag.to_string(), addr.to_string());
+            if tag.starts_with("fb") || tag.contains("fallback") {
+                fallback_list.push(addr.to_string());
+            } else if tag.starts_with("direct") || tag.contains("cn") {
+                direct_list.push(addr.to_string());
             }
         }
     }
+    let mut policy_map = serde_json::Map::new();
+    if let Some(rules) = dns.get("rules").and_then(|v| v.as_array()) {
+        for r in rules {
+            let srv = r.get("server").and_then(|v| v.as_str()).unwrap_or("");
+            if srv.is_empty() || srv == "fakeip" {
+                continue;
+            }
+            let addr = tag_addr
+                .get(srv)
+                .cloned()
+                .unwrap_or_else(|| srv.to_string());
+            if let Some(geosite) = r.get("geosite").and_then(|v| v.as_array()) {
+                for g in geosite {
+                    if let Some(gs) = g.as_str() {
+                        if gs == "geosite:cn"
+                            && !direct_list.contains(&addr)
+                            && addr != "anovex-cn-dns"
+                        {
+                            direct_list.push(addr.clone());
+                        }
+                        policy_map.insert(gs.to_string(), json!([addr]));
+                    }
+                }
+            }
+            for field in ["domain", "domain_suffix", "domain_keyword"] {
+                if let Some(items) = r.get(field).and_then(|v| v.as_array()) {
+                    for item in items {
+                        if let Some(pat) = item.as_str() {
+                            let key = if field == "domain_suffix" && !pat.starts_with("+.") {
+                                format!("+.{pat}")
+                            } else {
+                                pat.to_string()
+                            };
+                            policy_map.insert(key, json!([addr]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let listen_port = dns.get("listen_port").and_then(|v| v.as_u64());
+    let fakeip_range = servers
+        .iter()
+        .find(|s| s.get("type").and_then(|v| v.as_str()) == Some("fakeip"))
+        .and_then(|s| s.get("inet4_range").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let enhanced_mode = if fakeip_range.is_empty() {
+        "redir-host"
+    } else {
+        "fake-ip"
+    };
+    let disable_ipv6 = dns
+        .get("disable_ipv6")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     json!({
         "enable": listen_port.is_some() || !servers.is_empty(),
         "enhanced-mode": enhanced_mode,
         "nameserver": dns_addresses(&servers),
-        "default-nameserver": dns_addresses(&psn),
+        "default-nameserver": [],
         "fake-ip-range": fakeip_range,
-        "fake-ip-filter": fake_ip_filter,
-        "fallback": dns_addresses(&fallbacks),
-        "proxy-server-nameserver": dns_addresses(&psn),
-        "direct-nameserver": dns_addresses(&directs),
-        "ipv6": cfg_has_ipv6(&cfg),
-        "fallback-filter": {
-            "geoip": filter_geoip,
-            "geoip-code": "",
-            "ipcidr": filter_ipcidr,
-            "domain": filter_domain
-        },
-        "nameserver-policy": policy,
+        "fake-ip-filter": [],
+        "fallback": fallback_list,
+        "proxy-server-nameserver": psn_list,
+        "effective-proxy-server-nameserver": effective_psn,
+        "proxy-server-nameserver-source": psn_source,
+        "direct-nameserver": direct_list,
+        "ipv6": !disable_ipv6,
+        "fallback-filter": {"geoip": false, "geoip-code": "", "ipcidr": [], "domain": []},
+        "nameserver-policy": Value::Object(policy_map),
         "listen": dns.get("listen").cloned().unwrap_or(json!("")),
         "listen_port": listen_port,
     })
@@ -621,6 +654,96 @@ pub(crate) fn allow_insecure(state: &ClashState) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+pub(crate) fn dns_mode(state: &ClashState) -> String {
+    let cfg = config_json(state);
+    let has_fakeip = cfg
+        .get("dns")
+        .and_then(|d| d.get("servers"))
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .any(|s| s.get("type").and_then(|v| v.as_str()) == Some("fakeip"))
+        })
+        .unwrap_or(false);
+    if has_fakeip {
+        "fake-ip".to_string()
+    } else {
+        "redir-host".to_string()
+    }
+}
+
+pub(crate) fn ipv6_enabled(state: &ClashState) -> bool {
+    let cfg = config_json(state);
+    !cfg.get("dns")
+        .and_then(|d| d.get("disable_ipv6"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub(crate) fn ipv6_mode(state: &ClashState) -> &'static str {
+    let cfg = config_json(state);
+    if let Some(rules) = cfg
+        .get("route")
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+    {
+        for rule in rules {
+            let is_v6_all = rule
+                .get("ip_cidr")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("::/0"));
+            if is_v6_all {
+                return match rule.get("outbound").and_then(|v| v.as_str()) {
+                    Some("reject") => "off",
+                    Some("direct") => "direct",
+                    _ => "proxy",
+                };
+            }
+        }
+    }
+    if ipv6_enabled(state) {
+        "proxy"
+    } else {
+        "off"
+    }
+}
+
+pub(crate) fn quic_mode(state: &ClashState) -> &'static str {
+    let cfg = config_json(state);
+    if let Some(rules) = cfg
+        .get("route")
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+    {
+        for rule in rules {
+            let is_quic = rule
+                .get("protocol")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("quic"));
+            if is_quic {
+                return match rule.get("outbound").and_then(|v| v.as_str()) {
+                    Some("reject") => "reject",
+                    Some("direct") => "bypass",
+                    _ => "proxy",
+                };
+            }
+        }
+    }
+    "proxy"
+}
+
+pub(crate) fn firewall_backend() -> &'static str {
+    if std::path::Path::new("/sbin/fw4").exists() {
+        "fw4"
+    } else if std::path::Path::new("/usr/sbin/nft").exists()
+        || std::path::Path::new("/sbin/nft").exists()
+    {
+        "nftables"
+    } else {
+        ""
+    }
 }
 
 pub(crate) fn log_level(state: &ClashState) -> String {
@@ -707,20 +830,22 @@ fn status_snapshot(state: &ClashState) -> Value {
         "ipRefreshing": state.ip_refreshing.load(Ordering::Relaxed),
         "ipSampledAt": state.ip_sampled_at.load(Ordering::Relaxed),
         "localIp": local_ip(),
-        "systemProxy": false,
-        "tun": state.transparent_mode.read().as_str() == "tun",
+        "systemProxy": state.transparent_mode.read().as_str() != "off",
+        "proxyEnabled": state.transparent_mode.read().as_str() != "off",
+        "transparentMode": state.transparent_mode.read().clone(),
+        "tun": has_tun(state),
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
-        "ipv6": cfg_has_ipv6(&config_json(state)),
+        "ipv6": ipv6_enabled(state),
         "logLevel": log_level(state),
         "coreType": "anovex",
         "coreVersion": VERSION,
-        "dnsMode": ui_dns(state).get("enhanced-mode").cloned().unwrap_or(json!("redir-host")),
+        "dnsMode": dns_mode(state),
         "tunStack": tun_stack(state),
-        "firewallBackend": if state.transparent_hook.is_some() { "host-hook" } else { "none" },
-        "proxyMode": state.transparent_mode.read().clone(),
-        "ipv6Mode": if cfg_has_ipv6(&config_json(state)) { "proxy" } else { "off" },
-        "quic": "proxy",
+        "firewallBackend": firewall_backend(),
+        "proxyMode": mode,
+        "ipv6Mode": ipv6_mode(state),
+        "quic": quic_mode(state),
         "dns": ui_dns(state),
         "profile": active_profile(state),
         "proxyGroups": {
@@ -1046,10 +1171,10 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "ipv6": ipv6,
         "tun": state.transparent_mode.read().as_str() == "tun",
         "tunStack": tun_stack(state),
-        "firewallBackend": if state.transparent_hook.is_some() { "host-hook" } else { "none" },
+        "firewallBackend": firewall_backend(),
         "coreType": "anovex",
-        "dnsMode": dns_mode,
-        "dns": dns,
+        "dnsMode": dns_mode(state),
+        "dns": ui_dns(state),
     })
 }
 
@@ -1207,17 +1332,7 @@ async fn proxy_status(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    // Reflect the real transparent mode the host hook last applied — never report a fake
-    // "off" while redirect/tproxy/tun rules are actually active.
-    let mode = s.transparent_mode.read().clone();
-    let enabled = mode != "off";
-    Json(json!({
-        "enabled": enabled,
-        "mode": mode,
-        "rulesActive": enabled,
-        "tun": mode == "tun",
-    }))
-    .into_response()
+    Json(webui_ext::current_proxy_status(&s).await).into_response()
 }
 
 async fn providers(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
@@ -1242,12 +1357,61 @@ async fn logs(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response 
     Json(logbuf::snapshot(logbuf::CAPACITY)).into_response()
 }
 
+async fn logs_raw(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"anovex.log\"",
+            ),
+        ],
+        logbuf::raw_text(),
+    )
+        .into_response()
+}
+
+async fn logs_clear(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    logbuf::clear();
+    Json(json!({"ok": true})).into_response()
+}
+
 async fn tasks(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
     let tasks: Vec<Value> = s.tasks.list().iter().map(|task| task.to_json()).collect();
     Json(json!({"tasks": tasks})).into_response()
+}
+
+async fn task_get(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    match s.tasks.get(&id) {
+        Some(task) => Json(task.to_json()).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "任务不存在"}))).into_response(),
+    }
+}
+
+async fn ws_stats(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    Json(ws::stats()).into_response()
 }
 
 async fn hello() -> Response {
@@ -1276,7 +1440,11 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/providers/proxies", get(providers))
         .route("/providers/rules", get(rule_providers))
         .route("/logs", get(logs))
+        .route("/logs/raw", get(logs_raw))
+        .route("/logs/clear", post(logs_clear))
         .route("/tasks", get(tasks))
+        .route("/tasks/{id}", get(task_get))
+        .route("/ws/stats", get(ws_stats))
         .route("/dns/config", get(dns_config))
         .route("/dns/resolve", get(dns_resolve))
         .route("/dns/flush", post(dns_flush))

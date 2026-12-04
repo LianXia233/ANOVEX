@@ -56,24 +56,20 @@
         '<div class="settings-card">' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">启用 DNS 模块</div><div class="row-desc">关闭后由系统 DNS 解析</div></div>' +
             '<button class="switch" role="switch" aria-checked="false" aria-label="dnsEnable" data-cfg="dnsEnable" type="button"><span class="thumb"></span></button></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">解析增强模式</div><div class="row-desc">fake-ip 快速 / redir-host 真实 / 混合(嗅探)</div></div>' +
-            '<select class="select" data-cfg="dnsMode"><option value="fake-ip">fake-ip</option><option value="redir-host">redir-host</option><option value="mixed">混合模式</option></select></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">解析模式</div><div class="row-desc">自研 Real-IP DNS 引擎 + 入站 Sniff（TLS SNI / HTTP Host）</div></div>' +
+            '<span class="chip is-ok">Real-IP + Sniff</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">域名解析服务器</div><div class="row-desc">国内域名使用；每行一个，支持 DoH(https://) / DoT(tls://)</div></div>' +
             '<select class="select" data-cfg="dnsPreset"><option value="">自定义 / 保持</option><option value="ali">阿里 DoH + DoT</option><option value="tencent">腾讯 DoH + DNSPod DoT</option><option value="dnspod">DNSPod DoT</option></select></div>' +
           '<textarea class="input dns-area" data-cfg="dnsNameservers" rows="4" spellcheck="false"></textarea>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">默认 DNS(bootstrap)</div><div class="row-desc">用于解析 DoH/DoT 域名,每行一个</div></div></div>' +
           '<textarea class="input dns-area" data-cfg="dnsDefaults" rows="2" spellcheck="false"></textarea>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">fake-ip 范围</div><div class="row-desc">默认 198.18.0.1/16</div></div>' +
-            '<input class="input input-num" type="text" data-cfg="dnsFakeRange"></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">fake-ip 过滤</div><div class="row-desc">不走 fake-ip 的域名,每行一个</div></div></div>' +
-          '<textarea class="input dns-area" data-cfg="dnsFilter" rows="3" spellcheck="false"></textarea>' +
         '</div></div>' +
       '<div class="settings-group"><div class="settings-title">内核</div>' +
         '<div class="settings-card">' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">内核类型</div><div class="row-desc">本产品内置的高性能 Rust 网络内核</div></div>' +
-            '<span class="chip chip-plain" data-role="core-type">ANOVEX</span></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">内核类型</div><div class="row-desc">ANOVEX 原生 Rust 网络核心</div></div>' +
+            '<span class="chip is-ok">ANOVEX</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">内核版本</div><div class="row-desc" data-role="core-version">—</div></div>' +
-            '<span class="chip chip-plain">内置内核</span></div>' +
+            '<span class="chip chip-plain" data-role="core-chip">原生核心</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">虚拟网卡(TUN)</div><div class="row-desc">接管全局流量,需内核支持</div></div>' +
             '<button class="switch" role="switch" aria-checked="false" aria-label="tun" data-cfg="tun" type="button"><span class="thumb"></span></button></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">TUN 协议栈</div><div class="row-desc">gvisor 兼容 / system 性能 / mixed 均衡</div></div>' +
@@ -119,8 +115,6 @@
       dnsPreset: ui.$('[data-cfg="dnsPreset"]', root),
       dnsNameservers: ui.$('[data-cfg="dnsNameservers"]', root),
       dnsDefaults: ui.$('[data-cfg="dnsDefaults"]', root),
-      dnsFakeRange: ui.$('[data-cfg="dnsFakeRange"]', root),
-      dnsFilter: ui.$('[data-cfg="dnsFilter"]', root),
       proxyLan: ui.$('[data-cfg="proxyLan"]', root),
       tunStack: ui.$('[data-cfg="tunStack"]', root)
     };
@@ -150,23 +144,15 @@
      * so the row always shows the real running binary, never a hard-coded one. */
     function fillCoreInfo() {
       const node = ui.$('[data-role="core-version"]', root);
-      const typeNode = ui.$('[data-role="core-type"]', root);
-      const st = ctx.state.status || {};
-      const fallbackName = st.coreType ? st.coreType.toUpperCase() : 'ANOVEX';
-      if (typeNode) typeNode.textContent = fallbackName;
+      const chip = ui.$('[data-role="core-chip"]', root);
       if (!node) return;
       /* Kernel identity comes from /core, backed by the core's capabilities
        * module — the UI never invents a kernel name or lists other cores. */
       ctx.api.coreInfo().then(function (info) {
-        const name = (info && info.displayName) || (info && info.coreType
-          ? String(info.coreType).toUpperCase() : fallbackName);
-        const version = (info && info.coreVersion) || (info && info.version)
-          || st.coreVersion || '—';
-        if (typeNode) typeNode.textContent = name;
-        node.textContent = name + ' ' + version + ' · 运行中: ' + ((info && info.active) || 'anovex');
-      }).catch(function () {
-        node.textContent = fallbackName + ' ' + (st.coreVersion || '—');
-      });
+        const ver = (info && info.version) || (ctx.state.status && ctx.state.status.coreVersion) || '—';
+        node.textContent = '运行中: ' + ((info && info.active) || 'anovex') + ' · ' + ver;
+        if (chip) chip.textContent = ver;
+      }).catch(function () { node.textContent = '读取失败'; });
     }
 
     function fill() {
@@ -185,11 +171,8 @@
         const value = cfgNow[key] != null ? cfgNow[key] : statusNow[key];
         ui.setSwitch(controls[key], !!value);
       });
-      controls.dnsMode.value = cfgNow.dnsMode || dns['enhanced-mode'] || 'fake-ip';
       controls.dnsNameservers.value = (dns.nameserver || []).join('\n');
       controls.dnsDefaults.value = (dns['default-nameserver'] || []).join('\n');
-      controls.dnsFakeRange.value = dns['fake-ip-range'] || '198.18.0.1/16';
-      controls.dnsFilter.value = (dns['fake-ip-filter'] || []).join('\n');
       controls.tunStack.value = cfgNow.tunStack || statusNow.tunStack || 'mixed';
       const core = ui.$('[data-role="core-version"]', root);
       if (core && statusNow.coreVersion) {
@@ -308,9 +291,6 @@
         })
         .then(function () { sw.dataset.busy = ''; });
     });
-    /* ANOVEX ships one built-in Rust core. There is deliberately no kernel
-     * switch and no online updater: both would point at cores we do not ship.
-     * Binary updates are handled by replacing the release artifact. */
 
     /* 3-state theme: the segmented control reflects the *preference*
      * (light/dark/auto), not the resolved palette, and stays in sync when the
@@ -411,13 +391,10 @@
         tunStack: controls.tunStack.value,
         dns: {
           enable: ui.isSwitchOn(controls.dnsEnable),
-          'enhanced-mode': controls.dnsMode.value,
+          'enhanced-mode': 'redir-host',
           nameserver: (controls.dnsNameservers.value || '').split('\n')
             .map(function (s) { return s.trim(); }).filter(Boolean),
           'default-nameserver': (controls.dnsDefaults.value || '').split('\n')
-            .map(function (s) { return s.trim(); }).filter(Boolean),
-          'fake-ip-range': controls.dnsFakeRange.value.trim() || '198.18.0.1/16',
-          'fake-ip-filter': (controls.dnsFilter.value || '').split('\n')
             .map(function (s) { return s.trim(); }).filter(Boolean)
         }
       };

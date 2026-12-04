@@ -242,10 +242,10 @@
     function openImport() {
       ui.openSheet('导入订阅',
         '<div class="field"><label for="import-url">订阅链接 / 分享链接</label>' +
-          '<input id="import-url" class="input" type="text" inputmode="url" placeholder="https://… 或 ss:// vmess:// vless:// trojan://" autocomplete="off"></div>' +
+          '<input id="import-url" class="input" type="text" inputmode="url" placeholder="https://…、clash://… 或 ss:// vmess:// vless:// trojan://" autocomplete="off"></div>' +
         '<div class="field"><label for="import-ua">User-Agent（可选，机场按 UA 下发配置）</label>' +
-          '<input id="import-ua" class="input" type="text" placeholder="clash.meta/v1.19.0" autocomplete="off"></div>' +
-        '<p class="sheet-note">支持 Clash YAML、base64 节点列表以及 ss:// ssr:// vmess:// vless:// trojan:// anytls:// hysteria2:// tuic:// 链接，导入时自动转换为 ANOVEX 内核配置并保存到本地订阅库。</p>' +
+          '<input id="import-ua" class="input" type="text" placeholder="clash-verge/v2.4.2" autocomplete="off"></div>' +
+        '<p class="sheet-note">支持 Clash/mihomo YAML、clash:// 一键导入、base64 节点列表以及 ss:// vmess:// vless:// trojan:// hysteria2:// tuic:// anytls:// 链接，导入时自动转换为 ANOVEX 原生 TOML 配置并保留可用性校验。</p>' +
         '<div class="sheet-actions"><button class="btn" data-cancel type="button">取消</button>' +
         '<button class="btn is-primary" data-confirm type="button">导入</button></div>',
         function (body, close, helpers) {

@@ -11,8 +11,19 @@
 //!                     {"type":"traffic","data":{...}} / {"type":"connections","data":[...]}
 //!                     {"type":"ping"|"pong","ts":...} / {"type":"error","message":...}
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static MESSAGES_SENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn stats() -> Value {
+    json!({
+        "activeClients": ACTIVE_CLIENTS.load(Ordering::Relaxed),
+        "messagesSent": MESSAGES_SENT.load(Ordering::Relaxed),
+    })
+}
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -30,7 +41,11 @@ fn close_frame(code: u16, reason: &str) -> Message {
 }
 
 pub async fn websocket(State(state): State<Arc<ClashState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.on_upgrade(move |socket| async move {
+        ACTIVE_CLIENTS.fetch_add(1, Ordering::Relaxed);
+        handle_socket(socket, state).await;
+        ACTIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    })
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<ClashState>) {
@@ -250,5 +265,9 @@ async fn push_topics(
 
 async fn send_json(socket: &mut WebSocket, value: &Value) -> Result<(), axum::Error> {
     let text = value.to_string();
-    socket.send(Message::Text(text.into())).await
+    let res = socket.send(Message::Text(text.into())).await;
+    if res.is_ok() {
+        MESSAGES_SENT.fetch_add(1, Ordering::Relaxed);
+    }
+    res
 }

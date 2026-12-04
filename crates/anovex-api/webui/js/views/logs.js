@@ -16,6 +16,7 @@
         '<div class="seg-chips" data-role="levels"></div>' +
         '<div class="grow"></div>' +
         '<button class="btn" data-act="pause" type="button">' + icon('pause', 16) + '暂停</button>' +
+        '<button class="btn is-ghost" data-act="clear" type="button">' + icon('trash', 16) + '清空</button>' +
         '<button class="btn is-ghost" data-act="export" type="button">' + icon('down', 16) + '导出</button>' +
       '</div>' +
       '<div class="log-list" data-role="list"></div>';
@@ -65,16 +66,47 @@
       if (!paused) render(true);
     });
 
+    ui.$('[data-act="clear"]', root).addEventListener('click', function () {
+      const button = this;
+      button.disabled = true;
+      ctx.api.logsClear()
+        .then(function () {
+          ctx.state.logs = [];
+          render(true);
+          ui.toast('日志已清空', 'ok');
+        })
+        .catch(function (error) { ui.toast('清空失败: ' + error.message, 'error'); })
+        .then(function () { button.disabled = false; });
+    });
+
     ui.$('[data-act="export"]', root).addEventListener('click', function () {
+      const finish = function (text) {
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'anovex-logs.txt';
+        link.click();
+        window.setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
+      };
+      if (ctx.api.logsRaw) {
+        ctx.api.logsRaw().then(function (raw) {
+          if (raw) { finish(raw); return; }
+          const text = (ctx.state.logs || []).map(function (item) {
+            return new Date((item.time || 0) * 1000).toISOString() + ' [' + item.level + '] ' + item.message;
+          }).join('\n');
+          finish(text);
+        }).catch(function () {
+          const text = (ctx.state.logs || []).map(function (item) {
+            return new Date((item.time || 0) * 1000).toISOString() + ' [' + item.level + '] ' + item.message;
+          }).join('\n');
+          finish(text);
+        });
+        return;
+      }
       const text = (ctx.state.logs || []).map(function (item) {
         return new Date((item.time || 0) * 1000).toISOString() + ' [' + item.level + '] ' + item.message;
       }).join('\n');
-      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = 'anovex-logs.txt';
-      link.click();
-      window.setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
+      finish(text);
     });
 
     renderLevels();

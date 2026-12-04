@@ -46,11 +46,12 @@
       '<section class="card"><div class="card-head"><span class="glyph" data-icon="dns"></span>' +
         '<span class="card-title">端点</span></div>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">地址族与数量</div>' +
+          '<div class="row-desc">选择扫描 IPv4 或 IPv6 边缘节点数量</div></div>' +
           '<span class="col" style="gap:6px;align-items:flex-end">' +
             '<select class="input" data-role="family" style="max-width:130px">' +
               '<option value="0">IPv4</option><option value="1">IPv6</option></select>' +
             '<input class="input" data-role="limit" type="number" min="1" max="512" value="64" style="max-width:90px">' +
-            '<button class="btn" data-act="endpoints" type="button">刷新</button></span></div></div>' +
+            '<button class="btn" data-act="endpoints" type="button">刷新</button></span></div>' +
         '<div class="settings-row"><label class="row-copy" for="warp-endpoint"><span class="row-title">WARP 端点</span>' +
           '<span class="row-desc">选择一个 Cloudflare 边缘节点；同一账号可用于所有端点</span></label>' +
           '<select class="input" id="warp-endpoint" data-role="endpoint" style="max-width:280px"></select></div>' +
@@ -66,11 +67,11 @@
         '<div class="settings-row"><div class="row-copy"><div class="row-title">账号密钥</div>' +
           '<div class="row-desc">默认隐藏 token 与私钥；展开后可直接粘贴已有账号 JSON</div></div>' +
           '<button class="btn" data-act="toggle-keys" type="button">显示密钥</button></div>' +
-        '<textarea class="input" data-role="account-json" rows="5" readonly style="width:100%;font-family:monospace"></textarea>' +
+        '<textarea class="input code-area" data-role="account-json" rows="5" readonly></textarea>' +
         '<div class="settings-row"><div class="row-copy"><div class="row-title">配置片段</div>' +
           '<div class="row-desc" data-role="config-msg">注册账号并选择端点后点击生成</div></div>' +
           '<button class="btn is-primary" data-act="generate" type="button">生成</button></div>' +
-        '<textarea class="input" data-role="toml" rows="8" readonly style="width:100%;font-family:monospace"></textarea>' +
+        '<textarea class="input code-area" data-role="toml" rows="8" readonly></textarea>' +
         '<div class="settings-row"><div class="row-copy"></div>' +
           '<span class="col" style="gap:6px">' +
             '<button class="btn" data-act="copy" type="button">复制</button>' +

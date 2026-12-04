@@ -287,3 +287,14 @@
 @media (max-width: 380px) {
   .node-grid { grid-template-columns: 1fr; }
 }
+
+/* Code textareas (WARP / config snippets) */
+.code-area {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 8px 0;
+  resize: vertical;
+}

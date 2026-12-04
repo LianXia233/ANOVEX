@@ -1,5 +1,7 @@
 //! REST control API: status, DNS resolution/purge, query audit, and Clash-compatible WebUI API.
 
+#![recursion_limit = "256"]
+
 pub mod clash;
 pub mod v2ray;
 
