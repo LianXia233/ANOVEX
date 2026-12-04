@@ -1,4 +1,4 @@
-//! DNS engine: request pipeline (hosts → rules → FakeIP/reject/upstream), cache with
+//! DNS engine: request pipeline (hosts -> rules -> reject/upstream), cache with
 //! request coalescing, retry with failover and server health tracking.
 
 use std::collections::HashMap;
@@ -153,7 +153,15 @@ impl DnsEngine {
         self.reverse.lookup(ip)
     }
 
-    /// Records the A/AAAA answers of a response as `IP → domain` mappings.
+    /// Returns all live domain associations (with CNAME chains) for `ip`.
+    pub fn reverse_lookup_all(
+        &self,
+        ip: std::net::IpAddr,
+    ) -> Vec<crate::reverse::DomainAssociation> {
+        self.reverse.lookup_all(ip)
+    }
+
+    /// Records the A/AAAA answers and CNAME chain of a response as `IP <-> domain` associations.
     fn record_reverse(&self, domain: &str, response: &Message) {
         if !self.reverse.is_enabled() {
             return;
@@ -162,8 +170,16 @@ impl DnsEngine {
         if ips.is_empty() {
             return;
         }
+        let cnames: Vec<String> = response
+            .answers
+            .iter()
+            .filter_map(|r| match &r.rdata {
+                crate::record::RData::Cname(target) => Some(target.to_string()),
+                _ => None,
+            })
+            .collect();
         let ttl = Duration::from_secs(response.min_answer_ttl() as u64);
-        self.reverse.insert(domain, &ips, ttl);
+        self.reverse.insert_with_cnames(domain, &cnames, &ips, ttl);
     }
 
     pub fn cache_stats(&self) -> Option<CacheStats> {
@@ -227,7 +243,6 @@ impl DnsEngine {
         let target_tag = match &target {
             DnsTarget::Server(tag) => tag.clone(),
             DnsTarget::Reject => "reject".to_string(),
-            DnsTarget::FakeIp => "fakeip".to_string(),
             DnsTarget::Hosts => "hosts".to_string(),
         };
         let key = CacheKey::from_query(query);
@@ -328,7 +343,6 @@ impl DnsEngine {
                 response.answers.clear();
                 Ok(response)
             }
-            DnsTarget::FakeIp => Ok(self.fakeip_response(query, question)),
             DnsTarget::Hosts => {
                 if let Some(response) = self.hosts_response(query, question) {
                     return Ok(response);
@@ -554,37 +568,6 @@ impl DnsEngine {
             }
         }
         dropped
-    }
-
-    fn fakeip_response(&self, query: &Message, question: &Question) -> Message {
-        let mut response = Message::response_for(query, ResponseCode::NOERROR);
-        let Some(pool) = self.config.router.fakeip() else {
-            response.header.set_rcode_low(ResponseCode::SERVFAIL);
-            return response;
-        };
-        let ipv6 = question.qtype == RecordType::Aaaa;
-        if !matches!(
-            question.qtype,
-            RecordType::A | RecordType::Aaaa | RecordType::Any
-        ) {
-            return response;
-        }
-        let Some(ip) = pool.allocate(&question.name.to_string(), ipv6) else {
-            response.header.set_rcode_low(ResponseCode::SERVFAIL);
-            return response;
-        };
-        let rdata = match ip {
-            IpAddr::V4(v4) => RData::A(v4),
-            IpAddr::V6(v6) => RData::Aaaa(v6),
-        };
-        response.answers.push(Record {
-            name: question.name.clone(),
-            rtype: rdata.record_type(),
-            class: 1,
-            ttl: 0,
-            rdata,
-        });
-        response
     }
 
     fn hosts_response(&self, query: &Message, question: &Question) -> Option<Message> {

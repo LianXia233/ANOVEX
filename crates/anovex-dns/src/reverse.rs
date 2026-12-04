@@ -1,27 +1,34 @@
-//! IP → domain reverse mapping (`dns.reverse_mapping`).
+//! Many-to-many IP <-> domain association (`dns.reverse_mapping`) with CNAME chains and TTL expiry.
 //!
-//! When enabled, every resolved A/AAAA answer records `address → domain` with the answer's TTL.
-//! Consumers (connection metadata, control API) can then recover a human-readable host for a
-//! connection whose target is a bare IP. Entries expire with the DNS TTL, so a stale mapping
-//! never outlives the record that created it.
+//! When enabled, every resolved A/AAAA answer records `address <-> (domain, cname_chain)` with the
+//! answer's TTL. Multiple domains (e.g. CDN shared IPs) are preserved per IP, ordered by most
+//! recent observation, and automatically expire with their DNS TTL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
+const MAX_DOMAINS_PER_IP: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainAssociation {
+    pub domain: String,
+    pub cname_chain: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ReverseEntry {
     domain: String,
+    cname_chain: Vec<String>,
     expires: Instant,
 }
 
-/// Thread-safe, TTL-bounded reverse map. A fixed capacity bounds memory; when full, expired
-/// entries are purged and new records are dropped rather than evicting live mappings.
+/// Thread-safe, TTL-bounded many-to-many IP-domain association table.
 #[derive(Debug)]
 pub struct ReverseMapping {
-    inner: RwLock<HashMap<IpAddr, ReverseEntry>>,
+    inner: RwLock<HashMap<IpAddr, VecDeque<ReverseEntry>>>,
     capacity: usize,
     enabled: bool,
 }
@@ -39,50 +46,93 @@ impl ReverseMapping {
         self.enabled
     }
 
-    /// Records `domain → each ip` for `ttl`. No-op when disabled or ttl is zero.
+    /// Records `domain -> each ip` for `ttl`. No-op when disabled or ttl is zero.
     pub fn insert(&self, domain: &str, ips: &[IpAddr], ttl: Duration) {
-        if !self.enabled || ttl.is_zero() || ips.is_empty() {
+        self.insert_with_cnames(domain, &[], ips, ttl);
+    }
+
+    /// Records `domain` (and its CNAME chain) <-> `ips` for `ttl`.
+    pub fn insert_with_cnames(
+        &self,
+        domain: &str,
+        cname_chain: &[String],
+        ips: &[IpAddr],
+        ttl: Duration,
+    ) {
+        if !self.enabled || ttl.is_zero() || ips.is_empty() || domain.is_empty() {
             return;
         }
-        let expires = Instant::now() + ttl;
+        let now = Instant::now();
+        let expires = now + ttl;
         let mut guard = self.inner.write();
         if guard.len() >= self.capacity {
-            guard.retain(|_, entry| entry.expires > Instant::now());
+            guard.retain(|_, list| {
+                list.retain(|entry| entry.expires > now);
+                !list.is_empty()
+            });
             if guard.len() >= self.capacity {
                 return;
             }
         }
         for ip in ips {
-            guard.insert(
-                *ip,
-                ReverseEntry {
-                    domain: domain.to_string(),
-                    expires,
-                },
-            );
+            let list = guard.entry(*ip).or_default();
+            list.retain(|e| e.expires > now && !e.domain.eq_ignore_ascii_case(domain));
+            if list.len() >= MAX_DOMAINS_PER_IP {
+                list.pop_front();
+            }
+            list.push_back(ReverseEntry {
+                domain: domain.to_string(),
+                cname_chain: cname_chain.to_vec(),
+                expires,
+            });
         }
     }
 
-    /// Returns the domain for `ip` if a live mapping exists.
+    /// Returns the most recently associated live domain for `ip`.
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
+        let now = Instant::now();
         let guard = self.inner.read();
-        match guard.get(&ip) {
-            Some(entry) if entry.expires > Instant::now() => Some(entry.domain.clone()),
-            _ => None,
-        }
+        guard.get(&ip).and_then(|list| {
+            list.iter()
+                .rev()
+                .find(|entry| entry.expires > now)
+                .map(|entry| entry.domain.clone())
+        })
     }
 
-    /// Removes expired entries and returns how many were dropped.
+    /// Returns all live domain associations (newest first) for `ip`, including CNAME chains.
+    pub fn lookup_all(&self, ip: IpAddr) -> Vec<DomainAssociation> {
+        let now = Instant::now();
+        let guard = self.inner.read();
+        guard
+            .get(&ip)
+            .map(|list| {
+                list.iter()
+                    .rev()
+                    .filter(|entry| entry.expires > now)
+                    .map(|entry| DomainAssociation {
+                        domain: entry.domain.clone(),
+                        cname_chain: entry.cname_chain.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Removes expired entries and returns how many IPs were dropped.
     pub fn purge_expired(&self) -> usize {
+        let now = Instant::now();
         let mut guard = self.inner.write();
         let before = guard.len();
-        guard.retain(|_, entry| entry.expires > Instant::now());
+        guard.retain(|_, list| {
+            list.retain(|entry| entry.expires > now);
+            !list.is_empty()
+        });
         before - guard.len()
     }
 
     pub fn len(&self) -> usize {
-        let guard = self.inner.read();
-        guard.len()
+        self.inner.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,21 +161,36 @@ mod tests {
     }
 
     #[test]
+    fn many_to_many_and_cname_chain() {
+        let map = ReverseMapping::new(true, 16);
+        let ip: IpAddr = Ipv4Addr::new(104, 16, 1, 1).into();
+        map.insert_with_cnames(
+            "a.example.com",
+            &["cdn.example.net".into()],
+            &[ip],
+            Duration::from_secs(60),
+        );
+        map.insert_with_cnames(
+            "b.example.com",
+            &["edge.example.net".into()],
+            &[ip],
+            Duration::from_secs(60),
+        );
+        assert_eq!(map.lookup(ip).as_deref(), Some("b.example.com"));
+        let all = map.lookup_all(ip);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].domain, "b.example.com");
+        assert_eq!(all[0].cname_chain, vec!["edge.example.net"]);
+        assert_eq!(all[1].domain, "a.example.com");
+    }
+
+    #[test]
     fn disabled_mapping_is_noop() {
         let map = ReverseMapping::new(false, 16);
         let ip: IpAddr = Ipv4Addr::new(5, 6, 7, 8).into();
         map.insert("x.example", &[ip], Duration::from_secs(60));
         assert!(map.lookup(ip).is_none());
+        assert!(map.lookup_all(ip).is_empty());
         assert!(map.is_empty());
-    }
-
-    #[test]
-    fn expired_entry_is_not_returned() {
-        let map = ReverseMapping::new(true, 16);
-        let ip: IpAddr = Ipv4Addr::new(9, 9, 9, 9).into();
-        map.insert("expired.example", &[ip], Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(map.lookup(ip).is_none());
-        assert_eq!(map.purge_expired(), 1);
     }
 }

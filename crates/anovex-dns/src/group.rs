@@ -6,8 +6,9 @@
 //! name stable regardless of what other groups resolved.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -18,12 +19,61 @@ use crate::message::Message;
 use crate::record::RecordType;
 use crate::router::Strategy;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupScheduleMode {
+    #[default]
+    Race,
+    RoundRobin,
+    Fallback,
+}
+
+#[derive(Debug, Default)]
+struct MemberHealth {
+    consecutive_failures: AtomicU32,
+    cooldown_until_ms: AtomicU64,
+    ewma_latency_us: AtomicU64,
+}
+
+impl MemberHealth {
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn is_healthy(&self) -> bool {
+        let until = self.cooldown_until_ms.load(Ordering::Relaxed);
+        until == 0 || Self::now_ms() >= until
+    }
+
+    fn record_success(&self, elapsed: Duration) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.cooldown_until_ms.store(0, Ordering::Relaxed);
+        let us = elapsed.as_micros() as u64;
+        let prev = self.ewma_latency_us.load(Ordering::Relaxed);
+        let next = if prev == 0 { us } else { (prev * 3 + us) / 4 };
+        self.ewma_latency_us.store(next, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self) {
+        let fails = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= 3 {
+            self.cooldown_until_ms
+                .store(Self::now_ms() + 15_000, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct GroupExchange {
     tag: String,
     members: Vec<Arc<dyn Exchange>>,
+    health: Vec<MemberHealth>,
     cache: Arc<DnsCache>,
     timeout: Duration,
     strategy: Strategy,
+    mode: GroupScheduleMode,
+    rr_cursor: AtomicUsize,
 }
 
 impl std::fmt::Debug for GroupExchange {
@@ -57,12 +107,36 @@ impl GroupExchange {
         timeout: Duration,
         strategy: Strategy,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            tag: tag.into(),
+        Self::with_schedule(
+            tag,
             members,
             cache,
             timeout,
             strategy,
+            GroupScheduleMode::Race,
+        )
+    }
+
+    pub fn with_schedule(
+        tag: impl Into<String>,
+        members: Vec<Arc<dyn Exchange>>,
+        cache: Arc<DnsCache>,
+        timeout: Duration,
+        strategy: Strategy,
+        mode: GroupScheduleMode,
+    ) -> Arc<Self> {
+        let health = (0..members.len())
+            .map(|_| MemberHealth::default())
+            .collect();
+        Arc::new(Self {
+            tag: tag.into(),
+            members,
+            health,
+            cache,
+            timeout,
+            strategy,
+            mode,
+            rr_cursor: AtomicUsize::new(0),
         })
     }
 
@@ -128,11 +202,74 @@ impl Exchange for GroupExchange {
             )));
         }
 
+        let mut indices: Vec<usize> = (0..self.members.len())
+            .filter(|&i| self.health.get(i).map(|h| h.is_healthy()).unwrap_or(true))
+            .collect();
+        if indices.is_empty() {
+            indices = (0..self.members.len()).collect();
+        }
+
+        if matches!(
+            self.mode,
+            GroupScheduleMode::RoundRobin | GroupScheduleMode::Fallback
+        ) {
+            if self.mode == GroupScheduleMode::RoundRobin && indices.len() > 1 {
+                let offset = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % indices.len();
+                indices.rotate_left(offset);
+            }
+            let mut last_error = None;
+            for idx in indices {
+                let member = &self.members[idx];
+                let started = Instant::now();
+                match tokio::time::timeout(self.timeout, member.exchange(query)).await {
+                    Ok(Ok(mut response)) => {
+                        if let Some(h) = self.health.get(idx) {
+                            h.record_success(started.elapsed());
+                        }
+                        if !self.shape(&mut response) {
+                            continue;
+                        }
+                        response.header.id = query.header.id;
+                        if let Some(key) = &key {
+                            self.cache.insert(key.clone(), response.clone());
+                        }
+                        return Ok(response);
+                    }
+                    Ok(Err(e)) => {
+                        if let Some(h) = self.health.get(idx) {
+                            h.record_failure();
+                        }
+                        last_error = Some(e);
+                    }
+                    Err(_) => {
+                        if let Some(h) = self.health.get(idx) {
+                            h.record_failure();
+                        }
+                        last_error = Some(DnsError::Timeout);
+                    }
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| {
+                DnsError::NoServer(format!("group `{}` produced no response", self.tag))
+            }));
+        }
+
         let mut inflight: FuturesUnordered<
-            Pin<Box<dyn std::future::Future<Output = Result<Message, DnsError>> + Send + '_>>,
+            Pin<
+                Box<
+                    dyn std::future::Future<Output = (usize, Instant, Result<Message, DnsError>)>
+                        + Send
+                        + '_,
+                >,
+            >,
         > = FuturesUnordered::new();
-        for member in &self.members {
-            inflight.push(Box::pin(async move { member.exchange(query).await }));
+        for idx in indices {
+            let member = &self.members[idx];
+            inflight.push(Box::pin(async move {
+                let started = Instant::now();
+                let res = member.exchange(query).await;
+                (idx, started, res)
+            }));
         }
 
         let mut last_error = None;
@@ -143,7 +280,10 @@ impl Exchange for GroupExchange {
                 _ = tokio::time::sleep_until(deadline) => None,
             };
             match next {
-                Some(Ok(mut response)) => {
+                Some((idx, started, Ok(mut response))) => {
+                    if let Some(h) = self.health.get(idx) {
+                        h.record_success(started.elapsed());
+                    }
                     if !self.shape(&mut response) {
                         // Strategy removed every address record; try the next member.
                         continue;
@@ -154,7 +294,12 @@ impl Exchange for GroupExchange {
                     }
                     return Ok(response);
                 }
-                Some(Err(e)) => last_error = Some(e),
+                Some((idx, _, Err(e))) => {
+                    if let Some(h) = self.health.get(idx) {
+                        h.record_failure();
+                    }
+                    last_error = Some(e);
+                }
                 None => break,
             }
         }

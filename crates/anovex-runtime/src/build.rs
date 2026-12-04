@@ -16,7 +16,6 @@ use anovex_dns::client::stream::StreamTransport;
 use anovex_dns::client::udp::UdpTransport;
 use anovex_dns::client::Exchange;
 use anovex_dns::engine::{DnsEngine, DnsEngineConfig};
-use anovex_dns::fakeip::FakeIpPool;
 use anovex_dns::group::GroupExchange;
 use anovex_dns::hosts::Hosts;
 use anovex_dns::resolver::DnsEngineResolver;
@@ -705,31 +704,91 @@ fn sniff_config_for(kind: &InboundKind) -> Option<anovex_protocol::inbound::snif
 
 type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
 
-/// Collects the DNS-name servers of every outbound in the current config. Literal IPs are
-/// excluded because they bypass domain resolution entirely. Reading `raw` keeps this
-/// protocol-agnostic and free of hardcoded protocol lists.
-fn collect_node_hosts(config: &Config) -> HashSet<String> {
-    let mut hosts = HashSet::new();
-    for ob in &config.outbounds {
-        if let Some(server) = ob.raw.get("server").and_then(|v| v.as_str()) {
-            let host = server.trim();
-            if host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
-                hosts.insert(host.trim_end_matches('.').to_ascii_lowercase());
+#[derive(Debug)]
+struct SequentialFallbackExchange {
+    tag: String,
+    upstreams: Vec<Arc<dyn Exchange>>,
+}
+
+#[async_trait::async_trait]
+impl Exchange for SequentialFallbackExchange {
+    async fn exchange(
+        &self,
+        query: &anovex_dns::Message,
+    ) -> Result<anovex_dns::Message, anovex_dns::client::DnsError> {
+        let mut last_err = anovex_dns::client::DnsError::NoServer("no upstreams configured".into());
+        for upstream in &self.upstreams {
+            match upstream.exchange(query).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => last_err = err,
             }
         }
+        Err(last_err)
     }
-    hosts
+
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "fallback"
+    }
+}
+
+/// Pure IP-only public DNS bootstrap resolver (`223.5.5.5`, `119.29.29.29`, `1.1.1.1`, `8.8.8.8`).
+/// Never touches system `getaddrinfo` or any proxy outbound, preventing circular dependencies
+/// when resolving domain-based encrypted DNS (`https://dns.alidns.com/dns-query`, `tls://dot.pub`).
+fn build_bootstrap_resolver(timeout: Duration, counters: Arc<Counters>) -> Arc<dyn DomainResolver> {
+    const BOOTSTRAP_IPS: &[(&str, &str)] = &[
+        ("bs-ali", "223.5.5.5"),
+        ("bs-dnspod", "119.29.29.29"),
+        ("bs-cf", "1.1.1.1"),
+        ("bs-google", "8.8.8.8"),
+    ];
+    let dialer = DirectDialer::new("dns-bootstrap", timeout);
+    let mut upstreams: Vec<Arc<dyn Exchange>> = Vec::with_capacity(BOOTSTRAP_IPS.len());
+    for (tag, ip) in BOOTSTRAP_IPS {
+        let addr = parse_host_addr(ip, 53);
+        upstreams.push(Arc::new(UdpTransport::new(
+            (*tag).to_string(),
+            addr,
+            dialer.clone(),
+            timeout,
+            None,
+        )));
+    }
+    let fallback: Arc<dyn Exchange> = Arc::new(SequentialFallbackExchange {
+        tag: "bootstrap".into(),
+        upstreams,
+    });
+    let mut transports = HashMap::new();
+    transports.insert("bootstrap".to_string(), fallback);
+    let router = DnsRouter::new(
+        Vec::new(),
+        Some("bootstrap".into()),
+        transports,
+        Arc::new(Hosts::new()),
+        Strategy::PreferIpv4,
+        Arc::new(RuleSetTable::new()),
+    );
+    let engine = DnsEngine::new(DnsEngineConfig {
+        router: Arc::new(router),
+        cache: Some(DnsCache::new(256, 30, 3600)),
+        timeout,
+        retries: 1,
+        counters,
+        reverse_mapping: false,
+        client_subnet: None,
+        optimistic_window: None,
+    });
+    DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
 }
 
 /// Builds the dedicated node-domain resolver (`dns.proxy_server_nameserver`). Configured or
-/// subscription-delivered upstreams win; otherwise the built-in domestic DoH fallback applies
+/// subscription-delivered upstreams win exclusively; otherwise the built-in domestic DoH fallback applies
 /// (disable with `proxy_server_nameserver_fallback = false`). The engine is direct-only (no
-/// detour is accepted at validation) with its own cache and no rules.
-///
-/// The resolver is SCOPED to the node-server domains declared by this very configuration
-/// (see [`collect_node_hosts`]): any lookup outside that allow-list is refused. This
-/// guarantees the upstream's DNS is used only for THIS profile's nodes — no cross-profile
-/// leakage, no answering arbitrary domains, and no resolution loop through a proxy.
+/// detour is accepted at validation) with its own cache and no rules, and encrypted DNS hostnames
+/// resolve strictly via the IP-only public bootstrapper so it cannot loop through a proxy or system DNS.
 fn build_proxy_server_resolver(
     config: &Config,
     counters: Arc<Counters>,
@@ -747,19 +806,42 @@ fn build_proxy_server_resolver(
         .timeout
         .map(|v| v.get())
         .unwrap_or_else(|| Duration::from_secs(5));
+    let bootstrap = build_bootstrap_resolver(timeout, counters.clone());
     let empty_registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
-    let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+    let mut upstreams: Vec<Arc<dyn Exchange>> = Vec::with_capacity(servers.len());
     for server in &servers {
         let kind = transport_type(server);
-        let exchange = build_exchange(server, &kind, timeout, counters.clone(), &empty_registry)?;
-        transports.insert(server.tag.clone(), exchange);
+        let exchange = build_exchange_with_bootstrap(
+            server,
+            &kind,
+            timeout,
+            counters.clone(),
+            &empty_registry,
+            Some(&bootstrap),
+        )?;
+        upstreams.push(exchange);
     }
-    let default = servers.first().map(|s| s.tag.clone());
+    let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
+    let default_tag = if upstreams.len() == 1 {
+        let ex = upstreams.remove(0);
+        let tag = ex.tag().to_string();
+        transports.insert(tag.clone(), ex);
+        Some(tag)
+    } else {
+        let tag = "psn-fallback".to_string();
+        transports.insert(
+            tag.clone(),
+            Arc::new(SequentialFallbackExchange {
+                tag: tag.clone(),
+                upstreams,
+            }),
+        );
+        Some(tag)
+    };
     let router = DnsRouter::new(
         Vec::new(),
-        default,
+        default_tag,
         transports,
-        None,
         Arc::new(Hosts::new()),
         Strategy::PreferIpv4,
         Arc::new(RuleSetTable::new()),
@@ -795,7 +877,6 @@ fn build_dns(
         .unwrap_or_else(|| Duration::from_secs(5));
 
     let mut hosts = Hosts::new();
-    let mut fakeip = None;
     for server in &opts.servers {
         match transport_type(server).as_str() {
             "hosts" => {
@@ -808,22 +889,30 @@ fn build_dns(
                 }
             }
             "fakeip" => {
-                fakeip = Some(
-                    FakeIpPool::new(server.inet4_range.as_deref(), server.inet6_range.as_deref())
-                        .map_err(BuildError::Dns)?,
+                tracing::warn!(
+                    tag = %server.tag,
+                    "legacy fakeip DNS server is retired; ignoring and using Real-IP DNS"
                 );
             }
             _ => {}
         }
     }
 
+    let bootstrap = build_bootstrap_resolver(timeout, counters.clone());
     let mut transports: HashMap<String, Arc<dyn Exchange>> = HashMap::new();
     for server in &opts.servers {
         let kind = transport_type(server);
         if matches!(kind.as_str(), "hosts" | "fakeip") {
             continue;
         }
-        let exchange = build_exchange(server, &kind, timeout, counters.clone(), outbound_registry)?;
+        let exchange = build_exchange_with_bootstrap(
+            server,
+            &kind,
+            timeout,
+            counters.clone(),
+            outbound_registry,
+            Some(&bootstrap),
+        )?;
         transports.insert(server.tag.clone(), exchange);
     }
 
@@ -861,16 +950,17 @@ fn build_dns(
         .as_deref()
         .and_then(Strategy::parse)
         .unwrap_or(Strategy::PreferIpv4);
-    let default = opts
-        .final_server
-        .clone()
-        .or_else(|| opts.servers.first().map(|s| s.tag.clone()));
+    let default = opts.final_server.clone().or_else(|| {
+        opts.servers
+            .iter()
+            .find(|s| !matches!(transport_type(s).as_str(), "hosts" | "fakeip"))
+            .map(|s| s.tag.clone())
+    });
 
     let router = DnsRouter::new(
         rules,
         default,
         transports,
-        fakeip,
         Arc::new(hosts),
         strategy,
         rule_sets,
@@ -1021,12 +1111,13 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16), Buil
     Ok((input.to_string(), default_port))
 }
 
-fn build_exchange(
+fn build_exchange_with_bootstrap(
     server: &DnsServerOption,
     kind: &str,
     timeout: Duration,
     _counters: Arc<Counters>,
     outbound_registry: &OutboundRegistry,
+    bootstrap: Option<&Arc<dyn DomainResolver>>,
 ) -> Result<Arc<dyn Exchange>, BuildError> {
     // TCP/DoT/DoH upstreams tunnel through a proxy outbound via StreamConnector; UDP/DoQ/DoH3
     // tunnel via the outbound's UDP session through DatagramConnector (QUIC runs on top of an
@@ -1051,10 +1142,16 @@ fn build_exchange(
     let connector: Arc<dyn anovex_common::dial::StreamConnector> =
         if let Some(outbound) = &detour_outbound {
             Arc::new(anovex_route::OutboundConnector::new(outbound.clone()))
+        } else if let Some(bs) = bootstrap {
+            DirectDialer::new_with_resolver("dns-direct-bootstrap", timeout, bs.clone())
         } else {
             DirectDialer::new("dns-direct", timeout)
         };
-    let dialer = DirectDialer::new("dns-direct", timeout);
+    let dialer = if let Some(bs) = bootstrap {
+        DirectDialer::new_with_resolver("dns-direct-bootstrap", timeout, bs.clone())
+    } else {
+        DirectDialer::new("dns-direct", timeout)
+    };
     match kind {
         "udp" => {
             let (host, port) = server_addr(server, 53)?;
@@ -1110,10 +1207,15 @@ fn build_exchange(
                 .and_then(|t| t.get("insecure"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if detour.is_some() {
-                // DoH via detour: h2 over TLS on a stream supplied by the outbound connector.
+            if detour.is_some() || bootstrap.is_some() {
+                // DoH via detour OR direct bootstrap: h2 over TLS on a stream supplied by the connector,
+                // avoiding system DNS / dnsmasq circular dependencies for domain-based DoH endpoints.
                 let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
-                let host_header = format!("{host}:{port}");
+                let host_header = if port == 443 {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
                 let options = anovex_dns::client::https_detour::HttpsDetourOptions {
                     path,
                     host_header,

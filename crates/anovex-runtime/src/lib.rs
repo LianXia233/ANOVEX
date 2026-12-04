@@ -46,7 +46,7 @@ impl Runtime {
         let shutdown = CancellationToken::new();
         let mut tasks = Vec::new();
 
-        // Unified cache file (experimental.cache_file): restore DNS/FakeIP state before any
+        // Unified cache file (experimental.cache_file): restore Real-IP DNS cache state before any
         // listener accepts queries, then keep it flushed in the background and once more on
         // graceful shutdown.
         let cache_file = {
@@ -61,7 +61,6 @@ impl Runtime {
                     path,
                     cache_id: cf.cache_id.clone(),
                     store_dns: cf.store_dns,
-                    store_fakeip: cf.store_fakeip,
                 })))
             } else {
                 None
@@ -69,13 +68,8 @@ impl Runtime {
         };
         if let Some(cf) = &cache_file {
             let dns_cache = built.dns.as_ref().and_then(|e| e.cache());
-            let fakeip = built.dns.as_ref().and_then(|e| e.router().fakeip());
-            let (dns_count, fakeip_count) = cf.load_into(dns_cache, fakeip);
-            tracing::info!(
-                dns = dns_count,
-                fakeip = fakeip_count,
-                "cache file restored"
-            );
+            let dns_count = cf.load_into(dns_cache);
+            tracing::info!(dns = dns_count, "cache file restored");
         }
 
         let recovery = build::recovery(config, &built)?;
@@ -268,7 +262,10 @@ impl Runtime {
                     ip_info: Arc::new(parking_lot::RwLock::new(None)),
                     ip_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     ip_sampled_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    transparent_hook: clash_opts.transparent_hook.clone(),
+                    transparent_hook: clash_opts
+                        .transparent_hook
+                        .as_deref()
+                        .map(std::path::PathBuf::from),
                     transparent_mode: Arc::new(parking_lot::RwLock::new("off".to_string())),
                 });
                 let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
@@ -348,8 +345,7 @@ impl Runtime {
                         _ = token.cancelled() => break,
                         _ = ticker.tick() => {
                             let dns_cache = dns_engine.as_ref().and_then(|e| e.cache());
-                            let fakeip = dns_engine.as_ref().and_then(|e| e.router().fakeip());
-                            if let Err(e) = cf.flush(dns_cache, fakeip) {
+                            if let Err(e) = cf.flush(dns_cache) {
                                 tracing::warn!(error = %e, "cache file flush failed");
                             }
                         }
@@ -357,8 +353,7 @@ impl Runtime {
                 }
                 // Final flush on shutdown so the freshest entries survive a restart.
                 let dns_cache = dns_engine.as_ref().and_then(|e| e.cache());
-                let fakeip = dns_engine.as_ref().and_then(|e| e.router().fakeip());
-                if let Err(e) = cf.flush(dns_cache, fakeip) {
+                if let Err(e) = cf.flush(dns_cache) {
                     tracing::warn!(error = %e, "final cache file flush failed");
                 }
             }));

@@ -1,10 +1,8 @@
 //! Unified on-disk cache file (`experimental.cache_file`).
 //!
-//! A single versioned JSON document holds the DNS response cache and, optionally, the FakeIP
-//! allocation table. A `cache_id` is written on save and verified on load: when it differs from
-//! the running configuration the whole file is ignored, so stale entries cannot survive a
-//! routing change. This mirrors the reference project's cache-file semantics while keeping the
-//! entire implementation in native Rust with `serde_json`.
+//! A single versioned JSON document holds the DNS response cache. A `cache_id` is written on
+//! save and verified on load: when it differs from the running configuration the whole file is
+//! ignored, so stale entries cannot survive a routing change.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +10,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{CacheFileState, DnsCache};
-use crate::fakeip::FakeIpPool;
 
 const CACHE_FILE_VERSION: u32 = 1;
 
@@ -22,7 +19,6 @@ pub struct CacheFileSettings {
     pub path: std::path::PathBuf,
     pub cache_id: Option<String>,
     pub store_dns: bool,
-    pub store_fakeip: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,8 +27,6 @@ struct CacheFileDocument {
     cache_id: Option<String>,
     #[serde(default)]
     dns: Option<CacheFileState>,
-    #[serde(default)]
-    fakeip: Option<serde_json::Value>,
 }
 
 /// A handle to a cache file. Cloning shares the same settings; no locks are held between calls.
@@ -52,64 +46,38 @@ impl CacheFile {
         &self.settings.path
     }
 
-    /// Loads the cache file into the given caches. Returns the number of restored DNS entries
-    /// and FakeIP mappings. A missing, malformed or id-mismatched file yields `(0, 0)` and is
-    /// never a startup failure.
-    pub fn load_into(
-        &self,
-        dns: Option<&Arc<DnsCache>>,
-        fakeip: Option<&Arc<FakeIpPool>>,
-    ) -> (usize, usize) {
+    /// Loads the cache file into the given cache. Returns the number of restored DNS entries.
+    /// A missing, malformed or id-mismatched file yields `0` and is never a startup failure.
+    pub fn load_into(&self, dns: Option<&Arc<DnsCache>>) -> usize {
         let bytes = match std::fs::read(&self.settings.path) {
             Ok(bytes) => bytes,
-            Err(_) => return (0, 0),
+            Err(_) => return 0,
         };
         let doc: CacheFileDocument = match serde_json::from_slice(&bytes) {
             Ok(doc) => doc,
-            Err(_) => return (0, 0),
+            Err(_) => return 0,
         };
         if doc.version != CACHE_FILE_VERSION {
-            return (0, 0);
+            return 0;
         }
         if doc.cache_id.as_deref() != self.settings.cache_id.as_deref() {
-            return (0, 0);
+            return 0;
         }
-        let dns_count = if self.settings.store_dns {
+        if self.settings.store_dns {
             dns.and_then(|cache| doc.dns.map(|state| cache.restore(state)))
                 .unwrap_or(0)
         } else {
             0
-        };
-        let fakeip_count = if self.settings.store_fakeip {
-            fakeip
-                .and_then(|pool| {
-                    doc.fakeip
-                        .as_ref()
-                        .and_then(|value| pool.restore_value(value).ok())
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        (dns_count, fakeip_count)
+        }
     }
 
-    /// Flushes the current in-memory caches to disk atomically.
-    pub fn flush(
-        &self,
-        dns: Option<&Arc<DnsCache>>,
-        fakeip: Option<&Arc<FakeIpPool>>,
-    ) -> std::io::Result<()> {
+    /// Flushes the current in-memory cache to disk atomically.
+    pub fn flush(&self, dns: Option<&Arc<DnsCache>>) -> std::io::Result<()> {
         let doc = CacheFileDocument {
             version: CACHE_FILE_VERSION,
             cache_id: self.settings.cache_id.clone(),
             dns: if self.settings.store_dns {
                 dns.map(|cache| cache.snapshot())
-            } else {
-                None
-            },
-            fakeip: if self.settings.store_fakeip {
-                fakeip.map(|pool| pool.snapshot())
             } else {
                 None
             },
@@ -177,20 +145,18 @@ mod tests {
             path: path.clone(),
             cache_id: Some("v1".into()),
             store_dns: true,
-            store_fakeip: false,
         });
-        writer.flush(Some(&cache), None).unwrap();
+        writer.flush(Some(&cache)).unwrap();
 
         // Matching id restores the entry.
         let reader = CacheFile::new(CacheFileSettings {
             path: path.clone(),
             cache_id: Some("v1".into()),
             store_dns: true,
-            store_fakeip: false,
         });
         let fresh = DnsCache::new(8, 1, 1000);
-        let (dns, fakeip) = reader.load_into(Some(&fresh), None);
-        assert_eq!((dns, fakeip), (1, 0));
+        let dns = reader.load_into(Some(&fresh));
+        assert_eq!(dns, 1);
         assert!(fresh
             .get(&CacheKey {
                 name: Name::parse("id.example").unwrap(),
@@ -204,35 +170,8 @@ mod tests {
             path,
             cache_id: Some("v2".into()),
             store_dns: true,
-            store_fakeip: false,
         });
         let fresh2 = DnsCache::new(8, 1, 1000);
-        assert_eq!(wrong.load_into(Some(&fresh2), None), (0, 0));
-    }
-
-    #[test]
-    fn fakeip_roundtrip() {
-        let path = tmp_path();
-        let pool = FakeIpPool::new(Some("198.18.0.0/16"), None).unwrap();
-        let allocated = pool.allocate("fy.example", false).unwrap();
-
-        let writer = CacheFile::new(CacheFileSettings {
-            path: path.clone(),
-            cache_id: None,
-            store_dns: false,
-            store_fakeip: true,
-        });
-        writer.flush(None, Some(&pool)).unwrap();
-
-        let reader = CacheFile::new(CacheFileSettings {
-            path,
-            cache_id: None,
-            store_dns: false,
-            store_fakeip: true,
-        });
-        let fresh = FakeIpPool::new(Some("198.18.0.0/16"), None).unwrap();
-        let (dns, fakeip) = reader.load_into(None, Some(&fresh));
-        assert_eq!((dns, fakeip), (0, 1));
-        assert_eq!(fresh.lookup(allocated).as_deref(), Some("fy.example"));
+        assert_eq!(wrong.load_into(Some(&fresh2)), 0);
     }
 }

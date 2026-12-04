@@ -1,4 +1,4 @@
-//! DNS routing: selects the upstream (or FakeIP / reject) for a query using compiled rules.
+//! DNS routing: selects the upstream (or hosts / reject) for a query using compiled rules.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,7 +6,6 @@ use std::sync::Arc;
 use anovex_match::{CompiledRule, GeoDatabase, MatchContext, RuleAction, RuleKind, RuleSetTable};
 
 use crate::client::Exchange;
-use crate::fakeip::FakeIpPool;
 use crate::hosts::Hosts;
 use crate::message::Message;
 
@@ -46,7 +45,6 @@ impl Strategy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsTarget {
     Server(String),
-    FakeIp,
     Hosts,
     Reject,
 }
@@ -65,7 +63,6 @@ pub struct DnsRouter {
     rules: Vec<CompiledRule>,
     default_server: Option<String>,
     servers: HashMap<String, Arc<dyn Exchange>>,
-    fakeip: Option<Arc<FakeIpPool>>,
     hosts: Arc<Hosts>,
     strategy: Strategy,
     rule_sets: Arc<RuleSetTable>,
@@ -89,7 +86,6 @@ impl DnsRouter {
         rules: Vec<CompiledRule>,
         default_server: Option<String>,
         servers: HashMap<String, Arc<dyn Exchange>>,
-        fakeip: Option<Arc<FakeIpPool>>,
         hosts: Arc<Hosts>,
         strategy: Strategy,
         rule_sets: Arc<RuleSetTable>,
@@ -98,7 +94,6 @@ impl DnsRouter {
             rules,
             default_server,
             servers,
-            fakeip,
             hosts,
             strategy,
             rule_sets,
@@ -130,10 +125,6 @@ impl DnsRouter {
         &self.hosts
     }
 
-    pub fn fakeip(&self) -> Option<&Arc<FakeIpPool>> {
-        self.fakeip.as_ref()
-    }
-
     pub fn route(&self, msg: &Message, meta: &DnsQueryMeta<'_>) -> DnsTarget {
         let question = msg.question();
         let domain = question.map(|q| q.name.to_string()).unwrap_or_default();
@@ -160,9 +151,6 @@ impl DnsRouter {
             match &rule.action {
                 RuleAction::DnsServer { server, .. } => {
                     if server == "fakeip" {
-                        if self.fakeip.is_some() {
-                            return DnsTarget::FakeIp;
-                        }
                         continue;
                     }
                     if server == "hosts" {
@@ -176,9 +164,7 @@ impl DnsRouter {
         }
         match &self.default_server {
             Some(server) => {
-                if server == "fakeip" && self.fakeip.is_some() {
-                    DnsTarget::FakeIp
-                } else if server == "hosts" {
+                if server == "hosts" {
                     DnsTarget::Hosts
                 } else if self.servers.contains_key(server) {
                     DnsTarget::Server(server.clone())
