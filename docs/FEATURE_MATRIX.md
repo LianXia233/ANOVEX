@@ -38,6 +38,8 @@
 | DNS reverse_mapping | dns.reverse_mapping | anovex-dns/reverse.rs + engine.rs | IMPLEMENTED | TESTED（真 UDP 上游 E2E） | TTL 有界 IP→domain 表；DnsEngine 记录；Clash 连接 host 补全 |
 | 缓存文件持久化 | experimental/cache_file | anovex-dns/cache_file.rs + cache.rs | IMPLEMENTED | TESTED（runtime 重启恢复 + cache_id 失效 e2e） | 统一 JSON 容器（DNS 缓存；legacy `store_fakeip` 字段仅兼容保留）+ cache_id 校验 + 原子落盘 + 定时/关闭 flush；snapshot/restore 保留剩余 TTL 并钳制 |
 | 请求合并 | dns/router? (singleflight 自研) | engine.rs broadcast | IMPLEMENTED | TESTED | |
+| DNS 服务端默认监听 | dns.auto_listen | anovex-option/dns.rs + anovex-runtime/build.rs + anovex-api (/dns/config, /status) | IMPLEMENTED | TESTED（本地实例启动即监听 127.0.0.1:1053，/dns/config.listening 与 /status.dnsListen 一致） | `listen_port` 显式配置时优先；`auto_listen=false` 关闭。监听状态取自运行时真实 bind 地址，不猜配置文件 |
+| 局域网 DNS 接管 | /dns/lan | anovex-api/clash/lan_dns.rs + WebUI「DNS 进阶 → 局域网 DNS」 | IMPLEMENTED | TESTED（实机开启后 dnsmasq 上游指向引擎，内网查询进入审计环；失败自动回滚） | 仅 OpenWrt dnsmasq：`server=127.0.0.1#1053` + `strictorder=1`，保留原上游兜底；改动前备份 /etc/config/dhcp，改后实查验证，失败还原并 reload |
 | 查询审计 + 上游统计 + 域名排名 | （AtomDNS）审计/统计/排名 | audit.rs（环形 + UpstreamStat + top_domains）+ engine.rs + anovex-api /dns/audit、Clash /dns/queries、/dns/upstreams | IMPLEMENTED | TESTED（dns_engine_align_e2e：真实查询后 stats/排名/查询日志命中） | WebUI「DNS 引擎」视图接线（上游延迟/成功率/缓存命中/热门域名排名/查询日志/清缓存）；不记录客户端 IP |
 | requery 缓存预热 | （AtomDNS）requery | anovex-option/dns.rs PrewarmOptions + engine.rs spawn_prewarm + runtime 生命周期接线 | IMPLEMENTED | TESTED（dns_engine_align_e2e：interval 触发上游重查，无客户端流量） | `[dns.prewarm] domains/interval`（默认 300s），随 runtime token 取消 |
 | 乐观缓存窗口配置化 | （AtomDNS）乐观缓存 | engine.rs DnsEngineConfig.optimistic_window + build.rs `[dns.optimistic] interval` 接线 | IMPLEMENTED | TESTED（配置解析单测 + 既有乐观 e2e） | 默认 300s，section 存在即覆盖 |

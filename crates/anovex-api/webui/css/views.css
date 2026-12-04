@@ -266,6 +266,19 @@
   font-size: 12px;
 }
 .settings-row + .dns-area { margin-top: -4px; }
+
+/* Wrapped rows: the control drops under its description and takes the full width, so long
+ * preset labels ("Cloudflare DoH/DoT") are never truncated on a phone. */
+.settings-row.is-wrap > .select,
+.settings-row.is-wrap > .input { min-width: 0; max-width: 100%; }
+.dns-role-select { max-width: 260px; }
+.dns-code-input { width: 96px; text-transform: uppercase; letter-spacing: 0.08em; }
+@media (max-width: 560px) {
+  .settings-row.is-wrap { flex-direction: column; align-items: stretch; gap: 8px; }
+  .settings-row.is-wrap > .select,
+  .settings-row.is-wrap > .input { width: 100%; max-width: none; }
+  .dns-role-select, .dns-code-input { width: 100%; max-width: none; }
+}
 .editor-area { min-height: 220px; tab-size: 2; white-space: pre; overflow-wrap: normal; overflow-x: auto; }
 .chip.is-warn { background: var(--warn-soft); color: var(--warn); }
 
@@ -297,4 +310,156 @@
   line-height: 1.5;
   margin: 8px 0;
   resize: vertical;
+}
+
+/* ------------------------------------------------- DNS status / tool form */
+
+/* One-line engine state above the DNS tables: a chip plus the reason the log is empty.
+ * Without it an unlistened engine and an idle one looked identical. */
+.dns-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 14px;
+  border-radius: 14px;
+  background: var(--tile);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.dns-status:empty { display: none; }
+.dns-status .muted { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+
+/* Network diagnostics: labelled fields in a responsive grid. The old markup put the
+ * <select>/<input> in the right half of a flex row, which squeezed long labels and the
+ * result text into a sliver on phones. */
+.probe-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 12px;
+  padding: 2px 0 4px;
+}
+.probe-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.probe-field.is-wide { grid-column: 1 / -1; }
+.probe-field[hidden] { display: none; }
+.probe-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+.probe-field .input,
+.probe-field .select { width: 100%; min-width: 0; }
+.probe-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 4px 0 2px;
+}
+.probe-hint { flex: 1 1 180px; min-width: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.probe-actions .btn { flex: 0 0 auto; }
+.probe-result {
+  margin: 6px 0 0;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: var(--tile);
+  border: 1px solid var(--line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 320px;
+  overflow-y: auto;
+  color: var(--text);
+}
+.probe-result.is-ok { border-color: var(--ok, var(--primary)); }
+.probe-result.is-bad { border-color: var(--bad); color: var(--bad); }
+
+@media (max-width: 560px) {
+  .probe-form { grid-template-columns: 1fr; }
+  .probe-actions .btn { width: 100%; justify-content: center; }
+  .probe-result { font-size: 11.5px; max-height: 42vh; }
+}
+
+
+/* ------------------------------------------------------------ DNS on phones */
+
+/* A 4-column DNS table cannot survive a 390 px viewport: the domain name gets
+ * ellipsised to "www.gstati…" and long answer sets wrap into unreadable
+ * columns. Below 640 px every record becomes a small block — domain first,
+ * then type/upstream chips, then the full answer — which is what the phone
+ * layout is for. */
+@media (max-width: 640px) {
+  table.data.dns-log,
+  table.data.dns-log tbody,
+  table.data.dns-log tr,
+  table.data.dns-log td { display: block; width: auto; }
+  table.data.dns-log thead { display: none; }
+  table.data.dns-log tr { padding: 11px 2px; border-bottom: 1px solid var(--line); }
+  table.data.dns-log tr:last-child { border-bottom: none; }
+  table.data.dns-log td {
+    border: none;
+    padding: 0;
+    max-width: none;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  table.data.dns-log td.c-dns-domain {
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+  table.data.dns-log td.c-dns-type,
+  table.data.dns-log td.c-dns-origin {
+    display: inline-block;
+    margin: 6px 6px 0 0;
+  }
+  /* Upstream tags are the whole point of the log; keep them on phones even
+   * though the generic `.c-opt` rule hides optional columns there. */
+  table.data.dns-log td.c-dns-origin { display: inline-block; }
+  table.data.dns-log td.c-dns-result {
+    margin-top: 7px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  table.data.dns-log td.c-dns-result .chip { margin-right: 4px; }
+  table.data.dns-log td.c-dns-elapsed,
+  table.data.dns-log td.c-dns-source { display: none; }
+  table.data.dns-log td.num { text-align: left; }
+  table.data.dns-log .dns-rank-row { padding: 10px 2px; }
+
+  /* DNS 进阶: tighter rhythm so a phone screen is not one control per fold. */
+  .dns-advanced .card { padding-top: 14px; padding-bottom: 14px; }
+  .dns-advanced .card-head { margin-bottom: 4px; }
+  .dns-advanced .settings-row { padding: 10px 0; }
+  .dns-advanced .row-desc { line-height: 1.45; }
+  .dns-advanced .dns-area { margin-bottom: 8px; font-size: 11.5px; min-height: 56px; }
+  .dns-advanced .sheet-note { margin: 2px 0 4px; font-size: 11px; }
+  .dns-advanced .page-toolbar { margin-bottom: 6px; }
+
+  /* Manual query row: the flex toolbar used to leave the button alone on a
+   * right-aligned line, which reads like a stray control on a phone. */
+  .dns-queries .page-toolbar {
+    display: grid;
+    grid-template-columns: 1fr 84px;
+    gap: 8px;
+  }
+  .dns-queries .page-toolbar .search { grid-column: 1 / -1; }
+  .dns-queries .dns-resolve-input { width: 100%; max-width: none; }
+  .dns-queries .dns-type-select { width: 100%; }
+  .dns-queries .page-toolbar .btn {
+    grid-column: 1 / -1;
+    width: 100%;
+    margin-left: 0;
+    justify-content: center;
+  }
+
+  /* Upstream stats keep their tabular shape; dropping the max-latency column is
+   * enough to fit four numeric columns on a phone. */
+  table.data.dns-stats th,
+  table.data.dns-stats td { padding: 7px 5px; font-size: 11.5px; }
+  table.data.dns-stats th:nth-child(5),
+  table.data.dns-stats td:nth-child(5) { display: none; }
+  table.data.dns-stats td:first-child { max-width: 132px; overflow: hidden; text-overflow: ellipsis; }
 }

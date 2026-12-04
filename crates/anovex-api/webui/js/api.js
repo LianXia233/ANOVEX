@@ -207,6 +207,14 @@ window.ANOVEXAPI = (function () {
     /* DNS engine observability — GET /dns/upstreams: per-upstream latency and
      * success stats, cache hit ratio and the hottest domains (AtomDNS-style
      * 排名). Client IPs are never exposed. */
+    /* LAN DNS wiring — GET/POST /dns/lan (OpenWrt dnsmasq → engine). */
+    dnsLan: function () {
+      return live('dnsLan', '/dns/lan');
+    },
+    setDnsLan: function (enabled) {
+      return live('setDnsLan', { path: '/dns/lan', method: 'POST' }, { enabled: !!enabled });
+    },
+
     dnsUpstreams: function () {
       if (cfg.mock && mock && typeof mock.dnsUpstreams === 'function') {
         return mock.dnsUpstreams();

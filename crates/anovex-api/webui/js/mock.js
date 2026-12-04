@@ -338,8 +338,40 @@ window.ANOVEXMock = (function () {
         'default-nameserver': ['223.5.5.5'], fallback: ['https://1.1.1.1/dns-query'],
         'proxy-server-nameserver': ['https://223.5.5.5/dns-query'], 'direct-nameserver': ['223.5.5.5'],
         'fallback-filter': { geoip: true, 'geoip-code': 'CN', ipcidr: ['240.0.0.0/4'], domain: [] },
-        'nameserver-policy': { 'geosite:cn': ['223.5.5.5'] }, ipv6: false
+        'nameserver-policy': { 'geosite:cn': ['223.5.5.5'] }, ipv6: false,
+        listen: '127.0.0.1', listen_port: 1053, listening: true
       } });
+    },
+    dnsLan: function () {
+      return Promise.resolve({ supported: true, enabled: !!state.dnsLan, engineListen: '127.0.0.1:1053',
+        engineUpstream: '127.0.0.1#1053', note: state.dnsLan ? '内网查询已进入 DNS 引擎' : '仅演示数据' });
+    },
+    setDnsLan: function (body) {
+      state.dnsLan = !!(body && body.enabled);
+      return window.ANOVEXMock.dnsLan();
+    },
+    probeDirect: function (body) {
+      const mode = (body && body.mode) || 'https';
+      if (mode === 'dns') {
+        return Promise.resolve({
+          mode: 'dns', target: body.target, qtype: body.qtype || 'A', rcode: 0,
+          dnsServer: body.dnsServer || '127.0.0.1:1053', resolvedIp: '203.0.113.10',
+          dnsMs: 12.4, totalMs: 12.4,
+          nativeResult: {
+            records: ['A 203.0.113.10', 'A 203.0.113.11'], server: body.dnsServer || '127.0.0.1:1053',
+            transport: 'udp', samples: 1, sent: 1, received: 1, loss: 0
+          },
+          error: null
+        });
+      }
+      return Promise.resolve({
+        resolvedIp: '198.51.100.7', dnsMs: 9.2, tcpMs: 18.6,
+        tlsMs: mode === 'tcp' || mode === 'icmp' ? null : 41.3,
+        ttfbMs: mode === 'https' || mode === 'http' ? 55.1 : null,
+        totalMs: 68.4, httpStatus: mode === 'https' || mode === 'http' ? 204 : null,
+        nativeResult: { records: [], samples: 1, sent: 1, received: 1, loss: 0, redirects: 0 },
+        error: null
+      });
     },
     acl: function () {
       return Promise.resolve({ acl: state.acl || { mode: 'all', ips: [], macs: [], bypassCidrs: [], bypassPorts: [], localTakeover: true }, takeover: 'off', applies: false, note: '' });
