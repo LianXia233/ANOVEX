@@ -520,17 +520,26 @@ html[data-theme='light'] .bottom-item.is-active .nav-label { color: var(--primar
   font-size: 14px;
 }
 
-/* switches (M3) */
+/* switches (M3) — one definition for the whole WebUI. The size is pinned on
+   every axis so a switch keeps its 46x27 shape inside any flex/grid parent
+   (column flex used to stretch the flex-basis into a 46px-tall circle). */
 .switch {
   width: 46px; height: 27px;
+  min-width: 46px; min-height: 27px;
+  max-width: 46px; max-height: 27px;
+  box-sizing: border-box;
+  padding: 0; margin: 0;
+  flex: 0 0 auto;
+  align-self: center;
   border-radius: var(--radius-pill);
   border: none;
   background: var(--tile-deep);
   position: relative;
   cursor: pointer;
+  appearance: none;
   transition: background 0.22s var(--ease), box-shadow 0.22s var(--ease);
-  flex: 0 0 46px;
 }
+.switch:disabled { opacity: 0.45; cursor: not-allowed; }
 .switch:hover { box-shadow: 0 0 0 4px var(--primary-soft); }
 .switch .thumb {
   position: absolute;
@@ -543,6 +552,82 @@ html[data-theme='light'] .bottom-item.is-active .nav-label { color: var(--primar
 }
 .switch.is-on { background: var(--primary); }
 .switch.is-on .thumb { transform: translateX(19px); width: 21px; height: 21px; top: 3px; background: #fff; }
+.switch .thumb { pointer-events: none; }
+
+/* settings — shared form layout (was page-specific in views.css) */
+.settings-group { margin-bottom: 6px; }
+.settings-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.08em;
+  margin: 8px 2px 8px;
+}
+.settings-card {
+  background: var(--card);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow);
+  padding: 4px 20px;
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+.settings-row:last-child { border-bottom: none; }
+.row-copy { flex: 1; min-width: 0; }
+.row-title { font-weight: 600; font-size: 13.5px; }
+.row-title.is-file { overflow-wrap: anywhere; }
+/* Rows whose control is wide (segmented choices) stack on narrow screens so
+   the description keeps a readable width instead of collapsing. */
+.settings-row.is-wrap { flex-wrap: wrap; }
+.settings-row.is-wrap .row-copy { flex: 1 1 100%; }
+.settings-row.is-wrap .seg-chips { flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .settings-row.is-wrap { flex-direction: column; align-items: flex-start; }
+}
+.row-desc { font-size: 12px; color: var(--muted); }
+
+/* list — shared row primitive for live views (connections, engine logs).
+   Pages only supply content; spacing, dividers and the narrow-screen
+   reflow live here so every list looks the same. */
+.list { display: flex; flex-direction: column; }
+.list-row {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--line);
+}
+.list-row:first-child { border-top: none; }
+.list-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.list-title {
+  display: flex; align-items: baseline; gap: 1px;
+  font-size: 13.5px; font-weight: 600; line-height: 1.35; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.list-title .list-port { font-weight: 500; color: var(--muted); }
+.list-sub {
+  font-size: 11.5px; color: var(--muted); line-height: 1.4;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.list-sub.is-wrap { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.list-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.list-meta .chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.list-side {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 10px;
+  font-size: 11.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.list-stat { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; white-space: nowrap; }
+.list-stat b { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.list-stat .dir { font-size: 10px; color: var(--muted); margin-right: 2px; }
+.list-row > .icon-button { align-self: center; }
+@media (max-width: 560px) {
+  .list-row { padding: 10px 14px; gap: 8px; }
+  .list-side { flex-direction: column; align-items: flex-end; gap: 2px; }
+  .list-stat { flex-direction: row; align-items: baseline; gap: 2px; }
+}
 
 /* buttons */
 .btn {

@@ -29,8 +29,8 @@
         '<div class="settings-card">' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">出站模式</div><div class="row-desc">规则 / 全局 / 直连</div></div>' +
             '<select class="select" data-cfg="mode"><option value="rule">规则</option><option value="global">全局</option><option value="direct">直连</option></select></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">透明代理模式</div><div class="row-desc">REDIRECT(兼容) / TPROXY / TUN(三层接管)</div></div>' +
-            '<select class="select" data-cfg="proxyMode"><option value="off">关闭</option><option value="redirect">REDIRECT + TPROXY UDP</option><option value="tproxy">TPROXY (TCP+UDP)</option><option value="tun">TUN</option></select></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">透明代理模式</div><div class="row-desc">当前生效的模式；REDIRECT 兼容性最好，TPROXY 支持 UDP，TUN 为三层接管</div></div>' +
+            '<select class="select" data-cfg="proxyMode"><option value="off">关闭</option><option value="redirect">REDIRECT + TPROXY UDP</option><option value="tproxy">TPROXY (TCP+UDP)</option><option value="both">REDIRECT + TPROXY (TCP+UDP)</option><option value="tun">TUN</option></select></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">IPv6 策略</div><div class="row-desc">proxy 双栈代理 / off 阻断防泄漏 / direct 直连</div></div>' +
             '<select class="select" data-cfg="ipv6Mode"><option value="proxy">proxy</option><option value="off">off</option><option value="direct">direct</option></select></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">QUIC / UDP 443</div><div class="row-desc">proxy 代理 / reject 强制回落 TCP / bypass 直连</div></div>' +
@@ -155,12 +155,26 @@
       }).catch(function () { node.textContent = '读取失败'; });
     }
 
+    function applyProxyMode(value) {
+      if (!value) return;
+      const known = Array.prototype.map.call(controls.proxyMode.options, function (o) { return o.value; });
+      if (known.indexOf(value) === -1) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = value;
+        controls.proxyMode.appendChild(opt);
+      }
+      controls.proxyMode.value = value;
+    }
+
     function fill() {
       const cfgNow = ctx.state.config || {};
       const statusNow = ctx.state.status || {};
       const dns = statusNow.dns || {};
       controls.mode.value = cfgNow.mode || statusNow.mode || 'rule';
-      controls.proxyMode.value = statusNow.proxyMode || cfgNow.proxyMode || 'redirect';
+      /* Show whatever the core actually reports; an unknown value is added to
+       * the list rather than leaving the field blank. */
+      applyProxyMode(statusNow.proxyMode || cfgNow.proxyMode || 'redirect');
       controls.ipv6Mode.value = statusNow.ipv6Mode || cfgNow.ipv6Mode || 'proxy';
       controls.quic.value = statusNow.quic || cfgNow.quic || 'proxy';
       controls.mixedPort.value = cfgNow.mixedPort || statusNow.mixedPort || 7892;
@@ -202,7 +216,7 @@
       if (!ctx.api.proxyStatus) return;
       ctx.api.proxyStatus().then(function (data) {
         const on = !!(data && (data.enabled || data.rulesActive));
-        if (data && data.proxyMode) controls.proxyMode.value = data.proxyMode;
+        if (data && data.proxyMode) applyProxyMode(data.proxyMode);
         ui.setSwitch(controls.proxyLan, on);
         const stateNode = ui.$('[data-role="proxy-state"]', root);
         if (stateNode) stateNode.textContent = on ? '已接管局域网 TCP/UDP/DNS' : '未接管,管理面不受影响';

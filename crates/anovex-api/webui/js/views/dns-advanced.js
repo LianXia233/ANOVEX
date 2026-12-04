@@ -16,7 +16,10 @@
   const icon = window.ANOVEXIcons.svg;
 
   function field(title, desc, control, extra) {
-    return '<div class="settings-row is-wrap">' +
+    /* A switch keeps the title on one line; only wide controls (select,
+     * textarea, input) stack under their description on narrow screens. */
+    const wrap = String(control || '').indexOf('class="switch"') === -1;
+    return '<div class="settings-row' + (wrap ? ' is-wrap' : '') + '">' +
       '<div class="row-copy"><div class="row-title">' + title + '</div>' +
       (desc ? '<div class="row-desc">' + desc + '</div>' : '') + '</div>' +
       (control || '') + '</div>' + (extra || '');

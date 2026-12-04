@@ -163,8 +163,7 @@
 
 .dns-note { font-size: 12px; color: var(--muted); margin: 2px 2px 0; line-height: 1.5; }
 .dns-resolve-input { flex: 1 1 180px; max-width: 240px; min-width: 0; }
-.dns-domain, .dns-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dns-result { word-break: break-all; white-space: normal !important; }
+.dns-domain { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .dns-history { display: flex; flex-direction: column; }
 .dns-row {
@@ -217,43 +216,6 @@
 .tool-card .tile-icon svg { width: 20px; height: 20px; }
 .tool-title { font-weight: 700; font-size: 14px; }
 .tool-desc { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-
-/* ------------------------------------------------------------- settings */
-
-.settings-group { margin-bottom: 6px; }
-.settings-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--muted);
-  letter-spacing: 0.08em;
-  margin: 8px 2px 8px;
-}
-.settings-card {
-  background: var(--card);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow);
-  padding: 4px 20px;
-}
-.settings-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 13px 0;
-  border-bottom: 1px solid var(--line);
-}
-.settings-row:last-child { border-bottom: none; }
-.row-copy { flex: 1; min-width: 0; }
-.row-title { font-weight: 600; font-size: 13.5px; }
-.row-title.is-file { overflow-wrap: anywhere; }
-/* Rows whose control is wide (segmented choices) stack on narrow screens so
-   the description keeps a readable width instead of collapsing. */
-.settings-row.is-wrap { flex-wrap: wrap; }
-.settings-row.is-wrap .row-copy { flex: 1 1 100%; }
-.settings-row.is-wrap .seg-chips { flex-wrap: wrap; }
-@media (max-width: 560px) {
-  .settings-row.is-wrap { flex-direction: column; align-items: flex-start; }
-}
-.row-desc { font-size: 12px; color: var(--muted); }
 
 /* multiline settings inputs must fill the card instead of the browser default */
 .dns-area {
@@ -381,53 +343,6 @@
 
 
 /* ------------------------------------------------------------ DNS on phones */
-
-/* A 4-column DNS table cannot survive a 390 px viewport: the domain name gets
- * ellipsised to "www.gstati…" and long answer sets wrap into unreadable
- * columns. Below 640 px every record becomes a small block — domain first,
- * then type/upstream chips, then the full answer — which is what the phone
- * layout is for. */
-@media (max-width: 640px) {
-  table.data.dns-log,
-  table.data.dns-log tbody,
-  table.data.dns-log tr,
-  table.data.dns-log td { display: block; width: auto; }
-  table.data.dns-log thead { display: none; }
-  table.data.dns-log tr { padding: 11px 2px; border-bottom: 1px solid var(--line); }
-  table.data.dns-log tr:last-child { border-bottom: none; }
-  table.data.dns-log td {
-    border: none;
-    padding: 0;
-    max-width: none;
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
-  }
-  table.data.dns-log td.c-dns-domain {
-    font-size: 13.5px;
-    font-weight: 600;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
-  }
-  table.data.dns-log td.c-dns-type,
-  table.data.dns-log td.c-dns-origin {
-    display: inline-block;
-    margin: 6px 6px 0 0;
-  }
-  /* Upstream tags are the whole point of the log; keep them on phones even
-   * though the generic `.c-opt` rule hides optional columns there. */
-  table.data.dns-log td.c-dns-origin { display: inline-block; }
-  table.data.dns-log td.c-dns-result {
-    margin-top: 7px;
-    font-size: 12.5px;
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-  }
-  table.data.dns-log td.c-dns-result .chip { margin-right: 4px; }
-  table.data.dns-log td.c-dns-elapsed,
-  table.data.dns-log td.c-dns-source { display: none; }
-  table.data.dns-log td.num { text-align: left; }
-  table.data.dns-log .dns-rank-row { padding: 10px 2px; }
 
   /* DNS 进阶: tighter rhythm so a phone screen is not one control per fold. */
   .dns-advanced .card { padding-top: 14px; padding-bottom: 14px; }
