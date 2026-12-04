@@ -246,7 +246,7 @@ pub(crate) fn resolved_host(
     if !view.metadata.host.is_empty() {
         return view.metadata.host.clone();
     }
-    state
+    let reverse = state
         .dns
         .as_ref()
         .and_then(|engine| {
@@ -256,7 +256,18 @@ pub(crate) fn resolved_host(
                 .ok()
                 .and_then(|ip| engine.reverse_lookup(ip))
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !reverse.is_empty() {
+        return reverse;
+    }
+    // No sniffed host and no reverse record: show the destination address
+    // instead of an empty label (the table used to render a bare ":443").
+    let ip = view.metadata.destination_ip.trim();
+    if ip.is_empty() {
+        "未知目标".to_string()
+    } else {
+        ip.to_string()
+    }
 }
 
 fn outbound_proto_map(state: &ClashState) -> HashMap<String, String> {
@@ -1007,6 +1018,7 @@ fn connections_snapshot(state: &ClashState) -> Value {
                 "id": v.id,
                 "host": resolved_host(state, v),
                 "port": v.metadata.destination_port,
+                "dest": v.metadata.destination_ip,
                 "rule": v.rule,
                 "chain": v.chains.join(" > "),
                 "source": format!("{}:{}", v.metadata.source_ip, v.metadata.source_port),

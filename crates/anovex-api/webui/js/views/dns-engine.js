@@ -121,22 +121,7 @@
         table.innerHTML = emptyHint('暂无 DNS 查询记录 — 让内网 DNS 指向 ' + engine.listen + '#' + engine.listenPort + ' 后即可看到');
         return;
       }
-      table.innerHTML = '<table class="data dns-log"><thead><tr>' +
-          '<th class="c-dns-time c-opt">时间</th><th class="c-dns-domain">域名</th><th class="c-dns-type">类型</th>' +
-          '<th class="c-dns-origin c-opt">上游</th><th class="c-dns-result">结果</th><th class="c-dns-elapsed num">耗时</th>' +
-        '</tr></thead><tbody>' +
-        list.map(function (row) {
-          const cached = row.cached ? '<span class="chip">' + (row.stale ? '过期刷新' : '缓存') + '</span> ' : '';
-          const failed = row.result === '查询失败' ? '<span class="chip is-warn">失败</span> ' : '';
-          return '<tr>' +
-            '<td class="c-dns-time c-opt muted">' + ui.esc(ui.clock(row.time)) + '</td>' +
-            '<td class="c-dns-domain dns-domain" title="' + ui.esc(row.domain) + '">' + ui.esc(row.domain) + '</td>' +
-            '<td class="c-dns-type"><span class="chip chip-plain">' + ui.esc(row.qtype || '—') + '</span></td>' +
-            '<td class="c-dns-origin c-opt"><span class="chip chip-plain">' + ui.esc(row.origin || '—') + '</span></td>' +
-            '<td class="c-dns-result dns-result">' + cached + failed + ui.esc(row.result || '—') + '</td>' +
-            '<td class="c-dns-elapsed num">' + (row.elapsed || 0) + ' ms</td>' +
-          '</tr>';
-        }).join('') + '</tbody></table>';
+      table.innerHTML = ui.dnsRecordList(list, { via: 'upstream' });
     }
 
     /* Engine/listener state changes rarely: poll it at most every 10 s while the tables keep

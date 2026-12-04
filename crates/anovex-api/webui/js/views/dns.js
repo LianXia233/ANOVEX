@@ -122,23 +122,7 @@
         table.innerHTML = emptyState();
         return;
       }
-      table.innerHTML = '<table class="data dns-log"><thead><tr>' +
-          '<th class="c-dns-time c-opt">时间</th><th class="c-dns-domain">域名</th><th class="c-dns-type">类型</th><th class="c-dns-origin c-opt">发起</th><th class="c-dns-result">结果</th><th class="c-dns-source c-opt">来源</th><th class="c-dns-elapsed num">耗时</th>' +
-        '</tr></thead><tbody>' +
-        list.map(function (row) {
-          const flags = (row.cached ? '<span class="chip">' + (row.stale ? '过期刷新' : '缓存') + '</span> ' : '') +
-            (row.result === '查询失败' ? '<span class="chip is-warn">失败</span> ' : '');
-          const result = row.result ? ui.esc(row.result) : '—';
-          return '<tr>' +
-            '<td class="c-dns-time c-opt muted">' + ui.esc(ui.clock(row.time)) + '</td>' +
-            '<td class="c-dns-domain dns-domain" title="' + ui.esc(row.domain) + '">' + ui.esc(row.domain) + '</td>' +
-            '<td class="c-dns-type"><span class="chip chip-plain">' + ui.esc(row.qtype || '—') + '</span></td>' +
-            '<td class="c-dns-origin c-opt"><span class="chip chip-plain">' + ui.esc(row.origin || '其他') + '</span></td>' +
-            '<td class="c-dns-result dns-result">' + flags + result + '</td>' +
-            '<td class="c-dns-source c-opt muted dns-source" title="' + ui.esc(row.source || '') + '">' + ui.esc(row.source || '—') + '</td>' +
-            '<td class="c-dns-elapsed num">' + (row.elapsed || 0) + ' ms</td>' +
-          '</tr>';
-        }).join('') + '</tbody></table>';
+      table.innerHTML = ui.dnsRecordList(list);
     }
 
     /* In-flight guard: the 2 s timer and a 12 s request timeout meant up to

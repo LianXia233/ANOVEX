@@ -525,6 +525,28 @@ window.ANOVEXUI = (function () {
     });
   }
 
+  /* One renderer for DNS query records, shared by「DNS 查询」and「DNS 引擎」.
+   * Both pages used to hand-roll a 7-column table with page-specific CSS;
+   * a single list row keeps phones readable and keeps the two views in sync. */
+  function dnsRecordList(list, opts) {
+    opts = opts || {};
+    return '<div class="list">' + list.map(function (row) {
+      const flags = (row.cached ? '<span class="chip">' + (row.stale ? '过期刷新' : '缓存') + '</span>' : '') +
+        (row.result === '查询失败' ? '<span class="chip is-warn">失败</span>' : '');
+      const via = opts.via === 'upstream' ? (row.upstream || row.origin || '') : (row.origin || '');
+      const meta = '<span class="chip chip-plain">' + esc(row.qtype || '—') + '</span>' +
+        (via ? '<span class="chip chip-plain">' + esc(via) + '</span>' : '') + flags;
+      const foot = esc(clock(row.time)) + (row.source ? ' · ' + esc(row.source) : '') +
+        ' · ' + (row.elapsed || 0) + ' ms';
+      return '<div class="list-row"><div class="list-main">' +
+        '<div class="list-title" title="' + esc(row.domain) + '">' + esc(row.domain) + '</div>' +
+        '<div class="list-meta">' + meta + '</div>' +
+        '<div class="list-sub is-wrap">' + esc(row.result || '—') + '</div>' +
+        '<div class="list-sub">' + foot + '</div>' +
+      '</div></div>';
+    }).join('') + '</div>';
+  }
+
   return {
     $: $, $$: $$, esc: esc, bytes: bytes, splitBytes: splitBytes, rate: rate,
     count: count, duration: duration, clock: clock, delayTone: delayTone,
@@ -533,6 +555,6 @@ window.ANOVEXUI = (function () {
     showPopover: showPopover, setSwitch: setSwitch, isSwitchOn: isSwitchOn,
     switchHtml: switchHtml, head: head, empty: empty, skeletonRows: skeletonRows,
     pressable: pressable, countUp: countUp, renderChart: renderChart, wave: wave,
-    letterTile: letterTile, promptSecret: promptSecret
+    letterTile: letterTile, promptSecret: promptSecret, dnsRecordList: dnsRecordList
   };
 })();

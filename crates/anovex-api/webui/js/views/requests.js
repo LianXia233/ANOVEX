@@ -14,9 +14,9 @@
 
     root.innerHTML =
       '<div class="page-toolbar">' +
-        '<div class="search">' + icon('search', 16) + '<input class="input" type="search" placeholder="筛选主机或规则" aria-label="筛选连接"></div>' +
+        '<div class="search">' + icon('search', 16) + '<input class="input" type="search" placeholder="筛选主机、规则或节点" aria-label="筛选连接"></div>' +
         '<button class="btn" data-act="pause" type="button">' + icon('pause', 16) + '暂停</button>' +
-        '<button class="btn is-ghost" data-act="close-all" type="button">' + icon('trash', 16) + '清空</button>' +
+        '<button class="btn" data-act="close-all" type="button">' + icon('trash', 16) + '清空</button>' +
       '</div>' +
       '<section class="card is-flush">' +
         '<div class="card-head"><span class="glyph" data-icon="requests"></span><span class="card-title">实时连接</span>' +
@@ -31,7 +31,7 @@
     function rows() {
       const list = (ctx.state.connections || []).filter(function (item) {
         if (!keyword) return true;
-        return (item.host + ' ' + item.rule + ' ' + item.chain).toLowerCase().indexOf(keyword) !== -1;
+        return ((item.host || '') + ' ' + (item.dest || '') + ' ' + (item.rule || '') + ' ' + (item.chain || '')).toLowerCase().indexOf(keyword) !== -1;
       });
       return list.slice().sort(function (a, b) { return (b.down || 0) - (a.down || 0); });
     }
@@ -43,21 +43,27 @@
         tableWrap.innerHTML = ui.empty(paused ? '已暂停' : '暂无连接', 'requests');
         return;
       }
-      tableWrap.innerHTML = '<table class="data"><thead><tr>' +
-        '<th class="c-target">目标</th><th class="c-rule c-opt">规则</th><th class="c-chain c-opt">链路</th>' +
-        '<th class="c-up num">上传</th><th class="c-down num">下载</th><th class="c-age">时长</th><th class="c-act"></th>' +
-        '</tr></thead><tbody>' + data.slice(0, 100).map(function (item) {
-          return '<tr>' +
-            '<td class="c-target" title="' + ui.esc(item.host) + '">' + ui.esc(item.host) + ':' + ui.esc(item.port) +
-              '<div class="muted" style="font-size:11px">' + ui.esc(item.source || '') + '</div></td>' +
-            '<td class="c-rule c-opt is-muted">' + ui.esc(item.rule || '-') + '</td>' +
-            '<td class="c-chain c-opt">' + ui.esc(item.chain || '-') + '</td>' +
-            '<td class="c-up num">' + ui.bytes(item.up) + '</td>' +
-            '<td class="c-down num">' + ui.bytes(item.down) + '</td>' +
-            '<td class="c-age is-muted">' + ui.duration(item.duration) + '</td>' +
-            '<td class="c-act"><button class="icon-button" data-close="' + ui.esc(item.id) + '" type="button" aria-label="关闭连接">' + icon('close', 14) + '</button></td>' +
-            '</tr>';
-        }).join('') + '</tbody></table>';
+      tableWrap.innerHTML = '<div class="list">' + data.slice(0, 100).map(function (item) {
+        const host = item.host || item.dest || '未知目标';
+        const port = Number(item.port) > 0 ? '<span class="list-port">:' + ui.esc(item.port) + '</span>' : '';
+        const dest = item.dest && item.dest !== host ? ' → ' + ui.esc(item.dest) : '';
+        const rule = item.rule ? '<span class="chip chip-plain">' + ui.esc(item.rule) + '</span>' : '';
+        const chain = item.chain ? '<span class="chip">' + ui.esc(item.chain) + '</span>' : '';
+        return '<div class="list-row">' +
+          '<div class="list-main">' +
+            '<div class="list-title" title="' + ui.esc(host + (item.port ? ':' + item.port : '')) + '">' +
+              ui.esc(host) + port + '</div>' +
+            (rule || chain ? '<div class="list-meta">' + rule + chain + '</div>' : '') +
+            '<div class="list-sub">' + ui.esc(item.source || '') + dest +
+              ' · ' + ui.duration(item.duration) + (item.network ? ' · ' + ui.esc(item.network) : '') + '</div>' +
+          '</div>' +
+          '<div class="list-side">' +
+            '<span class="list-stat"><b><span class="dir">↑</span>' + ui.bytes(item.up) + '</b></span>' +
+            '<span class="list-stat"><b><span class="dir">↓</span>' + ui.bytes(item.down) + '</b></span>' +
+          '</div>' +
+          '<button class="icon-button" data-close="' + ui.esc(item.id) + '" type="button" aria-label="关闭连接">' + icon('close', 14) + '</button>' +
+        '</div>';
+      }).join('') + '</div>';
 
       ui.$$('[data-close]', tableWrap).forEach(function (button) {
         button.addEventListener('click', function () {
