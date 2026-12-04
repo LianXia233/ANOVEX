@@ -23,12 +23,14 @@ pub const BEHAVIOR_CLASSICAL: &str = "classical";
 /// Ordered fallback sources for the core-managed GeoIP/GeoSite databases.
 /// The first entry is a CDN mirror, followed by the upstream releases.
 pub const DEFAULT_GEOIP_DOWNLOAD_URLS: &[&str] = &[
-    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@release/geoip.dat",
-    "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.dat",
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
+    "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat",
+    "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
 ];
 pub const DEFAULT_GEOSITE_DOWNLOAD_URLS: &[&str] = &[
-    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@release/geosite.dat",
-    "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.dat",
+    "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+    "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
+    "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",
 ];
 pub const DEFAULT_GEO_UPDATE_INTERVAL_SECS: u64 = 86_400;
 

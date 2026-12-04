@@ -32,7 +32,7 @@
 - TOML 全量结构校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff（`load.rs`）+ `ReloadConfig` 恢复动作。
 - Mihomo/Clash YAML 转换器（`mihomo.rs`）与 `anovex import` 订阅导入（强制校验后落盘，不支持项逐条 warning）；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略，固定使用 anovex 本地 `GeoIP.dat`/`GeoSite.dat` 内核分流规则。
 - 域名 / IP / CIDR / 端口 / 网络 / 入站 / Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
-- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；`[route.geoip]` / `[route.geosite]` 的 `path` 可省略（相对路径按配置文件目录解析），内核在缺库时按 `download_url` → `download_urls` → 内置 CDN/上游 releases 顺序直连下载、protobuf 校验后原子落盘，默认每 24h 刷新；全部源失败时规则不命中并落入 `final`，启动日志告警。
+- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；`[route.geoip]` / `[route.geosite]` 的 `path` 可省略（相对路径按配置文件目录解析），内核在缺库时按 `download_url` → `download_urls` → 内置 jsDelivr/raw 镜像与 v2fly 上游 releases 顺序直连下载、protobuf 校验后原子落盘，默认每 24h 刷新；全部源失败时规则不命中并落入 `final`，启动日志告警。
 - 代理组：`selector`、`urltest`（支持真实穿透隧道 HTTP 测速）、`fallback`（手动）、`loadbalance`（轮询）；三类可选组均委托成员 `connect_udp_session()`，UDP 不再报 `does not support UDP sessions`。
 
 ### 3.2 DNS 引擎
