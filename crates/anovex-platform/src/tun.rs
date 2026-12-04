@@ -158,14 +158,23 @@ mod linux {
         mtu: usize,
     }
 
+    /// Bounded write retries while the device queue is full (`EAGAIN` on a non-blocking fd).
+    const WRITE_RETRIES: u32 = 32;
+
     impl LinuxTunDevice {
         pub fn open(config: &TunConfig) -> Result<Self, TunError> {
+            use std::os::unix::fs::OpenOptionsExt;
             if config.name.is_empty() || config.name.len() >= IFNAMSIZ {
                 return Err(TunError::InvalidName);
             }
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
+                // Non-blocking is mandatory: `Device::receive` has to report "no packet queued"
+                // instead of parking the async task inside a blocking read. With a blocking fd the
+                // bridge's drain loop never returns once the queue is empty, so `pump_outbound` /
+                // `pump_udp` never run and no response ever reaches the client.
+                .custom_flags(libc::O_NONBLOCK)
                 .open("/dev/net/tun")
                 .map_err(TunError::Open)?;
             let mut req = Ifreq::new(&config.name, IFF_TUN | IFF_NO_PI);
@@ -231,15 +240,29 @@ mod linux {
         {
             let mut buf = vec![0u8; len.min(self.mtu * 2)];
             let r = f(&mut buf);
-            // SAFETY: buf initialized by the closure; write exactly its produced length.
-            let n = unsafe {
-                libc::write(
-                    self.fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len().min(len),
-                )
-            };
-            let _ = n;
+            let to_write = buf.len().min(len);
+            // The fd is non-blocking (see `open`), so a full device queue yields `EAGAIN`. Wait for
+            // writability a bounded number of times instead of silently dropping the packet.
+            for _ in 0..WRITE_RETRIES {
+                // SAFETY: buf is a valid readable slice of `to_write` bytes.
+                let n =
+                    unsafe { libc::write(self.fd, buf.as_ptr() as *const libc::c_void, to_write) };
+                if n >= 0 {
+                    return r;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid single-entry pollfd array; timeout is in milliseconds.
+                unsafe {
+                    libc::poll(&mut pfd as *mut libc::pollfd, 1, 1);
+                }
+            }
             r
         }
     }

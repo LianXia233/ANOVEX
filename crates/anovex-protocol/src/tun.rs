@@ -163,14 +163,22 @@ where
         }
     }
 
-    /// Drain all packets currently available from the device (one per receive token).
+    /// Drain packets currently available from the device (one per receive token).
+    ///
+    /// The batch is bounded so `pump_outbound` / `pump_udp` still get a turn under sustained
+    /// load; an unbounded loop starves the response path whenever packets keep arriving.
     fn drain_device(
         &mut self,
         flows: &mut HashMap<FlowKey, Flow>,
         udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
         isn: &mut i32,
     ) {
+        const MAX_PACKETS_PER_TICK: usize = 256;
+        let mut budget = MAX_PACKETS_PER_TICK;
         loop {
+            if budget == 0 {
+                break;
+            }
             let (rx, tx) = {
                 let ts = now();
                 match self.device.receive(ts) {
@@ -178,6 +186,7 @@ where
                     None => break,
                 }
             };
+            budget -= 1;
             let window = self.config.window;
             let stats = &self.stats;
             let outbound = &self.outbound;

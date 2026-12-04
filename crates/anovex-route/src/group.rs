@@ -145,6 +145,17 @@ impl Outbound for SelectorGroup {
         lookup(&self.registry, &selected)?.connect_udp(target).await
     }
 
+    /// Delegate full UDP sessions to the selected member. Without this the group falls back to
+    /// the trait default and every datagram plane (TUN / tproxy) fails with `NotSupported`.
+    async fn connect_udp_session(
+        &self,
+    ) -> Result<Box<dyn crate::outbound::OutboundUdp>, OutboundError> {
+        let selected = self.selected.read().clone();
+        lookup(&self.registry, &selected)?
+            .connect_udp_session()
+            .await
+    }
+
     fn group_info(&self) -> Option<GroupInfo> {
         Some(GroupInfo {
             kind: "select",
@@ -335,6 +346,15 @@ impl Outbound for UrlTestGroup {
             .await
     }
 
+    /// Delegate full UDP sessions to the currently picked member.
+    async fn connect_udp_session(
+        &self,
+    ) -> Result<Box<dyn crate::outbound::OutboundUdp>, OutboundError> {
+        lookup(&self.registry, &self.pick()?)?
+            .connect_udp_session()
+            .await
+    }
+
     fn group_info(&self) -> Option<GroupInfo> {
         Some(GroupInfo {
             kind: "url-test",
@@ -401,6 +421,14 @@ impl Outbound for LoadBalanceGroup {
         lookup(&self.registry, &tag)?.connect_udp(target).await
     }
 
+    /// Delegate full UDP sessions to the next round-robin member.
+    async fn connect_udp_session(
+        &self,
+    ) -> Result<Box<dyn crate::outbound::OutboundUdp>, OutboundError> {
+        let tag = self.pick()?;
+        lookup(&self.registry, &tag)?.connect_udp_session().await
+    }
+
     fn group_info(&self) -> Option<GroupInfo> {
         Some(GroupInfo {
             kind: "load-balance",
@@ -419,6 +447,27 @@ pub fn chain_depth_ok(depth: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal UDP session used to prove groups delegate instead of reporting `NotSupported`.
+    struct DummyUdpSession;
+
+    #[async_trait]
+    impl crate::outbound::OutboundUdp for DummyUdpSession {
+        async fn send_to(
+            &self,
+            _data: &[u8],
+            _target: &anovex_common::addr::SocksAddr,
+        ) -> Result<(), OutboundError> {
+            Ok(())
+        }
+
+        async fn recv_from(
+            &self,
+            _buf: &mut [u8],
+        ) -> Result<(usize, anovex_common::addr::SocksAddr), OutboundError> {
+            Err(OutboundError::NotSupported("dummy session".into()))
+        }
+    }
 
     struct MockOutbound {
         tag: String,
@@ -442,6 +491,13 @@ mod tests {
             self.log.lock().unwrap().push(self.tag.clone());
             let (client, _server) = tokio::io::duplex(64);
             Ok(Box::new(client))
+        }
+
+        async fn connect_udp_session(
+            &self,
+        ) -> Result<Box<dyn crate::outbound::OutboundUdp>, OutboundError> {
+            self.log.lock().unwrap().push(format!("udp:{}", self.tag));
+            Ok(Box::new(DummyUdpSession))
         }
     }
 
@@ -476,6 +532,38 @@ mod tests {
             vec!["a", "b", "a", "b"],
             "loadbalance must round-robin"
         );
+    }
+
+    #[tokio::test]
+    async fn selector_delegates_udp_session_to_selected_member() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = registry(Arc::clone(&log), &["a", "b"]);
+        let group = SelectorGroup::new("sel", reg, vec!["a".into(), "b".into()], "a");
+
+        group
+            .connect_udp_session()
+            .await
+            .expect("selector must delegate UDP sessions instead of reporting NotSupported");
+        group.select("b").unwrap();
+        group
+            .connect_udp_session()
+            .await
+            .expect("selector must delegate UDP sessions after switching");
+        assert_eq!(*log.lock().unwrap(), vec!["udp:a", "udp:b"]);
+    }
+
+    #[tokio::test]
+    async fn loadbalance_delegates_udp_session_round_robin() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reg = registry(Arc::clone(&log), &["a", "b"]);
+        let group = LoadBalanceGroup::new("lb", reg, vec!["a".into(), "b".into()]);
+        for _ in 0..2 {
+            group
+                .connect_udp_session()
+                .await
+                .expect("loadbalance must delegate UDP sessions");
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["udp:a", "udp:b"]);
     }
 
     #[tokio::test]
