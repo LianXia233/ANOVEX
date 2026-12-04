@@ -1863,6 +1863,51 @@ struct ProbeBatchBody {
     timeout_ms: Option<u64>,
 }
 
+fn expand_probe_members(router: &anovex_route::Router, target: &str) -> Vec<String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut seen_nodes = std::collections::HashSet::new();
+
+    fn walk(
+        router: &anovex_route::Router,
+        tag: &str,
+        visited: &mut std::collections::HashSet<String>,
+        seen_nodes: &mut std::collections::HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !visited.insert(tag.to_string()) {
+            return;
+        }
+        let Some(ob) = router.outbound(tag) else {
+            return;
+        };
+        if let Some(info) = ob.group_info() {
+            for m in info.members {
+                walk(router, &m, visited, seen_nodes, out);
+            }
+        } else if !matches!(
+            ob.kind(),
+            anovex_route::OutboundKind::Direct | anovex_route::OutboundKind::Block
+        ) && seen_nodes.insert(tag.to_string())
+        {
+            out.push(tag.to_string());
+        }
+    }
+
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed == "all" || trimmed == "全部" {
+        for tag in router.tags() {
+            walk(router, &tag, &mut visited, &mut seen_nodes, &mut out);
+        }
+    } else if router.outbound(trimmed).is_some() {
+        walk(router, trimmed, &mut visited, &mut seen_nodes, &mut out);
+    } else {
+        // Fallback: allow probing a single tag directly if it exists.
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
 async fn probe_batch(
     State(s): State<Arc<ClashState>>,
     headers: HeaderMap,
@@ -1871,11 +1916,7 @@ async fn probe_batch(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let members: Vec<String> = s
-        .router
-        .outbound(&body.group)
-        .and_then(|outbound| outbound.group_info().map(|info| info.members))
-        .unwrap_or_else(|| vec![body.group.clone()]);
+    let members = expand_probe_members(&s.router, &body.group);
     let _ = body.timeout_ms;
     if members.is_empty() {
         return bad("策略组为空");
