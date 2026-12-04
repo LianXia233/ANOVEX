@@ -1100,6 +1100,20 @@ fn server_addr(server: &DnsServerOption, default_port: u16) -> Result<(String, u
     Ok((host, embedded_port))
 }
 
+fn extract_url_path(server: &DnsServerOption) -> Option<String> {
+    let raw = server.server.as_deref().or(server.address.as_deref())?;
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("h3://"))?;
+    let idx = rest.find('/')?;
+    let path = &rest[idx..];
+    if path.is_empty() || path == "/" {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
 fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16), BuildError> {
     if let Some(rest) = input.strip_prefix('[') {
         let (host, tail) = rest
@@ -1223,7 +1237,11 @@ fn build_exchange_with_bootstrap(
             if detour.is_some() || bootstrap.is_some() {
                 // DoH via detour OR direct bootstrap: h2 over TLS on a stream supplied by the connector,
                 // avoiding system DNS / dnsmasq circular dependencies for domain-based DoH endpoints.
-                let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                let path = server
+                    .path
+                    .clone()
+                    .or_else(|| extract_url_path(server))
+                    .unwrap_or_else(|| "/dns-query".into());
                 let host_header = if port == 443 {
                     host.clone()
                 } else {
@@ -1250,7 +1268,11 @@ fn build_exchange_with_bootstrap(
                 let url = match &server.server {
                     Some(s) if s.starts_with("https://") => s.clone(),
                     _ => {
-                        let path = server.path.clone().unwrap_or_else(|| "/dns-query".into());
+                        let path = server
+                            .path
+                            .clone()
+                            .or_else(|| extract_url_path(server))
+                            .unwrap_or_else(|| "/dns-query".into());
                         format!("https://{host}:{port}{path}")
                     }
                 };
