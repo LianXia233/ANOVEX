@@ -339,8 +339,19 @@ pub struct TunInboundOptions {
     pub inet4_address: Option<String>,
     #[serde(default)]
     pub inet6_address: Option<String>,
+    /// Program the policy route and `fwmark` rule for the device from inside the process.
+    /// Defaults to enabled; set `false` when an external script owns the routing.
     #[serde(default)]
-    pub auto_route: bool,
+    pub auto_route: Option<bool>,
+    /// Route table receiving `default dev <tun>`. Defaults to `105`.
+    #[serde(default)]
+    pub route_table: Option<u32>,
+    /// `fwmark` selecting [`TunInboundOptions::route_table`]. Defaults to `0x163` (`355`).
+    #[serde(default)]
+    pub route_mark: Option<u32>,
+    /// Priority of the `fwmark` rule. Defaults to `105`.
+    #[serde(default)]
+    pub route_rule_priority: Option<u32>,
     #[serde(default)]
     pub strict_route: bool,
     #[serde(default)]

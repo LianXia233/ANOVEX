@@ -68,11 +68,28 @@ pub enum TunError {
     Unsupported,
 }
 
+/// Mark-based policy routing programmed by the process itself.
+///
+/// The kernel drops routes that reference a deleted netdev, so an externally managed route table
+/// silently disappears whenever the device is recreated (restart, crash respawn). Programming it
+/// from `open()` keeps the data path correct for the whole lifetime of the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunPolicyRoute {
+    /// `fwmark` value that selects [`TunPolicyRoute::table`].
+    pub fwmark: u32,
+    /// Route table holding `default dev <tun>`.
+    pub table: u32,
+    /// Priority of the `fwmark` rule.
+    pub priority: u32,
+}
+
 /// Configuration shared by TUN device implementations.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
     pub name: String,
     pub mtu: usize,
+    /// When set, `open()` installs the policy route and rule for this device.
+    pub policy_route: Option<TunPolicyRoute>,
 }
 
 impl Default for TunConfig {
@@ -80,6 +97,7 @@ impl Default for TunConfig {
         Self {
             name: "anovex0".into(),
             mtu: 1500,
+            policy_route: None,
         }
     }
 }
@@ -156,6 +174,24 @@ mod linux {
     pub struct LinuxTunDevice {
         fd: std::fs::File,
         mtu: usize,
+        policy_route: Option<TunPolicyRoute>,
+    }
+
+    impl Drop for LinuxTunDevice {
+        fn drop(&mut self) {
+            // The kernel removes the routes by itself when the netdev goes away, but the `fwmark`
+            // rule survives and would keep steering marked traffic into an empty table.
+            if let Some(route) = self.policy_route {
+                let policy = crate::netlink::PolicyRoute {
+                    fwmark: route.fwmark,
+                    table: route.table,
+                    priority: route.priority,
+                };
+                if let Err(e) = crate::netlink::remove_policy_route(&policy) {
+                    tracing::debug!(error = %e, "tun policy rule removal failed");
+                }
+            }
+        }
     }
 
     /// Bounded write retries while the device queue is full (`EAGAIN` on a non-blocking fd).
@@ -190,9 +226,36 @@ mod linux {
                 return Err(TunError::Ioctl(io::Error::last_os_error()));
             }
             configure_interface(&config.name, config.mtu);
+            if let Some(route) = config.policy_route {
+                // Reverse-path filtering would drop packets the stack injects for addresses that no
+                // other interface owns; sing-tun relaxes it for the same reason.
+                if let Err(e) = crate::netlink::set_rp_filter(&config.name, 0) {
+                    tracing::warn!(interface = %config.name, error = %e, "tun rp_filter setup failed");
+                }
+                let policy = crate::netlink::PolicyRoute {
+                    fwmark: route.fwmark,
+                    table: route.table,
+                    priority: route.priority,
+                };
+                match crate::netlink::install_policy_route(&config.name, &policy) {
+                    Ok(()) => tracing::info!(
+                        interface = %config.name,
+                        fwmark = route.fwmark,
+                        table = route.table,
+                        priority = route.priority,
+                        "tun policy route installed"
+                    ),
+                    Err(e) => tracing::warn!(
+                        interface = %config.name,
+                        error = %e,
+                        "tun policy route setup failed"
+                    ),
+                }
+            }
             Ok(Self {
                 fd: file,
                 mtu: config.mtu,
+                policy_route: config.policy_route,
             })
         }
 

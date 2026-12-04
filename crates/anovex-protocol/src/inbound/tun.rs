@@ -13,20 +13,27 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Inbound, InboundContext, InboundError};
 use crate::tun::{TunBridge, TunBridgeConfig};
-use anovex_platform::tun::{LinuxTunDevice, TunConfig};
+use anovex_platform::tun::{LinuxTunDevice, TunConfig, TunPolicyRoute};
 
 pub struct TunInbound {
     tag: String,
     name: String,
     mtu: usize,
+    policy_route: Option<TunPolicyRoute>,
 }
 
 impl TunInbound {
-    pub fn new(tag: impl Into<String>, name: String, mtu: usize) -> Self {
+    pub fn new(
+        tag: impl Into<String>,
+        name: String,
+        mtu: usize,
+        policy_route: Option<TunPolicyRoute>,
+    ) -> Self {
         Self {
             tag: tag.into(),
             name,
             mtu,
+            policy_route,
         }
     }
 }
@@ -49,6 +56,7 @@ impl Inbound for TunInbound {
         let device = LinuxTunDevice::open(&TunConfig {
             name: self.name.clone(),
             mtu: self.mtu,
+            policy_route: self.policy_route,
         })
         .map_err(|e| InboundError::Unsupported(format!("tun device `{}`: {}", self.name, e)))?;
 

@@ -2,6 +2,8 @@
 //! a single OS behaviour.
 
 pub mod dns_takeover;
+#[cfg(target_os = "linux")]
+pub mod netlink;
 pub mod process;
 pub mod transparent;
 pub mod tun;

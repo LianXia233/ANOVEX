@@ -490,7 +490,6 @@ impl Config {
                         ));
                     }
                     for (field, set) in [
-                        ("auto_route", o.auto_route),
                         ("strict_route", o.strict_route),
                         ("auto_redirect", o.auto_redirect),
                         ("endpoint_independent_nat", o.endpoint_independent_nat),
@@ -503,8 +502,8 @@ impl Config {
                         if set {
                             return Err(ConfigError::unsupported(
                                 format!("inbounds[{}].{field}", inbound.tag),
-                                "route/address programming for TUN is not implemented; \
-                                 configure the interface address and routes with the OS",
+                                "not implemented for TUN; the process programs the device address \
+                                 and the policy route itself (see `auto_route`)",
                             ));
                         }
                     }

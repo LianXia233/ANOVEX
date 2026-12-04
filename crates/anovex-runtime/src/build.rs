@@ -639,10 +639,21 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     .clone()
                     .unwrap_or_else(|| "anovex0".into());
                 let mtu = opts.mtu.unwrap_or(1500) as usize;
+                // The kernel drops routes bound to a deleted netdev, so the device programs its own
+                // policy route; an external script would have to re-run after every respawn.
+                let policy_route =
+                    opts.auto_route
+                        .unwrap_or(true)
+                        .then(|| anovex_platform::tun::TunPolicyRoute {
+                            fwmark: opts.route_mark.unwrap_or(0x163),
+                            table: opts.route_table.unwrap_or(105),
+                            priority: opts.route_rule_priority.unwrap_or(105),
+                        });
                 Arc::new(anovex_protocol::inbound::tun::TunInbound::new(
                     inbound.tag.clone(),
                     name,
                     mtu,
+                    policy_route,
                 ))
             }
             InboundKind::Redirect(opts) | InboundKind::Tproxy(opts) => {
