@@ -353,3 +353,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 推送前脱敏：沙箱无 gitleaks，采用等效人工文本模式扫描（API key/token/私钥/Authorization/ghp_/AKIA 等模式）覆盖全部待推送差异与新文件，无真实凭据；LICENSE 为 gnu.org 官方公开 GPL-3.0 文本。
 - 身份修正与长期化：首推发现 committer 字段为沙箱注入的 `trae-solo-agent [origin=mobile]`（Author 仍为用户），已 amend 重写为 LianXia233 并 force-with-lease 推送；规则固化进 AGENTS.md 硬约束与 DECISIONS.md D-0009——此后每次 commit 显式 `GIT_COMMITTER_NAME/EMAIL=LianXia233`。
 - 下一步：入站 shadowtls v3（镜像出站 v3 状态机）→ 入站 ssh（russh server）→ urltest through-tunnel → 接口/网络类型匹配数据源。
+
+### 2026-12-05 — DNS 引擎 / 网络诊断 / 手机端排版（aarch64 实机已部署）
+
+- 定位「DNS 查询无数据」根因：引擎默认未监听，dnsmasq 上游直连 WAN，内网查询从未进入内核。
+- 修复 DNS 报文压缩指针写出（RDATA 起始被重复计入导致 MX/NS/SRV 应答损坏）；审计改为按整条应答计数，MX/TXT 不再显示「无记录」，查询日志补上游地址。
+- 新增 `dns.auto_listen`（默认开，127.0.0.1:1053）、`/dns/config.listening`、`/status.dnsListen`；新增 `/dns/lan`（dnsmasq → 引擎，strict-order + 原上游兜底，备份/验证/回滚）。
+- 网络诊断：URL 先拆 host/port/path；IP 字面量跳过 DNS；204/Content-Length:0、缺少 close_notify 不再判失败；DNS 模式返回真实记录；目标按模式预填。
+- WebUI：DNS 日志窄屏块状布局、上游统计保留表格、动态卡片补挂图标、DNS 进阶压缩间距与自动增高文本域、手动查询工具栏两行布局。
+- 实机：备份 `/tmp/flclash_backup/20261205-074155`，watchdog 90s 未触发回滚；`/dns/lan` 已开启，内网解析/代理/本地域名均正常。
