@@ -28,6 +28,10 @@ pub struct QueryRecord {
     /// Answer summary (up to 4 IPs / record values) for observability endpoints.
     #[serde(default)]
     pub answers: Vec<String>,
+    /// Total answer records in the reply. `answers` only summarises address records, so a
+    /// healthy MX/TXT/NS answer would otherwise look like NODATA in the query log.
+    #[serde(default)]
+    pub answer_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -184,6 +188,7 @@ mod tests {
             failure,
             at_unix_ms: 123,
             answers: Vec::new(),
+            answer_count: 0,
         }
     }
 

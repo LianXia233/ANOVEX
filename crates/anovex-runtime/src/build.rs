@@ -162,6 +162,8 @@ pub fn recovery(
 pub struct Built {
     pub dns: Option<Arc<DnsEngine>>,
     pub dns_server: Option<Arc<DnsServer>>,
+    /// `host:port` the built-in DNS server listens on (`None` when auto-listen is off).
+    pub dns_listen: Option<String>,
     pub probe: Arc<ProbeEngine>,
     pub router: Arc<Router>,
     pub inbounds: Vec<Arc<dyn Inbound>>,
@@ -293,7 +295,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     )?;
     let _ = outbounds;
 
-    let (dns, dns_server) = build_dns(
+    let (dns, dns_server, dns_listen) = build_dns(
         &config.dns,
         rule_sets.clone(),
         counters.clone(),
@@ -697,6 +699,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     Ok(Built {
         dns,
         dns_server,
+        dns_listen,
         probe,
         router,
         inbounds,
@@ -731,7 +734,14 @@ fn sniff_config_for(kind: &InboundKind) -> Option<anovex_protocol::inbound::snif
     })
 }
 
-type DnsBuild = (Option<Arc<DnsEngine>>, Option<Arc<DnsServer>>);
+type DnsBuild = (
+    Option<Arc<DnsEngine>>,
+    Option<Arc<DnsServer>>,
+    Option<String>,
+);
+
+/// Loopback port used by `dns.auto_listen` when no explicit `listen_port` is configured.
+pub const DEFAULT_AUTO_LISTEN_PORT: u16 = 1053;
 
 #[derive(Debug)]
 struct SequentialFallbackExchange {
@@ -938,7 +948,7 @@ fn build_dns(
     geo: Arc<anovex_match::GeoDatabase>,
 ) -> Result<DnsBuild, BuildError> {
     if opts.servers.is_empty() && opts.rules.is_empty() {
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
     let timeout = opts
         .timeout
@@ -1062,13 +1072,22 @@ fn build_dns(
             .and_then(|o| o.interval.map(|d| d.get())),
     });
 
-    let dns_server = match opts.listen_port {
-        Some(port) => {
-            let listen = opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into());
+    // Effective listener: an explicit `listen_port` always wins; otherwise `auto_listen`
+    // (default on) keeps a loopback server so LAN resolvers can forward into the engine.
+    let listener = match (opts.listen_port, opts.auto_listen) {
+        (Some(port), _) => Some((opts.listen.clone(), port)),
+        (None, true) => Some((None, DEFAULT_AUTO_LISTEN_PORT)),
+        (None, false) => None,
+    };
+    let mut dns_listen = None;
+    let dns_server = match listener {
+        Some((configured_listen, port)) => {
+            let listen = configured_listen.unwrap_or_else(|| "127.0.0.1".into());
             let ip: std::net::IpAddr = listen
                 .parse()
                 .map_err(|_| BuildError::Config("dns.listen must be an IP address".into()))?;
             let addr = SocksAddr::new_ip(ip, port);
+            dns_listen = Some(ip.to_string() + ":" + &port.to_string());
             let config = DnsServerConfig {
                 listen: addr,
                 inbound_tag: "dns-in".into(),
@@ -1096,7 +1115,7 @@ fn build_dns(
         None => None,
     };
 
-    Ok((Some(engine), dns_server))
+    Ok((Some(engine), dns_server, dns_listen))
 }
 
 /// Reads a PEM either from a file path or from inline text (sing-box accepts both).

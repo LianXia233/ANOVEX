@@ -69,12 +69,19 @@ where
     let status = parse_status(&head)?;
     let body_started = Instant::now();
     let mut body_bytes = 0usize;
-    let mut eof = false;
-    while body_bytes < max_body.max(1) {
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| crate::ProbeError::Http(format!("read body: {e}")))?;
+    let mut eof = header_body_is_empty(&head, status);
+    while !eof && body_bytes < max_body.max(1) {
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            // rustls reports a missing TLS close_notify as an I/O error; servers such as
+            // generate_204 close the socket right after the response, which used to fail the
+            // whole HTTPS probe even though the exchange had completed.
+            Err(e) if is_benign_eof(&e) => {
+                eof = true;
+                break;
+            }
+            Err(e) => return Err(crate::ProbeError::Http(format!("read body: {e}"))),
+        };
         if n == 0 {
             eof = true;
             break;
@@ -155,12 +162,16 @@ where
     let status = parse_status(&head)?;
     let body_started = Instant::now();
     let mut body_bytes = 0usize;
-    let mut eof = false;
-    while body_bytes < max_body.max(1) {
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| crate::ProbeError::Http(format!("read body: {e}")))?;
+    let mut eof = header_body_is_empty(&head, status);
+    while !eof && body_bytes < max_body.max(1) {
+        let n = match stream.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) if is_benign_eof(&e) => {
+                eof = true;
+                break;
+            }
+            Err(e) => return Err(crate::ProbeError::Http(format!("read body: {e}"))),
+        };
         if n == 0 {
             eof = true;
             break;
@@ -196,4 +207,25 @@ fn parse_status(head: &[u8]) -> Result<u16, crate::ProbeError> {
         .next()
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| crate::ProbeError::Http(format!("invalid status line `{line}`")))
+}
+
+/// A response that carries no body: 1xx/204/304, or an explicit `Content-Length: 0`.
+fn header_body_is_empty(head: &[u8], status: u16) -> bool {
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(head);
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") && value.trim() == "0" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// EOF-ish I/O errors that mean "the peer finished", not "the connection failed".
+fn is_benign_eof(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof || error.to_string().contains("close_notify")
 }

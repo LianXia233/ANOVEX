@@ -6,6 +6,7 @@
 //! reported honestly rather than faked with success responses.
 
 pub mod capabilities;
+pub mod lan_dns;
 pub mod logbuf;
 pub mod profiles;
 pub mod system;
@@ -153,6 +154,8 @@ pub struct ClashState {
     pub connections: Arc<ConnectionTracker>,
     pub router: Arc<Router>,
     pub dns: Option<Arc<DnsEngine>>,
+    /// `host:port` of the built-in DNS server (`None` when it is not listening).
+    pub dns_listen: Option<String>,
     /// Rotatable shared secret. `.check()` keeps the API open when the secret is empty.
     pub auth: Arc<system::AuthManager>,
     /// Mutable system-management state (ACL, profiles, mixin, config snapshot).
@@ -592,7 +595,23 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         }
     }
 
-    let listen_port = dns.get("listen_port").and_then(|v| v.as_u64());
+    // Effective listener: the runtime records where the built-in server actually bound.
+    // `listen_port` in the file may be absent (auto-listen) while the server is up, and a
+    // configured port says nothing about whether the bind succeeded — report the truth.
+    let configured_port = dns.get("listen_port").and_then(|v| v.as_u64());
+    let configured_listen = dns.get("listen").and_then(|v| v.as_str());
+    let (listen_host, listen_port, listening) = match state
+        .dns_listen
+        .as_deref()
+        .and_then(|addr| addr.rsplit_once(':'))
+    {
+        Some((host, port)) => (host.to_string(), port.parse::<u64>().ok(), true),
+        None => (
+            configured_listen.unwrap_or("").to_string(),
+            configured_port,
+            false,
+        ),
+    };
     let fakeip_range = servers
         .iter()
         .find(|s| s.get("type").and_then(|v| v.as_str()) == Some("fakeip"))
@@ -622,8 +641,10 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         "ipv6": !disable_ipv6,
         "fallback-filter": {"geoip": false, "geoip-code": "", "ipcidr": [], "domain": []},
         "nameserver-policy": Value::Object(policy_map),
-        "listen": dns.get("listen").cloned().unwrap_or(json!("")),
+        "listen": listen_host,
         "listen_port": listen_port,
+        "listening": listening,
+        "auto_listen": dns.get("auto_listen").and_then(|v| v.as_bool()).unwrap_or(true),
     })
 }
 
@@ -867,6 +888,7 @@ fn status_snapshot(state: &ClashState) -> Value {
         },
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
+        "dnsListen": state.dns_listen.clone().unwrap_or_default(),
         "httpPort": state.http_port,
         "outboundIp": outbound_ip,
         "outboundIp6": outbound_ip6,
@@ -1204,6 +1226,7 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "quic": quic_mode(state),
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
+        "dnsListen": state.dns_listen.clone().unwrap_or_default(),
         "httpPort": state.http_port,
         "logLevel": log_level(state),
         "allowLan": allow_lan(state),
@@ -1275,6 +1298,35 @@ async fn dns_flush(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Resp
     Json(json!({"purged": dns.purge_cache()})).into_response()
 }
 
+async fn dns_lan(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    Json(lan_dns::status(s.dns_listen.as_deref()).await).into_response()
+}
+
+async fn dns_lan_set(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let enable = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    match lan_dns::apply(s.dns_listen.as_deref(), enable).await {
+        Ok(state) => Json(state).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error, "supported": lan_dns::status(s.dns_listen.as_deref()).await})),
+        )
+            .into_response(),
+    }
+}
+
 async fn dns_queries(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
@@ -1283,6 +1335,24 @@ async fn dns_queries(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
         return unsupported("dns queries (no DNS engine configured)");
     };
     let recent = dns.audit_recent(100);
+    // The audit ring only knows the upstream *tag*; the query log wants the address too, so
+    // resolve tags against the live config once per request.
+    let cfg = config_json(&s);
+    let mut upstream_addr: HashMap<String, String> = HashMap::new();
+    if let Some(servers) = cfg
+        .get("dns")
+        .and_then(|d| d.get("servers"))
+        .and_then(|v| v.as_array())
+    {
+        for server in servers {
+            if let (Some(tag), Some(address)) = (
+                server.get("tag").and_then(|v| v.as_str()),
+                server.get("address").and_then(|v| v.as_str()),
+            ) {
+                upstream_addr.insert(tag.to_string(), address.to_string());
+            }
+        }
+    }
     // Shape matches the WebUI query-log view: time/domain/qtype/origin(=upstream tag)/
     // result/source/elapsed/cached. Client IPs are intentionally not exposed.
     let queries: Vec<serde_json::Value> = recent
@@ -1291,10 +1361,13 @@ async fn dns_queries(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
             let result = if rec.failure {
                 "查询失败".to_string()
             } else if rec.answers.is_empty() {
-                match rec.rcode {
-                    0 => "无记录".to_string(),
-                    3 => "NXDOMAIN".to_string(),
-                    other => format!("rcode {other}"),
+                match (rec.rcode, rec.answer_count) {
+                    // Non-address answers (MX/TXT/NS/SRV…) have no IP summary, but the reply
+                    // is not empty — say so instead of reporting NODATA.
+                    (0, n) if n > 0 => format!("{n} 条记录"),
+                    (0, _) => "无记录".to_string(),
+                    (3, _) => "NXDOMAIN".to_string(),
+                    (other, _) => format!("rcode {other}"),
                 }
             } else {
                 rec.answers.join(", ")
@@ -1305,7 +1378,7 @@ async fn dns_queries(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Re
                 "qtype": qtype_label(rec.qtype),
                 "origin": rec.upstream,
                 "result": result,
-                "source": "",
+                "source": upstream_addr.get(&rec.upstream).cloned().unwrap_or_default(),
                 "elapsed": rec.latency_ms,
                 "cached": rec.cache_hit,
                 "stale": rec.stale,
@@ -1491,6 +1564,7 @@ pub fn router(state: Arc<ClashState>) -> AxumRouter {
         .route("/dns/config", get(dns_config))
         .route("/dns/resolve", get(dns_resolve))
         .route("/dns/flush", post(dns_flush))
+        .route("/dns/lan", get(dns_lan).post(dns_lan_set))
         .route("/dns/queries", get(dns_queries))
         .route("/dns/upstreams", get(dns_upstreams))
         .route("/ws", get(ws::websocket))

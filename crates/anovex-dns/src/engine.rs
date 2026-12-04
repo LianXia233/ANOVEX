@@ -277,6 +277,7 @@ impl DnsEngine {
                             .take(4)
                             .map(|ip| ip.to_string())
                             .collect(),
+                        answer_count: cached.answers.len(),
                     });
                     self.record_reverse(&question.name.to_string(), &cached);
                     return Ok(cached);
@@ -322,6 +323,10 @@ impl DnsEngine {
                         .map(|ip| ip.to_string())
                         .collect()
                 })
+                .unwrap_or_default(),
+            answer_count: outcome
+                .as_ref()
+                .map(|r| r.answers.len())
                 .unwrap_or_default(),
         });
         if let Ok(response) = &outcome {

@@ -444,7 +444,13 @@ impl CompressionMap {
         }
     }
 
-    pub fn encode_name(&mut self, name: &Name, out: &mut Vec<u8>, base_offset: usize) {
+    /// Appends `name` to `out`, reusing any suffix already emitted in the same buffer.
+    ///
+    /// `out` is always the whole message being built, so a suffix's absolute offset is simply
+    /// the length of `out` at that moment. (The old `base_offset + out.len()` arithmetic
+    /// double-counted the RDATA start and produced pointers into the middle of the packet;
+    /// MX answers from the built-in server then failed to parse with a pointer loop.)
+    pub fn encode_name(&mut self, name: &Name, out: &mut Vec<u8>, _base_offset: usize) {
         let labels = name.labels();
         if labels.is_empty() {
             out.push(0);
@@ -459,7 +465,7 @@ impl CompressionMap {
                     return;
                 }
             }
-            let current = base_offset + out.len();
+            let current = out.len();
             if current < 0x4000 {
                 self.suffixes.entry(suffix).or_insert(current as u16);
             }
@@ -586,5 +592,44 @@ mod tests {
     #[test]
     fn rejects_short_messages() {
         assert!(Message::parse(&[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn mx_rdata_roundtrip_keeps_compression_valid() {
+        let mut m = Message::new_query(0x2222, Name::parse("gmail.com").unwrap(), RecordType::Mx);
+        m.header.set_response(true);
+        m.answers.push(crate::message::Record {
+            name: Name::parse("gmail.com").unwrap(),
+            rtype: RecordType::Mx,
+            class: 1,
+            ttl: 60,
+            rdata: RData::Mx {
+                preference: 5,
+                exchange: Name::parse("gmail-smtp-in.l.google.com").unwrap(),
+            },
+        });
+        m.answers.push(crate::message::Record {
+            name: Name::parse("gmail.com").unwrap(),
+            rtype: RecordType::Mx,
+            class: 1,
+            ttl: 60,
+            rdata: RData::Mx {
+                preference: 10,
+                exchange: Name::parse("alt1.gmail-smtp-in.l.google.com").unwrap(),
+            },
+        });
+        let bytes = m.to_bytes();
+        let parsed = Message::parse(&bytes).expect("roundtrip parses");
+        assert_eq!(parsed.answers.len(), 2);
+        match &parsed.answers[1].rdata {
+            RData::Mx {
+                preference,
+                exchange,
+            } => {
+                assert_eq!(*preference, 10);
+                assert_eq!(exchange.to_string(), "alt1.gmail-smtp-in.l.google.com");
+            }
+            other => panic!("unexpected rdata {other:?}"),
+        }
     }
 }

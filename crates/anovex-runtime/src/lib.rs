@@ -244,6 +244,7 @@ impl Runtime {
                     connections: built.connections.clone(),
                     router: built.router.clone(),
                     dns: built.dns.clone(),
+                    dns_listen: built.dns_listen.clone(),
                     auth: Arc::new(anovex_api::clash::system::AuthManager::new(
                         clash_opts.secret.clone().unwrap_or_default(),
                     )),

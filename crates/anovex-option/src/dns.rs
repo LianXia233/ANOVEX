@@ -74,6 +74,13 @@ pub struct DnsOptions {
     #[serde(default)]
     pub independent_cache: bool,
 
+    /// Bind the built-in DNS server on `127.0.0.1:1053` when `listen_port` is not set.
+    ///
+    /// Without a server the engine only resolves what the core itself asks for, so LAN
+    /// clients (dnsmasq → upstream) never reach it and the query log stays empty. Auto-listen
+    /// keeps a loopback listener available out of the box; `listen_port`/`listen` still win.
+    #[serde(default = "default_true_dns")]
+    pub auto_listen: bool,
     /// Optional built-in DNS server. When `listen_port` is set the engine binds UDP/TCP.
     #[serde(default)]
     pub listen: Option<String>,

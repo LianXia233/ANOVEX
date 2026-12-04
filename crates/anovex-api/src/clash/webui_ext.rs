@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command as TokioCommand;
 
+use anovex_dns::message::Message as DnsMessage;
+use anovex_dns::name::Name as DnsName;
+use anovex_dns::record::{RData, RecordType};
 use anovex_dns::tls_client::{client_config, server_name, TlsClientOptions};
 use anovex_probe::{ProbeRequest, Target};
 use anovex_route::OutboundTarget;
@@ -2004,10 +2007,223 @@ struct ProbeDirectBody {
     mode: String,
     #[serde(default, rename = "timeoutMs")]
     timeout_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, rename = "dnsServer")]
     dns_server: Option<String>,
     #[serde(default)]
     qtype: Option<String>,
+}
+
+/// Split a `host[:port]` DNS endpoint. Bare hosts (and IPv6 literals without a port) keep
+/// the classic 53 default so `1.1.1.1` and `127.0.0.1:1053` both work.
+fn parse_dns_endpoint(raw: &str) -> Result<(String, u16), String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("DNS server is empty".into());
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("bad DNS server `{raw}`"))?;
+        let port = tail
+            .strip_prefix(':')
+            .map(|p| p.parse::<u16>().map_err(|_| format!("bad port in `{raw}`")))
+            .transpose()?
+            .unwrap_or(53);
+        return Ok((host.to_string(), port));
+    }
+    match raw.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.contains(':') => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("bad port in `{raw}`"))?;
+            Ok((host.to_string(), port))
+        }
+        _ => Ok((raw.to_string(), 53)),
+    }
+}
+
+fn render_record(record: &anovex_dns::message::Record) -> Option<String> {
+    Some(match &record.rdata {
+        RData::A(ip) => format!("A {ip}"),
+        RData::Aaaa(ip) => format!("AAAA {ip}"),
+        RData::Cname(name) => format!("CNAME {name}"),
+        RData::Ns(name) => format!("NS {name}"),
+        RData::Ptr(name) => format!("PTR {name}"),
+        RData::Mx {
+            preference,
+            exchange,
+        } => format!("MX {preference} {exchange}"),
+        RData::Txt(chunks) => format!("TXT \"{}\"", chunks.join(" ")),
+        RData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => format!("SRV {priority} {weight} {port} {target}"),
+        RData::Soa { mname, .. } => format!("SOA {mname}"),
+        _ => return None,
+    })
+}
+
+/// One-shot DNS probe against an arbitrary resolver. UDP first, TCP retry on truncation —
+/// this is what the WebUI "网络诊断 → DNS" mode reports (server, rcode and real records).
+pub(crate) async fn dns_probe_once(
+    server: &str,
+    domain: &str,
+    qtype: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let name = DnsName::parse(domain).map_err(|e| format!("bad domain `{domain}`: {e}"))?;
+    let qtype_parsed = RecordType::parse(qtype).map_err(|e| format!("bad qtype: {e}"))?;
+    let (host, port) = parse_dns_endpoint(server)?;
+    let addr = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("resolve `{host}:{port}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("`{host}:{port}` has no address"))?;
+
+    let id = (rand::random::<u16>()) | 1;
+    let query = DnsMessage::new_query(id, name.clone(), qtype_parsed).to_bytes();
+
+    let started = Instant::now();
+    let mut transport = "udp";
+    let mut truncated = false;
+    let buf = {
+        let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+            .await
+            .map_err(|e| format!("bind UDP: {e}"))?;
+        sock.connect(addr)
+            .await
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        sock.send(&query)
+            .await
+            .map_err(|e| format!("send to {addr}: {e}"))?;
+        let mut buf = vec![0u8; 4096];
+        match tokio::time::timeout(timeout, sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                buf.truncate(n);
+                buf
+            }
+            Ok(Err(e)) => return Err(format!("recv from {addr}: {e}")),
+            Err(_) => return Err(format!("timeout after {} ms", timeout.as_millis())),
+        }
+    };
+    let mut reply = DnsMessage::parse(&buf).map_err(|e| format!("parse reply: {e}"))?;
+    if reply.truncated() {
+        truncated = true;
+        transport = "tcp";
+        let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| "TCP retry connect timeout".to_string())?
+            .map_err(|e| format!("TCP retry connect {addr}: {e}"))?;
+        let mut framed = Vec::with_capacity(query.len() + 2);
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&query);
+        stream
+            .write_all(&framed)
+            .await
+            .map_err(|e| format!("TCP retry send: {e}"))?;
+        let mut len = [0u8; 2];
+        stream
+            .read_exact(&mut len)
+            .await
+            .map_err(|e| format!("TCP retry length: {e}"))?;
+        let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
+        stream
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("TCP retry body: {e}"))?;
+        reply = DnsMessage::parse(&body).map_err(|e| format!("parse TCP reply: {e}"))?;
+    }
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+    let records: Vec<String> = reply.answers.iter().filter_map(render_record).collect();
+    let rcode = reply.response_code().code();
+    Ok(json!({
+        "records": records,
+        "rcode": rcode,
+        "truncated": truncated,
+        "transport": transport,
+        "server": format!("{addr}"),
+        "elapsedMs": (elapsed * 10.0).round() / 10.0,
+    }))
+}
+
+/// A user-typed probe target, split into what the probe engine actually needs.
+struct ProbeTargetParts {
+    host: String,
+    port: Option<u16>,
+    path: String,
+}
+
+/// Splits `https://host:port/path`, `host:port`, `[::1]:443` and bare `1.1.1.1` /
+/// `example.com` into host, port and HTTP path. Mode only supplies the default port.
+fn parse_probe_target(raw: &str, mode: &str) -> Result<ProbeTargetParts, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("请输入探测目标".into());
+    }
+    if raw.chars().any(|c| c.is_whitespace()) {
+        return Err(format!("目标 `{raw}` 含有空格"));
+    }
+
+    let default_port = match mode {
+        "https" | "tls" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+
+    let mut rest = raw;
+    if let Some((scheme, tail)) = raw.split_once("://") {
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https" | "tcp" | "tls") {
+            return Err(format!("不支持的协议 `{scheme}://`"));
+        }
+        rest = tail;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.is_empty() {
+        return Err(format!("目标 `{raw}` 缺少主机名"));
+    }
+    let (host, explicit_port) = split_authority(authority)?;
+    if host.is_empty() {
+        return Err(format!("目标 `{raw}` 缺少主机名"));
+    }
+    Ok(ProbeTargetParts {
+        host,
+        port: explicit_port.or(default_port),
+        path: if path.is_empty() {
+            "/".into()
+        } else {
+            path.to_string()
+        },
+    })
+}
+
+/// `host`, `host:port` or `[v6]:port` → (host without brackets, optional port).
+fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("IPv6 地址 `{authority}` 缺少 `]`"))?;
+        let port = tail
+            .strip_prefix(':')
+            .map(|p| p.parse::<u16>().map_err(|_| format!("端口 `{p}` 无效")))
+            .transpose()?;
+        return Ok((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !port.is_empty() => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| format!("端口 `{port}` 无效"))?;
+            Ok((host.to_string(), Some(port)))
+        }
+        _ => Ok((authority.to_string(), None)),
+    }
 }
 
 async fn probe_direct(
@@ -2018,9 +2234,73 @@ async fn probe_direct(
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    let target = Target::host(body.target.clone());
-    let _ = (&body.dns_server, &body.qtype);
-    let mut request = ProbeRequest::new(target);
+    if body.mode == "dns" {
+        let server = body
+            .dns_server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| s.dns_listen.clone())
+            .unwrap_or_else(|| "127.0.0.1:53".to_string());
+        let qtype = body
+            .qtype
+            .as_deref()
+            .map(|q| q.trim().to_ascii_uppercase())
+            .filter(|q| !q.is_empty())
+            .unwrap_or_else(|| "A".to_string());
+        let timeout = Duration::from_millis(body.timeout_ms.unwrap_or(5000));
+        return match dns_probe_once(&server, &body.target, &qtype, timeout).await {
+            Ok(reply) => {
+                let dns_ms = reply
+                    .get("elapsedMs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                // `resolvedIp` stays an address (the first A/AAAA answer), not a rendered
+                // record line: the WebUI prints it as "解析结果 <ip>".
+                let first = reply
+                    .get("records")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| {
+                        a.iter().filter_map(|v| v.as_str()).find_map(|line| {
+                            line.strip_prefix("A ")
+                                .or_else(|| line.strip_prefix("AAAA "))
+                                .map(str::to_string)
+                        })
+                    });
+                Json(json!({
+                    "error": null,
+                    "mode": "dns",
+                    "target": body.target,
+                    "dnsServer": server,
+                    "qtype": qtype,
+                    "rcode": reply.get("rcode").cloned().unwrap_or(Value::Null),
+                    "dnsMs": dns_ms,
+                    "totalMs": dns_ms,
+                    "resolvedIp": first,
+                    "nativeResult": reply,
+                }))
+                .into_response()
+            }
+            Err(message) => Json(json!({
+                "error": {"code": "DNS_PROBE_FAILED", "message": message},
+                "mode": "dns",
+                "target": body.target,
+                "dnsServer": server,
+                "qtype": qtype,
+            }))
+            .into_response(),
+        };
+    }
+    // The WebUI accepts a URL, host:port or bare IP for every mode. Handing
+    // "https://host/path" straight to the resolver made the DNS check fail with
+    // "name contains characters outside the DNS printable set" — i.e. the whole
+    // diagnostics panel looked broken. Split the input first.
+    let parsed = match parse_probe_target(&body.target, &body.mode) {
+        Ok(parsed) => parsed,
+        Err(message) => return bad(message),
+    };
+    let mut request = ProbeRequest::new(Target::host(parsed.host.clone()));
     match body.mode.as_str() {
         "https" => request = request.https(),
         "http" => request = request.http(),
@@ -2036,6 +2316,16 @@ async fn probe_direct(
             request.checks = vec![anovex_probe::Check::Dns];
         }
         other => return bad(format!("未知探测模式 `{other}`")),
+    }
+    if let Some(port) = parsed.port {
+        request.port = Some(port);
+    }
+    if request.has(anovex_probe::Check::Http) && parsed.path != "/" {
+        request.http_path = Some(parsed.path.clone());
+    }
+    // SNI must be the host name, never "host:port" or a URL.
+    if request.has(anovex_probe::Check::Tls) && parsed.host.parse::<std::net::IpAddr>().is_err() {
+        request.sni = Some(parsed.host.clone());
     }
     request.timeout = Some(Duration::from_millis(body.timeout_ms.unwrap_or(5000)));
     request.insecure = true;
@@ -3161,4 +3451,47 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
         .route("/backup/upload", post(backup_upload))
         .route("/backup/download/{name}", get(backup_download))
         .route("/backup/{name}", axum::routing::delete(backup_delete))
+}
+
+#[cfg(test)]
+mod probe_target_tests {
+    use super::parse_probe_target;
+
+    #[test]
+    fn splits_url_into_host_without_scheme() {
+        let parts = parse_probe_target("https://www.gstatic.com/generate_204", "https").unwrap();
+        assert_eq!(parts.host, "www.gstatic.com");
+        assert_eq!(parts.port, Some(443));
+        assert_eq!(parts.path, "/generate_204");
+    }
+
+    #[test]
+    fn keeps_explicit_port_and_path() {
+        let parts = parse_probe_target("http://example.com:8080/health?x=1", "http").unwrap();
+        assert_eq!(parts.host, "example.com");
+        assert_eq!(parts.port, Some(8080));
+        assert_eq!(parts.path, "/health?x=1");
+    }
+
+    #[test]
+    fn handles_bare_host_port_and_ipv6() {
+        assert_eq!(
+            parse_probe_target("1.1.1.1", "tcp").unwrap().host,
+            "1.1.1.1"
+        );
+        let parts = parse_probe_target("example.com:8443", "tls").unwrap();
+        assert_eq!(
+            (parts.host.as_str(), parts.port),
+            ("example.com", Some(8443))
+        );
+        let parts = parse_probe_target("[2606:4700::1111]:443", "tcp").unwrap();
+        assert_eq!(parts.host, "2606:4700::1111");
+        assert_eq!(parts.port, Some(443));
+    }
+
+    #[test]
+    fn rejects_spaces_and_empty_targets() {
+        assert!(parse_probe_target("", "https").is_err());
+        assert!(parse_probe_target("https://exa mple.com", "https").is_err());
+    }
 }

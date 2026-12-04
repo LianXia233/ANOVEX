@@ -452,6 +452,11 @@ async fn resolve(
         Target::Ip(ip) => Ok((vec![*ip], None)),
         Target::Socket(addr) => Ok((vec![addr.ip()], None)),
         Target::Host(host) => {
+            // A literal address is already resolved; asking the engine for "1.1.1.1" returns
+            // NXDOMAIN and made every IP-literal TCP/ICMP probe look broken.
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Ok((vec![ip], None));
+            }
             if let Some(dns) = engine.dns_engine() {
                 let started = Instant::now();
                 let meta = DnsQueryMeta {
