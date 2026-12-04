@@ -57,7 +57,9 @@ aes = "0.8"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 blake2 = "0.11"
-blake3 = "1"
+# `pure` keeps the hashing portable: the C/NEON path needs an aarch64 cross C toolchain
+# just to build the router binary, which not every build host has.
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 ctr = "0.9"
 subtle = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12", "logging"] }
