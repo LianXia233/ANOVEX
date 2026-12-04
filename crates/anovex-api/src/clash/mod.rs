@@ -248,6 +248,20 @@ fn proxy_groups(state: &ClashState) -> Value {
     let global_now = state.global_selected.read().clone();
     let latencies = state.latency.read().clone();
     let proto_map = outbound_proto_map(state);
+    let mut node_groups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut node_manual: HashMap<String, bool> = HashMap::new();
+    for tag in state.router.tags() {
+        if let Some(outbound) = state.router.outbound(&tag) {
+            if let Some(info) = outbound.group_info() {
+                for m in &info.members {
+                    node_groups.entry(m.clone()).or_default().push(tag.clone());
+                    if info.selectable {
+                        node_manual.insert(m.clone(), true);
+                    }
+                }
+            }
+        }
+    }
     for tag in state.router.tags() {
         let Some(outbound) = state.router.outbound(&tag) else {
             continue;
@@ -282,7 +296,7 @@ fn proxy_groups(state: &ClashState) -> Value {
             // The protocol is the real config `type` (trojan / hysteria2 / ...).
             // `type` keeps the coarse kind for API compatibility; `protocol`
             // carries the value the WebUI displays on the node card.
-            let protocol = protocols.get(&tag).map(String::as_str).unwrap_or(kind);
+            let protocol = proto_map.get(&tag).map(String::as_str).unwrap_or(kind);
             nodes.push(json!({
                 "name": tag,
                 "type": kind,
@@ -1149,19 +1163,12 @@ async fn rules(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response
 
 pub(crate) fn ui_config(state: &ClashState) -> Value {
     let mode = state.mode.read().clone();
-    // Every field below is derived from the real config / applied transparent mode; no
-    // hardcoded "proxy"/"true"/empty placeholders that misrepresent the running core.
-    let ipv6 = cfg_has_ipv6(&config_json(state));
-    let dns = ui_dns(state);
-    let dns_mode = dns
-        .get("enhanced-mode")
-        .cloned()
-        .unwrap_or(json!("redir-host"));
+    let ipv6 = ipv6_enabled(state);
     json!({
         "mode": mode,
         "proxyMode": state.transparent_mode.read().clone(),
-        "ipv6Mode": if ipv6 { "proxy" } else { "off" },
-        "quic": "proxy",
+        "ipv6Mode": ipv6_mode(state),
+        "quic": quic_mode(state),
         "mixedPort": state.mixed_port,
         "socksPort": state.socks_port,
         "httpPort": state.http_port,
@@ -1169,7 +1176,7 @@ pub(crate) fn ui_config(state: &ClashState) -> Value {
         "allowLan": allow_lan(state),
         "allowInsecure": allow_insecure(state),
         "ipv6": ipv6,
-        "tun": state.transparent_mode.read().as_str() == "tun",
+        "tun": has_tun(state) || state.transparent_mode.read().as_str() == "tun",
         "tunStack": tun_stack(state),
         "firewallBackend": firewall_backend(),
         "coreType": "anovex",
@@ -1422,6 +1429,7 @@ async fn hello() -> Response {
 pub fn router(state: Arc<ClashState>) -> AxumRouter {
     if tokio::runtime::Handle::try_current().is_ok() {
         webui_ext::spawn_profile_scheduler(Arc::clone(&state));
+        webui_ext::spawn_restore_transparent_mode(&state);
     }
     AxumRouter::new()
         .route("/", get(hello))

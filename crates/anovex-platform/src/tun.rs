@@ -92,6 +92,66 @@ impl Default for TunConfig {
 mod linux {
     use super::*;
 
+    /// Natively configure interface MTU, 10.99.0.1/30 IPv4 address, and IFF_UP via ioctl
+    /// so the TUN device is immediately usable without calling external `ip` commands.
+    fn configure_interface(name: &str, mtu: usize) {
+        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if sock < 0 {
+            return;
+        }
+        let mut req_name = [0 as libc::c_char; libc::IFNAMSIZ];
+        for (i, b) in name.bytes().take(libc::IFNAMSIZ - 1).enumerate() {
+            req_name[i] = b as libc::c_char;
+        }
+
+        // 1. Set MTU (SIOCSIFMTU = 0x8922)
+        unsafe {
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            ifr.ifr_name = req_name;
+            ifr.ifr_ifru.ifru_mtu = mtu as libc::c_int;
+            let _ = libc::ioctl(sock, libc::SIOCSIFMTU as libc::Ioctl, &ifr);
+        }
+
+        // 2. Set IPv4 address 10.99.0.1 (SIOCSIFADDR = 0x8916)
+        unsafe {
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            ifr.ifr_name = req_name;
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_addr.s_addr = u32::from_ne_bytes([10, 99, 0, 1]);
+            std::ptr::write(
+                &mut ifr.ifr_ifru.ifru_addr as *mut libc::sockaddr as *mut libc::sockaddr_in,
+                sa,
+            );
+            let _ = libc::ioctl(sock, libc::SIOCSIFADDR as libc::Ioctl, &ifr);
+        }
+
+        // 3. Set IPv4 netmask 255.255.255.252 (/30) (SIOCSIFNETMASK = 0x891c)
+        unsafe {
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            ifr.ifr_name = req_name;
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_addr.s_addr = u32::from_ne_bytes([255, 255, 255, 252]);
+            std::ptr::write(
+                &mut ifr.ifr_ifru.ifru_netmask as *mut libc::sockaddr as *mut libc::sockaddr_in,
+                sa,
+            );
+            let _ = libc::ioctl(sock, libc::SIOCSIFNETMASK as libc::Ioctl, &ifr);
+        }
+
+        // 4. Bring interface UP + RUNNING (SIOCGIFFLAGS / SIOCSIFFLAGS)
+        unsafe {
+            let mut ifr: libc::ifreq = std::mem::zeroed();
+            ifr.ifr_name = req_name;
+            if libc::ioctl(sock, libc::SIOCGIFFLAGS as libc::Ioctl, &mut ifr) == 0 {
+                ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+                let _ = libc::ioctl(sock, libc::SIOCSIFFLAGS as libc::Ioctl, &ifr);
+            }
+            libc::close(sock);
+        }
+    }
+
     /// A real Linux TUN device. Only constructible when the host grants `CAP_NET_ADMIN`.
     pub struct LinuxTunDevice {
         fd: std::fs::File,
@@ -120,6 +180,7 @@ mod linux {
             if rc < 0 {
                 return Err(TunError::Ioctl(io::Error::last_os_error()));
             }
+            configure_interface(&config.name, config.mtu);
             Ok(Self {
                 fd: file,
                 mtu: config.mtu,

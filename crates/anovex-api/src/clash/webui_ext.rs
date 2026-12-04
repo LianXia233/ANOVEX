@@ -598,19 +598,20 @@ async fn apply_transparent_hook(s: &ClashState, mode: &str) -> Result<(), String
     let hook = s.transparent_hook.as_ref().ok_or_else(|| {
         "未配置 experimental.clash_api.transparent_hook，无法切换透明代理模式".to_string()
     })?;
-    if hook.is_empty() {
+    if hook.as_os_str().is_empty() {
         return Err("transparent_hook 为空".to_string());
     }
     let output = TokioCommand::new(hook)
         .arg(mode)
         .output()
         .await
-        .map_err(|e| format!("执行透明代理钩子 `{hook}` 失败: {e}"))?;
+        .map_err(|e| format!("执行透明代理钩子 `{}` 失败: {e}", hook.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(format!(
-            "透明代理钩子 `{hook} {mode}` 返回 {}: {} {}",
+            "透明代理钩子 `{} {mode}` 返回 {}: {} {}",
+            hook.display(),
             output.status,
             stdout.trim(),
             stderr.trim()
@@ -618,6 +619,60 @@ async fn apply_transparent_hook(s: &ClashState, mode: &str) -> Result<(), String
     }
     *s.transparent_mode.write() = mode.to_string();
     Ok(())
+}
+
+fn transparent_mode_path(state: &ClashState) -> PathBuf {
+    if let Some(path) = state.config_path.as_deref() {
+        if let Some(parent) = path.parent() {
+            return parent.join("transparent_mode");
+        }
+    }
+    PathBuf::from("/etc/anovex/transparent_mode")
+}
+
+pub(crate) fn save_transparent_mode(state: &ClashState, mode: &str) {
+    let path = transparent_mode_path(state);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, mode);
+}
+
+pub(crate) fn load_transparent_mode(state: &ClashState) -> Option<String> {
+    let text = std::fs::read_to_string(transparent_mode_path(state)).ok()?;
+    let mode = text.trim().to_string();
+    if matches!(
+        mode.as_str(),
+        "off" | "redirect" | "tproxy" | "both" | "tun"
+    ) {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn spawn_restore_transparent_mode(state: &Arc<ClashState>) {
+    let Some(hook) = effective_hook(state) else {
+        return;
+    };
+    let desired = load_transparent_mode(state).unwrap_or_else(|| {
+        if super::has_tun(state) {
+            "tun".to_string()
+        } else {
+            "off".to_string()
+        }
+    });
+    if desired == "off" {
+        return;
+    }
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        // Wait briefly for TUN inbound (if configured) to open anovex0.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if run_hook(&hook, &desired).await.is_ok() {
+            *st.transparent_mode.write() = desired;
+        }
+    });
 }
 
 async fn proxy_mode(
@@ -637,6 +692,7 @@ async fn proxy_mode(
                 }
             }
             *s.transparent_mode.write() = "off".to_string();
+            save_transparent_mode(&s, "off");
             Json(json!({"ok": true, "mode": "off", "applied": true})).into_response()
         }
         mode @ ("redirect" | "tproxy" | "both" | "tun") => {
@@ -656,6 +712,7 @@ async fn proxy_mode(
                 return bad(e);
             }
             *s.transparent_mode.write() = mode.to_string();
+            save_transparent_mode(&s, mode);
             Json(json!({"ok": true, "mode": mode, "applied": true})).into_response()
         }
         other => bad(format!("未知透明代理模式 `{other}`")),
@@ -690,7 +747,11 @@ async fn proxy_action(
             let mode = {
                 let saved = s.transparent_mode.read().clone();
                 if saved == "off" {
-                    "redirect".to_string()
+                    if super::has_tun(&s) {
+                        "tun".to_string()
+                    } else {
+                        "redirect".to_string()
+                    }
                 } else {
                     saved
                 }
@@ -699,6 +760,7 @@ async fn proxy_action(
                 return bad(e);
             }
             *s.transparent_mode.write() = mode.clone();
+            save_transparent_mode(&s, &mode);
             Json(json!({"ok": true, "enabled": true, "mode": mode})).into_response()
         }
         "stop" => {
@@ -706,13 +768,18 @@ async fn proxy_action(
                 return bad(e);
             }
             *s.transparent_mode.write() = "off".to_string();
+            save_transparent_mode(&s, "off");
             Json(json!({"ok": true, "enabled": false, "mode": "off"})).into_response()
         }
         "restart" => {
             let mode = {
                 let saved = s.transparent_mode.read().clone();
                 if saved == "off" {
-                    "redirect".to_string()
+                    if super::has_tun(&s) {
+                        "tun".to_string()
+                    } else {
+                        "redirect".to_string()
+                    }
                 } else {
                     saved
                 }
@@ -722,6 +789,7 @@ async fn proxy_action(
                 return bad(e);
             }
             *s.transparent_mode.write() = mode.clone();
+            save_transparent_mode(&s, &mode);
             Json(json!({"ok": true, "enabled": true, "mode": mode})).into_response()
         }
         other => bad(format!("未知操作 `{other}`")),
@@ -955,40 +1023,6 @@ async fn acl_put(
 // ---------------------------------------------------------------------------
 // Core / system info
 // ---------------------------------------------------------------------------
-
-async fn core_capabilities(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
-    if !s.authorized_rest(&headers) {
-        return deny();
-    }
-    Json(json!({
-        "core": "anovex",
-        "version": VERSION,
-        "features": {
-            "tun": true,
-            "tproxy": true,
-            "redirect": true,
-            "transparentHook": effective_hook(&s).is_some(),
-            "dnsEngine": s.dns.is_some(),
-            "fakeip": true,
-            "probe": true,
-            "warp": true,
-            "profiles": true,
-            "backup": true,
-            "mixin": true,
-            "acl": false,
-            "coreSwitch": false,
-            "coreUpdate": false,
-            "systemProxy": false,
-        },
-        "protocols": [
-            "direct", "block", "socks5", "http", "mixed", "shadowsocks", "ss-2022",
-            "trojan", "vless", "vmess", "hysteria2", "tuic", "naive", "anytls",
-            "wireguard", "warp", "shadowtls", "ssh", "tor"
-        ],
-        "dnsTransports": ["udp", "tcp", "dot", "doh", "doq", "doh3"],
-    }))
-    .into_response()
-}
 
 async fn core_info(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
     if !s.authorized_rest(&headers) {
@@ -1529,8 +1563,12 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                         entry.insert("stack".into(), toml::Value::String("userspace".into()));
                         list.push(toml::Value::Table(entry));
                     }
+                    save_transparent_mode(state, "tun");
                 } else {
                     list.retain(|i| i.get("type").and_then(|t| t.as_str()) != Some("tun"));
+                    if load_transparent_mode(state).as_deref() == Some("tun") {
+                        save_transparent_mode(state, "off");
+                    }
                 }
             }
         }

@@ -784,6 +784,19 @@ fn build_bootstrap_resolver(timeout: Duration, counters: Arc<Counters>) -> Arc<d
     DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
 }
 
+fn collect_node_hosts(config: &Config) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    for ob in &config.outbounds {
+        if let Some(server) = ob.raw.get("server").and_then(|v| v.as_str()) {
+            let host = server.trim();
+            if host.parse::<std::net::IpAddr>().is_err() && !host.is_empty() {
+                hosts.insert(host.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+    }
+    hosts
+}
+
 /// Builds the dedicated node-domain resolver (`dns.proxy_server_nameserver`). Configured or
 /// subscription-delivered upstreams win exclusively; otherwise the built-in domestic DoH fallback applies
 /// (disable with `proxy_server_nameserver_fallback = false`). The engine is direct-only (no
