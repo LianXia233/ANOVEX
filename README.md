@@ -43,7 +43,7 @@
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **配置迁移（`anovex convert` / `anovex import`）**
-  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy；legacy `fake-ip` 跳过并告警）与 TUN 映射；不支持项逐条告警而非静默丢弃。
+  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy；legacy `fake-ip` 跳过并告警）与 TUN 映射；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略并告警，改为注入 anovex 基于本地 `GeoIP.dat`/`GeoSite.dat` 的内核分流规则；不支持项逐条告警而非静默丢弃。
   - `anovex import` 支持 http(s) 订阅链接（含 base64 订阅）导入并校验后落盘。
 - **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
   - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。

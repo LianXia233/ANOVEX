@@ -3,6 +3,7 @@
 ## [0.1.1] - 2026-12-04（开发中）
 
 ### Fixed
+- **国内外分流默认使用内核规则**：Mihomo 订阅中的 `GEOIP` / `GEOSITE` 分流规则（含嵌套逻辑规则）转换时逐条告警并忽略，改为注入 anovex 自有 `GeoIP.dat` / `GeoSite.dat` 分流规则与数据库路径，避免机场规则覆盖或误伤国内外分流。
 - **VMess 出站与标准实现互通**（实机定位，订阅节点 `early eof` 根因）：修正请求头指令部分 4 处编码偏差与 1 处分块长度偏差，均对齐 V2Fly 规范与 sing-vmess / v2ray-core 实现。
   - 响应认证字节 `V` 由 16 字节改为规范要求的 **1 字节**（`RequestHeader.response_v: [u8;16] → u8`）。
   - 补齐 `P|S` 字节之后的 **1 字节 Reserved(0x00)**；`Security` 置于低 4 位，高 4 位写入随机 padding 长度（0–15）并追加对应随机填充字节。

@@ -14,7 +14,8 @@
 //! * rule-providers: http (`remote`), file (`local`), inline (`inline`) with `yaml`/`text`/`srs`
 //! * rules: DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, DOMAIN-REGEX, IP-CIDR(6), GEOIP, GEOSITE,
 //!   SRC-IP-CIDR, DST-PORT, SRC-PORT, NETWORK, PROCESS-NAME, PROCESS-PATH, RULE-SET,
-//!   AND, OR, NOT (including nested logical rules), MATCH
+//!   AND, OR, NOT (including nested logical rules), MATCH. Subscription GEOIP/GEOSITE split rules are
+//!   reported and ignored by default; anovex injects its own local GeoIP.dat/GeoSite.dat split rules.
 //! * dns: nameserver, proxy-server-nameserver, fallback, nameserver-policy, fake-ip,
 //!   default-nameserver (bootstrap is unnecessary because our upstreams are URL/IP based)
 //! * log-level, mode, external-controller, secret, find-process-mode
@@ -334,12 +335,28 @@ pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
                 &provider_tags,
                 &mut result,
             ) {
-                RuleOutcome::Rule(table) => rules.push(Toml::Table(table)),
+                RuleOutcome::Rule(table) => {
+                    if table_has_geo_matcher(&table) {
+                        result.warnings.push(format!(
+                            "rules[{idx}] `{raw}`: subscription geo split ignored; \
+                             anovex always uses its own GeoIP.dat/GeoSite.dat split rules"
+                        ));
+                    } else {
+                        rules.push(Toml::Table(table));
+                    }
+                }
                 RuleOutcome::Final(target) => final_target = Some(target),
                 RuleOutcome::Skip => {}
             }
         }
     }
+    let core_rules = core_domestic_split_rules();
+    rules.splice(0..0, core_rules);
+    result.warnings.push(
+        "domestic/foreign split uses anovex built-in GeoIP.dat/GeoSite.dat rules; \
+         subscription GEOIP/GEOSITE rules are ignored"
+            .into(),
+    );
     if let Some(mode) = map_str(&root, "mode") {
         match mode.to_ascii_lowercase().as_str() {
             "direct" => final_target = Some("direct".into()),
@@ -366,6 +383,8 @@ pub fn mihomo_to_toml(text: &str) -> Result<ConversionResult, String> {
         "direct".into()
     });
     route.insert("final".into(), tstr(&final_tag));
+    route.insert("geoip".into(), geo_db_table(CORE_GEOIP_PATH));
+    route.insert("geosite".into(), geo_db_table(CORE_GEOSITE_PATH));
     if !rules.is_empty() {
         route.insert("rules".into(), Toml::Array(rules));
     }
@@ -1674,6 +1693,54 @@ fn first_csv(value: &str) -> String {
         .to_string()
 }
 
+const CORE_GEOIP_PATH: &str = "GeoIP.dat";
+const CORE_GEOSITE_PATH: &str = "GeoSite.dat";
+
+/// Domestic/foreign split must come from anovex's own GeoIP.dat/GeoSite.dat database,
+/// never from per-subscription GEOIP/GEOSITE rules. Detect both plain and nested rules.
+fn table_has_geo_matcher(table: &Table) -> bool {
+    if ["geoip", "geosite", "source_geoip"]
+        .iter()
+        .any(|key| table.contains_key(*key))
+    {
+        return true;
+    }
+    table
+        .get("rules")
+        .and_then(Toml::as_array)
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .filter_map(Toml::as_table)
+                .any(table_has_geo_matcher)
+        })
+}
+
+fn direct_rule(key: &str, values: &[&str]) -> Toml {
+    let mut table = Table::new();
+    table.insert(
+        key.to_string(),
+        str_array(&values.iter().map(|v| (*v).to_string()).collect::<Vec<_>>()),
+    );
+    table.insert("outbound".into(), tstr("direct"));
+    Toml::Table(table)
+}
+
+fn core_domestic_split_rules() -> Vec<Toml> {
+    vec![
+        direct_rule("geoip", &["private"]),
+        direct_rule("geosite", &["private"]),
+        direct_rule("geosite", &["cn"]),
+        direct_rule("geoip", &["cn"]),
+    ]
+}
+
+fn geo_db_table(path: &str) -> Toml {
+    let mut table = Table::new();
+    table.insert("path".into(), tstr(path));
+    Toml::Table(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1819,9 +1886,43 @@ rules:
         assert_eq!(config.inbounds.len(), 1);
         assert!(config.inbounds[0].tag == "mixed-in");
 
-        // Rule ORDER is preserved, and MATCH becomes route.final.
-        assert_eq!(config.route.rules.len(), 5);
+        // Core geo split is injected first; the subscription GEOIP rule is ignored.
+        assert_eq!(config.route.rules.len(), 8);
         assert_eq!(config.route.final_outbound.as_deref(), Some("PROXY"));
+        assert_eq!(
+            config.route.geoip.as_ref().and_then(|g| g.path.as_deref()),
+            Some("GeoIP.dat")
+        );
+        assert_eq!(
+            config
+                .route
+                .geosite
+                .as_ref()
+                .and_then(|g| g.path.as_deref()),
+            Some("GeoSite.dat")
+        );
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("subscription geo split ignored")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("anovex built-in GeoIP.dat/GeoSite.dat")));
+        for rule in config.route.rules.iter().take(4) {
+            assert_eq!(rule.outbound.as_deref(), Some("direct"));
+            assert!(
+                rule.geoip.is_some() || rule.geosite.is_some(),
+                "core split rule must be geo-based: {rule:?}"
+            );
+        }
+        assert!(
+            !config.route.rules.iter().any(|r| r
+                .geoip
+                .as_ref()
+                .is_some_and(|values| values.iter().any(|v| v == "CN"))),
+            "subscription GEOIP,CN must be ignored"
+        );
 
         // DNS: upstreams, node-domain resolver, and policy-derived rules.
         assert_eq!(config.dns.servers.len(), 4); // two ns + one fb? no: ns x2 + policy x1
@@ -1853,6 +1954,72 @@ rules:
 
         // Process matching opt-in.
         assert!(config.route.find_process);
+    }
+
+    #[test]
+    fn subscription_geo_split_rules_are_replaced_by_core_rules() {
+        let yaml = r#"
+mixed-port: 7890
+mode: rule
+proxies:
+  - name: node
+    type: ss
+    server: node.example.test
+    port: 8388
+    cipher: aes-256-gcm
+    password: pass
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [node]
+rules:
+  - GEOIP,CN,DIRECT
+  - GEOSITE,cn,PROXY
+  - DOMAIN-SUFFIX,example.test,PROXY
+  - MATCH,PROXY
+"#;
+        let result = mihomo_to_toml(yaml).expect("conversion succeeds");
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("rules[0]") && w.contains("subscription geo split ignored")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("rules[1]") && w.contains("subscription geo split ignored")));
+
+        let config = Config::parse_str(&result.toml).expect("converted TOML must be valid");
+        assert_eq!(config.route.rules.len(), 5); // 4 core split rules + 1 domain rule
+        assert_eq!(config.route.final_outbound.as_deref(), Some("PROXY"));
+        assert!(
+            !config.route.rules.iter().any(|r| {
+                r.outbound.as_deref() != Some("direct")
+                    && r.geosite
+                        .as_ref()
+                        .is_some_and(|values| values.iter().any(|v| v == "cn"))
+            }),
+            "subscription GEOSITE,cn must be ignored (core direct rule is allowed)"
+        );
+        assert!(
+            !config.route.rules.iter().any(|r| r
+                .geoip
+                .as_ref()
+                .is_some_and(|values| values.iter().any(|v| v == "CN"))),
+            "subscription GEOIP,CN must be ignored"
+        );
+        assert_eq!(
+            config.route.geoip.as_ref().and_then(|g| g.path.as_deref()),
+            Some("GeoIP.dat")
+        );
+        assert_eq!(
+            config
+                .route
+                .geosite
+                .as_ref()
+                .and_then(|g| g.path.as_deref()),
+            Some("GeoSite.dat")
+        );
     }
 
     #[test]
@@ -2036,14 +2203,18 @@ rules:
         assert_eq!(rs_inline.set_type, "inline");
         assert!(!rs_inline.rules.as_ref().unwrap().is_empty());
 
-        // 3 RULE-SET + 4 logical rules = 7 route rules
-        assert_eq!(config.route.rules.len(), 7);
-        assert!(config.route.rules[3].is_logical());
-        assert_eq!(config.route.rules[3].mode.as_deref(), Some("and"));
-        assert_eq!(config.route.rules[4].mode.as_deref(), Some("or"));
-        assert!(config.route.rules[5].invert);
-        // Nested NOT inside AND
-        let nested_and = &config.route.rules[6];
+        // 4 core split rules + 3 RULE-SET + 3 remaining logical rules = 10 route rules.
+        // The NOT(GEOIP,CN) subscription rule is ignored as a geo split rule.
+        assert_eq!(config.route.rules.len(), 10);
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.contains("rules[5]") && w.contains("subscription geo split ignored")));
+        assert!(config.route.rules[7].is_logical());
+        assert_eq!(config.route.rules[7].mode.as_deref(), Some("and"));
+        assert_eq!(config.route.rules[8].mode.as_deref(), Some("or"));
+        // Nested NOT inside AND (the standalone NOT(GEOIP,CN) rule was dropped).
+        let nested_and = &config.route.rules[9];
         assert_eq!(nested_and.mode.as_deref(), Some("and"));
         let sub_rules = nested_and.rules.as_ref().unwrap();
         assert_eq!(sub_rules.len(), 2);

@@ -30,7 +30,7 @@
 
 ### 3.1 配置、路由与匹配
 - TOML 全量结构校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff（`load.rs`）+ `ReloadConfig` 恢复动作。
-- Mihomo/Clash YAML 转换器（`mihomo.rs`）与 `anovex import` 订阅导入（强制校验后落盘，不支持项逐条 warning）。
+- Mihomo/Clash YAML 转换器（`mihomo.rs`）与 `anovex import` 订阅导入（强制校验后落盘，不支持项逐条 warning）；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略，固定使用 anovex 本地 `GeoIP.dat`/`GeoSite.dat` 内核分流规则。
 - 域名 / IP / CIDR / 端口 / 网络 / 入站 / Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
 - 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；Geo 规则必须配置 `[route.geoip.path]` / `[route.geosite.path]`，缺库时规则不命中并落入 `final`，启动日志明确告警。
 - 代理组：`selector`、`urltest`（支持真实穿透隧道 HTTP 测速）、`fallback`（手动）、`loadbalance`（轮询）；三类可选组均委托成员 `connect_udp_session()`，UDP 不再报 `does not support UDP sessions`。
