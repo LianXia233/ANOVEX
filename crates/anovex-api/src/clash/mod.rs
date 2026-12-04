@@ -226,11 +226,56 @@ pub(crate) fn resolved_host(
         .unwrap_or_default()
 }
 
+/// Maps every outbound tag to the real protocol declared in the running config
+/// (`trojan`, `hysteria2`, `vless`, `vmess`, `anytls`, ...). The typed `Outbound`
+/// trait only exposes a coarse kind (`proxy`), so the config is the single
+/// source of truth for the protocol actually in use — never hard-coded.
+fn outbound_protocols(state: &ClashState) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(list) = config_json(state).get("outbounds").and_then(|v| v.as_array()) {
+        for ob in list {
+            let (Some(tag), Some(proto)) = (
+                ob.get("tag").and_then(|v| v.as_str()),
+                ob.get("type").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            map.insert(tag.to_string(), proto.to_string());
+        }
+    }
+    map
+}
+
 fn proxy_groups(state: &ClashState) -> Value {
     let mut groups = Vec::new();
     let mut nodes = Vec::new();
     let global_now = state.global_selected.read().clone();
     let latencies = state.latency.read().clone();
+    let protocols = outbound_protocols(state);
+
+    // First pass: collect group membership so every node can report the
+    // selectors/auto-groups it belongs to. Without this the WebUI filters all
+    // nodes out when a specific group tab is active and node switching / delay
+    // tests silently stop working.
+    let mut node_groups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut node_manual: HashMap<String, bool> = HashMap::new();
+    for tag in state.router.tags() {
+        let Some(outbound) = state.router.outbound(&tag) else {
+            continue;
+        };
+        if let Some(info) = outbound.group_info() {
+            for member in &info.members {
+                node_groups
+                    .entry(member.clone())
+                    .or_default()
+                    .push(tag.clone());
+                if info.selectable {
+                    node_manual.insert(member.clone(), true);
+                }
+            }
+        }
+    }
+
     for tag in state.router.tags() {
         let Some(outbound) = state.router.outbound(&tag) else {
             continue;
@@ -257,14 +302,24 @@ fn proxy_groups(state: &ClashState) -> Value {
             }));
         } else {
             let delay = latencies.get(&tag).copied().unwrap_or(0);
+            let memberships = node_groups.get(&tag).cloned().unwrap_or_default();
+            let primary = memberships.first().cloned().unwrap_or_default();
+            // The protocol is the real config `type` (trojan / hysteria2 / ...).
+            // `type` keeps the coarse kind for API compatibility; `protocol`
+            // carries the value the WebUI displays on the node card.
+            let protocol = protocols
+                .get(&tag)
+                .map(String::as_str)
+                .unwrap_or(kind);
             nodes.push(json!({
                 "name": tag,
                 "type": kind,
+                "protocol": protocol,
                 "delay": delay,
                 "tested": latencies.contains_key(&tag),
-                "group": "",
-                "groups": [],
-                "selectable": false,
+                "group": primary,
+                "groups": memberships,
+                "selectable": node_manual.get(&tag).copied().unwrap_or(false),
                 "isGroup": false,
             }));
         }

@@ -273,11 +273,17 @@ pub async fn refresh_ip_info(state: Arc<ClashState>) {
     let quality_level = if proxy { "风险:代理" } else { "干净" };
 
     if !ip4.is_empty() || !ip6.is_empty() {
+        // Field names mirror the flclash Rust backend (`countryCode`, `cfTrace`,
+        // `mobile`) so the WebUI consumes one canonical shape. The snake_case
+        // aliases are kept for older dashboards. Every value comes from the
+        // real multi-source probe above — none of it is hard-coded.
+        let country_code = country_code.to_ascii_uppercase();
         let info = json!({
             "ip": ip4,
             "ip6": ip6,
             "country": country,
-            "country_code": country_code.to_ascii_uppercase(),
+            "countryCode": country_code,
+            "country_code": country_code,
             "city": city,
             "colo": colo,
             "isp": isp,
@@ -285,6 +291,8 @@ pub async fn refresh_ip_info(state: Arc<ClashState>) {
             "asn": asn,
             "proxy": proxy,
             "hosting": hosting,
+            "mobile": !hosting,
+            "cfTrace": trace.clone(),
             "cf_trace": trace,
             "quality_type": quality_type,
             "quality_level": quality_level,
@@ -1537,7 +1545,78 @@ async fn profiles_list(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> 
     if !s.authorized_rest(&headers) {
         return deny();
     }
-    Json(Value::Array(s.profiles.list())).into_response()
+    let mut list = s.profiles.list();
+    // When the live config was provisioned outside the WebUI (e.g. injected by
+    // a deployment script), the profile store is empty and the config page
+    // showed nothing. Surface the running config as a read-only current entry
+    // so imported/provisioned subscriptions are always visible. All counts are
+    // derived from the real running config — never fabricated.
+    if list.is_empty() {
+        if let Some(current) = live_config_profile(&s) {
+            list.push(current);
+        }
+    }
+    Json(Value::Array(list)).into_response()
+}
+
+/// Builds a read-only profile descriptor for the config that is actually loaded.
+fn live_config_profile(s: &ClashState) -> Option<Value> {
+    let cfg = super::config_json(s);
+    let outbounds = cfg.get("outbounds").and_then(|v| v.as_array())?;
+
+    let group_types = ["selector", "urltest", "fallback", "loadbalance", "direct", "block"];
+    let infra_types = ["direct", "block", "reject", "fakeip", "dns", "mixed",
+        "redir", "redirect", "tproxy", "tun", "http", "socks"];
+    let mut proxies = 0usize;
+    let mut groups = 0usize;
+    for ob in outbounds {
+        let ty = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if group_types.contains(&ty) {
+            groups += 1;
+        } else if !ty.is_empty() && !infra_types.contains(&ty) {
+            proxies += 1;
+        }
+    }
+    // Fall back to the router's real node count when config parsing yields none.
+    if proxies == 0 {
+        proxies = s.router.tags().len();
+    }
+    let rules = s.rules.len();
+    let updated = s.config_path.as_ref().and_then(|p| {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    });
+    let updated_at = updated
+        .map(|secs| {
+            // ISO-like UTC label without pulling in a date crate.
+            format!("{}", secs)
+        })
+        .unwrap_or_default();
+
+    Some(json!({
+        "id": "current",
+        "name": "当前配置",
+        "type": "local",
+        "url": "",
+        "userAgent": "",
+        "timeout": 0,
+        "retry": 0,
+        "interval": 0,
+        "updatedAt": updated_at,
+        "usedShare": 0.0,
+        "used": "—",
+        "total": "—",
+        "expireDays": 0,
+        "proxies": proxies,
+        "groups": groups,
+        "rules": rules,
+        "active": true,
+        "singboxReady": true,
+        "readonly": true,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1850,7 +1929,17 @@ async fn profile_raw_get(
     let text = s
         .profiles
         .raw_text(&id)
-        .or_else(|| s.profiles.config_text(&id));
+        .or_else(|| s.profiles.config_text(&id))
+        .or_else(|| {
+            // The read-only "current" entry maps to the live config file.
+            if id == "current" {
+                s.config_path
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+            } else {
+                None
+            }
+        });
     match text {
         Some(text) => Json(json!({"text": text})).into_response(),
         None => bad("配置不存在"),

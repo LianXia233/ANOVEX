@@ -44,11 +44,12 @@
       list.innerHTML = items.map(function (item) {
         const share = Number(item.usedShare) || 0;
         const isLocal = item.type === 'local' || item.type === 'file';
+        const readonly = !!item.readonly;
         return '<div class="profile-item' + (item.active ? ' is-active' : '') + '">' +
           '<div class="profile-main">' +
             '<div class="row"><span class="profile-name">' + ui.esc(item.name) + '</span>' +
               (item.active ? '<span class="chip is-ok"><i class="chip-dot"></i>使用中</span>' : '') +
-              '<span class="chip">' + (isLocal ? '本地' : '订阅') + '</span>' +
+              '<span class="chip">' + (readonly ? '当前运行' : isLocal ? '本地' : '订阅') + '</span>' +
               (item.singboxReady ? '<span class="chip chip-plain">ANOVEX</span>' : '') +
               (item.interval >= 60 ? '<span class="chip chip-plain">自动 ' + Math.round(item.interval / 60) + ' 分钟</span>' : '') + '</div>' +
             '<div class="profile-meta"><span>更新于 ' + ui.esc(item.updatedAt || '—') + '</span>' +
@@ -59,11 +60,11 @@
               '<svg class="wave" viewBox="0 0 300 12" preserveAspectRatio="none">' + ui.wave(share, 300, 12) + '</svg></div>' +
           '</div>' +
           '<div class="profile-actions">' +
-            (isLocal ? '' : '<button class="icon-button" data-update="' + ui.esc(item.id) + '" type="button" title="更新订阅">' + icon('sync', 16) + '</button>') +
-            '<button class="icon-button" data-edit="' + ui.esc(item.id) + '" type="button" title="编辑">' + icon('edit', 16) + '</button>' +
-            '<button class="icon-button" data-yaml="' + ui.esc(item.id) + '" type="button" title="编辑 YAML">' + icon('file', 16) + '</button>' +
-            (item.active ? '' : '<button class="btn" data-apply="' + ui.esc(item.id) + '" type="button">启用</button>') +
-            '<button class="icon-button is-danger" data-delete="' + ui.esc(item.id) + '" type="button" title="删除">' + icon('trash', 16) + '</button>' +
+            (readonly ? '' : isLocal ? '' : '<button class="icon-button" data-update="' + ui.esc(item.id) + '" type="button" title="更新订阅">' + icon('sync', 16) + '</button>') +
+            (readonly ? '' : '<button class="icon-button" data-edit="' + ui.esc(item.id) + '" type="button" title="编辑">' + icon('edit', 16) + '</button>') +
+            '<button class="icon-button" data-yaml="' + ui.esc(item.id) + '" type="button" title="' + (readonly ? '查看配置' : '编辑 YAML') + '">' + icon('file', 16) + '</button>' +
+            (readonly || item.active ? '' : '<button class="btn" data-apply="' + ui.esc(item.id) + '" type="button">启用</button>') +
+            (readonly ? '' : '<button class="icon-button is-danger" data-delete="' + ui.esc(item.id) + '" type="button" title="删除">' + icon('trash', 16) + '</button>') +
           '</div>' +
         '</div>';
       }).join('');
@@ -144,18 +145,22 @@
         button.addEventListener('click', function () {
           const id = button.getAttribute('data-yaml');
           const item = (ctx.state.profiles || []).find(function (p) { return p.id === id; }) || {};
+          const ro = !!item.readonly;
           api.profileRaw(id).then(function (data) {
-            ui.openSheet('编辑 YAML · ' + (item.name || id),
-              '<textarea id="yaml-text" class="input dns-area editor-area" spellcheck="false" style="min-height:320px">' + ui.esc(data.text || '') + '</textarea>' +
+            ui.openSheet((ro ? '查看配置 · ' : '编辑 YAML · ') + (item.name || id),
+              '<textarea id="yaml-text" class="input dns-area editor-area" spellcheck="false" style="min-height:320px"' + (ro ? ' readonly' : '') + '>' + ui.esc(data.text || '') + '</textarea>' +
               '<div data-role="yaml-report"></div>' +
-              '<p class="sheet-note">保存前会做结构校验；启用中的配置保存后自动重新应用（含混入），旧内容保留为 .bak。</p>' +
-              '<div class="sheet-actions"><button class="btn" data-cancel type="button">取消</button>' +
-              '<button class="btn" data-check type="button">校验</button>' +
-              '<button class="btn is-primary" data-confirm type="button">保存</button></div>',
+              '<p class="sheet-note">' + (ro
+                ? '这是当前正在运行的配置（由部署脚本写入），在此只读查看。如需修改请通过订阅导入或编辑配置文件。'
+                : '保存前会做结构校验；启用中的配置保存后自动重新应用（含混入），旧内容保留为 .bak。') + '</p>' +
+              '<div class="sheet-actions"><button class="btn" data-cancel type="button">' + (ro ? '关闭' : '取消') + '</button>' +
+              (ro ? '' : '<button class="btn" data-check type="button">校验</button>' +
+                '<button class="btn is-primary" data-confirm type="button">保存</button>') + '</div>',
               function (body, close, helpers) {
                 const area = ui.$('#yaml-text', body);
                 const report = ui.$('[data-role="yaml-report"]', body);
                 ui.$('[data-cancel]', body).addEventListener('click', close);
+                if (ro) return;
                 ui.$('[data-check]', body).addEventListener('click', function () {
                   api.validateConfig({ text: area.value }).then(function (result) {
                     const check = result.base || {};
@@ -240,7 +245,7 @@
           '<input id="import-url" class="input" type="text" inputmode="url" placeholder="https://… 或 ss:// vmess:// vless:// trojan://" autocomplete="off"></div>' +
         '<div class="field"><label for="import-ua">User-Agent（可选，机场按 UA 下发配置）</label>' +
           '<input id="import-ua" class="input" type="text" placeholder="clash.meta/v1.19.0" autocomplete="off"></div>' +
-        '<p class="sheet-note">支持 Clash/mihomo YAML、base64 节点列表以及 ss:// ssr:// vmess:// vless:// trojan:// hysteria2:// tuic:// 链接,导入时自动转换为内核配置。导入会同时生成 mihomo YAML 与 sing-box JSON；内核停止时也可导入，切换内核直接复用对应配置。</p>' +
+        '<p class="sheet-note">支持 Clash YAML、base64 节点列表以及 ss:// ssr:// vmess:// vless:// trojan:// anytls:// hysteria2:// tuic:// 链接，导入时自动转换为 ANOVEX 内核配置并保存到本地订阅库。</p>' +
         '<div class="sheet-actions"><button class="btn" data-cancel type="button">取消</button>' +
         '<button class="btn is-primary" data-confirm type="button">导入</button></div>',
         function (body, close, helpers) {

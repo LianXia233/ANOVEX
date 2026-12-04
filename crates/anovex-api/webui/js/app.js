@@ -332,8 +332,9 @@
             '<div class="status-cell"><div class="status-cell-label">运行时长</div>' +
               '<div class="status-cell-value" data-role="uptime">' + (running ? ui.duration(status.uptime) : '—') + '</div></div>' +
             '<div class="status-cell"><div class="status-cell-label">IP 资料</div>' +
-              '<div class="status-cell-value is-muted" data-role="org" title="' + ui.esc(ipOwnerTitle) + '">' +
-                ui.esc(ipOwnerText) + '</div></div>' +
+              '<button class="status-cell-value is-muted" data-role="org" data-act="ip-detail" type="button" ' +
+                'title="' + ui.esc(ipOwnerTitle) + '（点击查看完整资料）">' +
+                ui.esc(ipOwnerText) + '</button></div>' +
           '</div>' +
         '</div>' +
         '<button class="start-toggle' + (running ? ' is-running' : '') + '" data-act="toggle" data-state="' + (running ? '1' : '0') + '" type="button" ' +
@@ -341,6 +342,74 @@
           flower(90, 'flower-bg', true) + '<span class="start-glyph">' + window.ANOVEXIcons.fabGlyph(running) + '</span></button>' +
       '</div>' +
     '</section>';
+  }
+
+  /* IP 资料详情：对齐 flclash 的 KV 展示，字段全部来自内核真实探测，
+   * 不在前端硬编码任何 IP / 地区 / ASN。 */
+  const REGION_NAMES = {
+    CN: '中国', HK: '中国香港', TW: '中国台湾', MO: '中国澳门',
+    US: '美国', JP: '日本', SG: '新加坡', KR: '韩国', GB: '英国',
+    DE: '德国', FR: '法国', CA: '加拿大', AU: '澳大利亚', IN: '印度'
+  };
+  const AIRPORT_NAMES = {
+    LAX: '洛杉矶', SFO: '旧金山', HKG: '中国香港', NRT: '东京',
+    SIN: '新加坡', ICN: '首尔', FRA: '法兰克福', LHR: '伦敦', CDG: '巴黎'
+  };
+  const TRACE_LABELS = {
+    ip: '出口 IP', loc: '地区代码', colo: '边缘节点', http: 'HTTP 版本',
+    fl: '请求标志', h: '目标主机', ts: '探测时间', visit_scheme: '访问协议',
+    uag: '客户端标识', useragent: '客户端标识', sliver: '节点细分',
+    sloc: '边缘位置', tls: 'TLS 版本', sni: 'SNI 状态', warp: 'WARP 状态',
+    gateway: '网关模式', rbi: '区域限制', kex: '密钥交换'
+  };
+  function kvRow(label, value) {
+    return '<div class="settings-row"><div class="row-copy"><div class="row-title is-file">' +
+      ui.esc(label) + '</div><div class="row-desc">' + ui.esc(value || '—') + '</div></div></div>';
+  }
+  function showIpDetail() {
+    const status = state.status || {};
+    const info = status.ipInfo || {};
+    const quality = status.quality || {};
+    const cc = info.countryCode || info.country_code || info.country || '';
+    const region = REGION_NAMES[String(cc).toUpperCase()] || cc || '—';
+    const colo = info.colo || '';
+    const coloText = colo ? colo + (AIRPORT_NAMES[colo] ? '（' + AIRPORT_NAMES[colo] + '）' : '') : '—';
+    const rows = [
+      kvRow('IPv4', status.outboundIp || info.ip || '—'),
+      kvRow('IPv6', status.outboundIp6 || info.ip6 || '—'),
+      kvRow('地区', [region, info.city].filter(Boolean).join(' · ') || '—'),
+      kvRow('Quality', [quality.type, quality.level].filter(Boolean).join(' · ') || '—'),
+      kvRow('ISP', info.isp || '—'),
+      kvRow('组织', info.org || '—'),
+      kvRow('ASN', info.asn || '—'),
+      kvRow('CF 边缘节点', coloText),
+      kvRow('代理标记', info.hosting === true || info.proxy === true ? '是' : '否')
+    ].join('');
+    const trace = info.cfTrace || info.cf_trace || [];
+    const traceRows = Array.isArray(trace) && trace.length
+      ? trace.map(function (t) {
+          const key = TRACE_LABELS[t.key] || t.key;
+          return kvRow(key, t.value);
+        }).join('')
+      : '';
+    const html = rows +
+      (traceRows ? '<div class="sheet-note" style="margin:12px 0 4px">Cloudflare Trace（真实探测）</div>' + traceRows : '') +
+      '<p class="sheet-note">以上字段由内核多源出口探测实时生成，未使用任何硬编码值。</p>' +
+      '<div class="sheet-actions"><button class="btn" data-cancel type="button">关闭</button>' +
+      '<button class="btn is-primary" data-refresh type="button">刷新 IP 信息</button></div>';
+    ui.openSheet('IP 资料', html, function (body, close) {
+      ui.$('[data-cancel]', body).addEventListener('click', close);
+      const refresh = ui.$('[data-refresh]', body);
+      if (refresh) refresh.addEventListener('click', function () {
+        refresh.disabled = true;
+        api.refreshIpInfo ? api.refreshIpInfo().then(function () {
+          return refreshStatus();
+        }).then(function () {
+          close(); ui.toast('IP 资料已刷新', 'ok');
+        }).catch(function (error) { ui.toast('刷新失败: ' + error.message, 'error'); refresh.disabled = false; })
+        : (close(), ui.toast('当前内核版本不支持主动刷新', 'error'));
+      });
+    });
   }
 
   function speedCard(direction, status) {
@@ -688,6 +757,8 @@
 
     const ipButton = ui.$('[data-role="ip"]', node);
     if (ipButton) ipButton.addEventListener('click', function () { copy(ipButton.textContent.trim()); });
+    const ipDetail = ui.$('[data-act="ip-detail"]', node);
+    if (ipDetail) ipDetail.addEventListener('click', function () { showIpDetail(); });
     const ipRefresh = ui.$('[data-act="refresh-ip"]', node);
     if (ipRefresh) {
       ipRefresh.addEventListener('click', function () {

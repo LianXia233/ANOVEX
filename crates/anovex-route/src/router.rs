@@ -115,6 +115,14 @@ impl Router {
         if !self.geo.is_empty() {
             mctx.geo = Some(&self.geo);
         }
+        // Human-readable target for the connection log shown in the WebUI.
+        // Only `message` reaches the log ring buffer, so compose the whole
+        // line here (domain/IP + matched rule + chosen outbound).
+        let target = ctx
+            .domain
+            .map(str::to_string)
+            .or_else(|| ctx.dest.map(|d| d.ip().to_string()))
+            .unwrap_or_else(|| "-".to_string());
         for rule in &self.rules {
             if !rule.matches(&mctx) {
                 continue;
@@ -122,7 +130,13 @@ impl Router {
             match &rule.action {
                 RuleAction::Route { outbound, .. } => {
                     if let Some(ob) = self.outbounds.get(outbound) {
-                        tracing::debug!(rule = rule.index, outbound, "route rule matched");
+                        // Access log: every allowed connection, with the exact
+                        // rule and outbound that handled it. Mirrors flclash's
+                        // connection log instead of hiding it at DEBUG level.
+                        tracing::info!(
+                            target: "anovex_route::access",
+                            "[allow] {} -> {} (rule #{})", target, outbound, rule.index
+                        );
                         return RouteDecision::Outbound(Arc::clone(ob));
                     }
                     tracing::warn!(
@@ -132,6 +146,10 @@ impl Router {
                     );
                 }
                 RuleAction::Reject { method } => {
+                    tracing::info!(
+                        target: "anovex_route::access",
+                        "[reject] {} ({}, rule #{})", target, method, rule.index
+                    );
                     return RouteDecision::Reject {
                         method: method.clone(),
                     };
@@ -144,13 +162,15 @@ impl Router {
                 _ => continue,
             }
         }
-        match self
-            .default_outbound
-            .read()
-            .as_ref()
-            .and_then(|tag| self.outbounds.get(tag))
-        {
-            Some(ob) => RouteDecision::Outbound(Arc::clone(ob)),
+        let default = self.default_outbound.read().clone();
+        match default.as_ref().and_then(|tag| self.outbounds.get(tag)) {
+            Some(ob) => {
+                tracing::info!(
+                    target: "anovex_route::access",
+                    "[allow] {} -> {} (default)", target, ob.tag()
+                );
+                RouteDecision::Outbound(Arc::clone(ob))
+            }
             None => RouteDecision::NoRoute,
         }
     }

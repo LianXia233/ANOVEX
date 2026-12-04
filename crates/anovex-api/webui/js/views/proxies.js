@@ -151,7 +151,7 @@
       }).filter(function (node) {
         if (activeGroup && (node.group !== activeGroup && (node.groups || []).indexOf(activeGroup) === -1)) return false;
         if (!keyword) return true;
-        const haystack = (node.name + ' ' + (node.type || '') + ' ' + (node.group || '')).toLowerCase();
+        const haystack = (node.name + ' ' + (node.protocol || node.type || '') + ' ' + (node.group || '')).toLowerCase();
         return haystack.indexOf(keyword.toLowerCase()) !== -1;
       });
       if (sortByDelay) {
@@ -186,7 +186,7 @@
         '" data-node="' + ui.esc(node.name) + '" data-group="' + ui.esc(group) + '" role="button" tabindex="0"' +
         ' aria-pressed="' + (active ? 'true' : 'false') + '">' +
         '<div class="node-top"><span class="node-name" title="' + ui.esc(node.name) + '">' + ui.esc(node.name) + '</span></div>' +
-        '<div class="node-meta"><span class="chip chip-plain">' + ui.esc(node.type || 'node') + '</span>' +
+        '<div class="node-meta"><span class="chip chip-plain" title="节点协议">' + ui.esc(node.protocol || node.type || 'node') + '</span>' +
           delayChip(node) +
           (activeGroup ? '' : '<span class="node-group" title="点击将切换到「' + ui.esc(group) + '」">' + ui.esc(group) + '</span>') +
           (node.isGroup ? '' : '<button class="icon-button" data-test="' + ui.esc(node.name) + '" type="button" aria-label="测试此节点延迟">' + icon('bolt', 14) + '</button>') +
