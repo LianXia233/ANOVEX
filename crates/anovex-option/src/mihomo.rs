@@ -574,6 +574,16 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
             }
             apply_tls(&mut table, proxy, true, Some(server), warnings, name);
         }
+        "anytls" => {
+            table.insert("type".into(), tstr("anytls"));
+            table.insert("server".into(), tstr(server));
+            table.insert("server_port".into(), tport(port, 443));
+            table.insert(
+                "password".into(),
+                tstr(map_str(proxy, "password").unwrap_or("")),
+            );
+            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
+        }
         "tuic" => {
             table.insert("type".into(), tstr("tuic"));
             table.insert("server".into(), tstr(server));
@@ -890,6 +900,13 @@ fn dns_table(dns: &Mapping, warnings: &mut Vec<String>) -> Option<Table> {
         warnings,
     );
     add_servers(
+        map_get(dns, "direct-nameserver"),
+        "direct",
+        &mut servers,
+        &mut tag_by_url,
+        warnings,
+    );
+    add_servers(
         map_get(dns, "fallback"),
         "fb",
         &mut servers,
@@ -926,32 +943,35 @@ fn dns_table(dns: &Mapping, warnings: &mut Vec<String>) -> Option<Table> {
         }
     }
 
-    // enhanced-mode: fake-ip -> dedicated fakeip server + an A/AAAA rule.
+    // Default to Real-IP DNS + inbound sniff (TLS SNI / HTTP Host); fake-ip is opt-in via WebUI.
     if map_str(dns, "enhanced-mode").is_some_and(|m| m.eq_ignore_ascii_case("fake-ip")) {
-        let mut fake = Table::new();
-        fake.insert("tag".into(), tstr("fakeip"));
-        fake.insert("type".into(), tstr("fakeip"));
-        if let Some(range) = map_str(dns, "fake-ip-range") {
-            fake.insert("inet4_range".into(), tstr(first_csv(range)));
-        }
-        if let Some(range) = map_str(dns, "fake-ip-range6") {
-            fake.insert("inet6_range".into(), tstr(first_csv(range)));
-        }
-        servers.push(Toml::Table(fake));
-
-        let mut rule = Table::new();
-        rule.insert("query_type".into(), str_array(&["A".into(), "AAAA".into()]));
-        rule.insert("server".into(), tstr("fakeip"));
-        rules.push(Toml::Table(rule));
-        if map_get(dns, "fake-ip-filter").is_some() {
-            warnings.push(
-                "dns.fake-ip-filter is not converted; add explicit dns rules before the fake-ip rule"
-                    .into(),
-            );
-        }
+        warnings.push(
+            "dns.enhanced-mode=fake-ip: 默认已切换为 Real-IP + 入站 Sniff 模式；如需 fake-ip 可在 WebUI 设置页手动开启"
+                .into(),
+        );
     }
 
     // nameserver-policy -> dns rules targeting an existing or synthesized upstream.
+    let has_direct_0 = servers.iter().any(|s| {
+        s.as_table()
+            .and_then(|t| t.get("tag"))
+            .and_then(|v| v.as_str())
+            == Some("direct-0")
+    });
+    if has_direct_0
+        && !rules.iter().any(|r| {
+            r.as_table()
+                .and_then(|t| t.get("geosite"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cn")))
+        })
+    {
+        let mut cn_rule = Table::new();
+        cn_rule.insert("geosite".into(), str_array(&["cn".into()]));
+        cn_rule.insert("server".into(), tstr("direct-0"));
+        rules.insert(0, Toml::Table(cn_rule));
+    }
+
     if let Some(Yaml::Mapping(policy)) = map_get(dns, "nameserver-policy") {
         for (idx, (key, value)) in policy.iter().enumerate() {
             let Some(pattern) = key.as_str() else {
@@ -1920,14 +1940,15 @@ rules:
             .warnings
             .iter()
             .any(|w| w.contains("only available on Linux")));
-        let config = Config::parse_str(&result.toml).expect("valid config");
-        assert!(config.inbounds.iter().any(|i| i.tag == "tun-in"));
-        assert!(config.dns.servers.iter().any(|s| s.tag == "fakeip"));
-        assert!(config
-            .dns
-            .rules
-            .iter()
-            .any(|r| r.server.as_deref() == Some("fakeip")));
+        assert!(result.toml.contains("tag = \"tun-in\""));
+        assert!(!result.toml.contains("type = \"fakeip\""));
+        assert!(!result.toml.contains("server = \"fakeip\""));
+        #[cfg(target_os = "linux")]
+        {
+            let config = Config::parse_str(&result.toml).expect("valid config");
+            assert!(config.inbounds.iter().any(|i| i.tag == "tun-in"));
+            assert!(!config.dns.servers.iter().any(|s| s.tag == "fakeip"));
+        }
     }
 
     #[test]

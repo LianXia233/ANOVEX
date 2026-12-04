@@ -142,12 +142,6 @@ pub struct ClashApiOptions {
     pub external_ui: Option<String>,
     #[serde(default)]
     pub secret: Option<String>,
-    /// Optional host-side hook invoked by the WebUI "transparent mode" controls.
-    ///
-    /// The core never edits netfilter/routing itself. When this path is set and executable,
-    /// `PUT /proxy/mode {mode}` invokes it as `HOOK <mode>` (mode = off|redirect|tproxy|tun|
-    /// both). The hook is responsible for installing/removing the host's nft rules and route
-    /// marks. When absent, transparent-mode endpoints report `supported:false` honestly.
     #[serde(default)]
     pub transparent_hook: Option<String>,
 }
