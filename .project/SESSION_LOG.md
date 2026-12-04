@@ -11,7 +11,8 @@
 ## 2026-12-04 WebUI 样式回归修复：状态卡「IP 资料」值按钮化
 - 回归来源：`6f6aaf8` 把 `statusCard` 的 IP 资料值从 `<div>` 改成 `<button data-act="ip-detail">`，但 `.status-cell-value.is-muted` 未重置 `<button>` 的 UA 样式（边框/背景/内边距），仪表盘上渲染成一个带灰框的大号方块，长 ISP 名还会挤出卡片。
 - 修复：`.status-cell-value.is-muted` 清零 `border/background/padding`，保持 16px/700 弱化文本与自动换行；补 hover 变色和 `:focus-visible` 焦点环，保留点击打开 IP 资料详情的能力。
-- 验证：本地 mock 渲染 1440 / 390 宽对照回归前后截图，恢复为「灰色小标签 + 加粗灰值」；`Netvigator Home Broadband · AS4760` 单行显示、移动端自然换行不溢出。实机 192.168.88.186 的 `status.ipInfo` 字段核对一致（isp/asn/city 均来自真实探测）。WebUI 资源由 `include_dir` 内嵌进二进制，本轮未重新交叉编译/部署实机。
+- 验证：本地 mock 渲染 1440 / 390 宽对照回归前后截图，恢复为「灰色小标签 + 加粗灰值」；`Netvigator Home Broadband · AS4760` 单行显示、移动端自然换行不溢出。实机 192.168.88.186 的 `status.ipInfo` 字段核对一致（isp/asn/city 均来自真实探测）。
+- 部署：WebUI 资源由 `include_dir` 内嵌进二进制，已用 Windows + Zig 交叉编译 aarch64-musl 包并部署到 192.168.88.186（备份 `/usr/bin/anovex.bak-20261205-005112`，procd 重启）。实机页面确认 IP 资料恢复为无边框弱化文本；下载测速时 `/status` 每秒采样为 12–19 MB/s、停止后归 0，历史不再锯齿。
 
 ## 2026-12-04 WebUI 全量接线合并 + 协议全特性增强 + 文档同步
 - **WebUI 与安全加固（PR #2 合并 + `75b0bc9`）**：
