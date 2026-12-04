@@ -780,10 +780,19 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
 .status-cell-label { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .status-cell-value { font-size: 16px; font-weight: 800; line-height: 21px; font-variant-numeric: tabular-nums; }
 /* Same metrics as the uptime value so the two cells share one baseline;
-   long owner names wrap to full width instead of being ellipsized. */
+   long owner names wrap to full width instead of being ellipsized.
+   This value is a <button> (opens the IP detail sheet), so strip the UA
+   button chrome or it renders as a bordered box. */
 .status-cell-value.is-muted {
   color: var(--muted); font-weight: 700;
   overflow-wrap: anywhere; white-space: normal;
+  border: 0; background: transparent; padding: 0;
+  max-width: 100%; cursor: pointer; text-align: left;
+  transition: color 0.2s var(--ease);
+}
+.status-cell-value.is-muted:hover { color: var(--text); }
+.status-cell-value.is-muted:focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 6px;
 }
 
 .sk-line {

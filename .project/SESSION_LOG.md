@@ -2,6 +2,11 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-04 WebUI 样式回归修复：状态卡「IP 资料」值按钮化
+- 回归来源：`6f6aaf8` 把 `statusCard` 的 IP 资料值从 `<div>` 改成 `<button data-act="ip-detail">`，但 `.status-cell-value.is-muted` 未重置 `<button>` 的 UA 样式（边框/背景/内边距），仪表盘上渲染成一个带灰框的大号方块，长 ISP 名还会挤出卡片。
+- 修复：`.status-cell-value.is-muted` 清零 `border/background/padding`，保持 16px/700 弱化文本与自动换行；补 hover 变色和 `:focus-visible` 焦点环，保留点击打开 IP 资料详情的能力。
+- 验证：本地 mock 渲染 1440 / 390 宽对照回归前后截图，恢复为「灰色小标签 + 加粗灰值」；`Netvigator Home Broadband · AS4760` 单行显示、移动端自然换行不溢出。实机 192.168.88.186 的 `status.ipInfo` 字段核对一致（isp/asn/city 均来自真实探测）。WebUI 资源由 `include_dir` 内嵌进二进制，本轮未重新交叉编译/部署实机。
+
 ## 2026-12-04 WebUI 全量接线合并 + 协议全特性增强 + 文档同步
 - **WebUI 与安全加固（PR #2 合并 + `75b0bc9`）**：
   - 修复 Codex Review 遗留项：备份目录路径遍历隔离（`resolve_backup_path` + `ProfileStore::is_safe_id`）、`/proxy` 透明代理状态如实上报、`dns.enable = false` 彻底移除 DNS 配置段、刷新启用中订阅后自动触发 `--supervise` 重启、后台订阅自动更新调度器（`spawn_profile_scheduler`）。
