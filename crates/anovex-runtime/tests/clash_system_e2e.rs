@@ -107,8 +107,11 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
     let socks_port = free_port();
     let clash_port = free_port();
     let base = format!("http://127.0.0.1:{clash_port}");
-    let cfg =
+    let mut cfg =
         Config::parse_str(&config(socks_port, clash_port, "old-secret")).expect("config parses");
+    let acl_dir = std::env::temp_dir().join(format!("anovex-e2e-acl-{}", std::process::id()));
+    std::fs::create_dir_all(&acl_dir).unwrap();
+    cfg.source_path = Some(acl_dir.join("config.toml"));
     cfg.validate().expect("config validates");
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let old = client("old-secret");
