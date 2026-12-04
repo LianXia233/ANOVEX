@@ -82,7 +82,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[tokio::test]
 async fn interop_with_sing_vmess_server() {
-    let mut stream = TcpStream::connect("127.0.0.1:18543")
+    let stream = TcpStream::connect("127.0.0.1:18543")
         .await
         .expect("reference server must be listening");
 
@@ -114,7 +114,7 @@ async fn interop_with_sing_vmess_server() {
     raw.flush().await.expect("flush raw envelope");
 
     let (read_half, write_half) = raw.into_split();
-    let mut writer = ChunkWriter::with_cipher(
+    let writer = ChunkWriter::with_cipher(
         write_half,
         header.key,
         header.iv,

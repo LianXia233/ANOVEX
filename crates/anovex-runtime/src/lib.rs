@@ -2,6 +2,7 @@
 //! configuration, then owns their lifecycle and graceful shutdown.
 
 pub mod build;
+pub mod geo;
 pub mod recovery;
 
 use std::sync::Arc;
@@ -73,6 +74,12 @@ impl Runtime {
         }
 
         let recovery = build::recovery(config, &built)?;
+
+        // Keep geo databases fresh on disk. Already-compiled matchers pick up new entries on
+        // the next reload/restart; the task logs that explicitly.
+        for task in geo::spawn_periodic(config, shutdown.clone()) {
+            tasks.push(task);
+        }
 
         if let Some(server) = built.dns_server.clone() {
             let token = shutdown.clone();

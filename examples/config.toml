@@ -82,12 +82,18 @@ tolerance = 50
 [route]
 final = "direct"
 
-# Geo 分流：规则含 geoip/geosite/source_geoip 时必须加载 .dat；
-# 缺失时启动告警且规则不命中，流量落入 final。按部署环境填写实际路径。
+# Geo 分流数据库由内核托管：相对 path 按本配置文件目录解析；缺库时按
+# download_url -> download_urls -> 内置 jsDelivr CDN/上游 releases 顺序直连下载，
+# protobuf 校验后原子落盘；update_interval 控制刷新周期（默认 24h，"0s" 关闭）。
+# 用户配置的稳定加速源优先；全部源失败时规则不命中并落入 final，启动告警。
 # [route.geoip]
 # path = "/etc/anovex/GeoIP.dat"
+# download_urls = ["https://mirror.example.test/geoip.dat"]
+# update_interval = "24h"
 # [route.geosite]
 # path = "/etc/anovex/GeoSite.dat"
+# download_urls = ["https://mirror.example.test/geosite.dat"]
+# update_interval = "24h"
 
 [[route.rules]]
 domain_suffix = ["blocked.example"]

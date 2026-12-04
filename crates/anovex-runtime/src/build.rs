@@ -251,15 +251,25 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     let probe = build_probe(config, counters.clone())?;
 
     // Legacy geoip.dat / geosite.dat databases are loaded once and shared by the
-    // route router and the DNS router. Absent/empty databases leave geo rules
-    // unmatched (never a start-up failure); a malformed one is a hard error.
-    let geoip_path = config.route.geoip.as_ref().and_then(|g| g.path.as_deref());
-    let geosite_path = config
-        .route
+    // route router and the DNS router. The core provisions missing files from its
+    // built-in/accelerated mirror sources before load; absent/empty databases leave geo
+    // rules unmatched (never a start-up failure); a malformed one is a hard error.
+    let geo_paths = crate::geo::GeoUpdater::new()
+        .map_err(BuildError::Route)?
+        .ensure(config)
+        .await;
+    let geoip_owned = geo_paths
+        .geoip
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let geosite_owned = geo_paths
         .geosite
         .as_ref()
-        .and_then(|g| g.path.as_deref());
-    let geo = match anovex_match::GeoDatabase::from_paths(geoip_path, geosite_path) {
+        .map(|p| p.to_string_lossy().into_owned());
+    let geo = match anovex_match::GeoDatabase::from_paths(
+        geoip_owned.as_deref(),
+        geosite_owned.as_deref(),
+    ) {
         Ok(db) => Arc::new(db),
         Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
     };
@@ -267,7 +277,8 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         tracing::warn!(
             "geo rules are configured but no GeoIP/GeoSite database is loaded; \
              every geoip/geosite rule will be unmatched and traffic falls through \
-             to the final outbound. Set route.geoip.path and route.geosite.path."
+             to the final outbound. Check route.geoip.path / route.geosite.path and \
+             their download_urls (all sources failed or are disabled)."
         );
     }
 

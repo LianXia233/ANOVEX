@@ -1,5 +1,7 @@
 //! Routing section: rules, rule sets, defaults.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::duration::DurationValue;
@@ -17,6 +19,18 @@ pub const FORMAT_TEXT: &str = "text";
 pub const BEHAVIOR_DOMAIN: &str = "domain";
 pub const BEHAVIOR_IPCIDR: &str = "ipcidr";
 pub const BEHAVIOR_CLASSICAL: &str = "classical";
+
+/// Ordered fallback sources for the core-managed GeoIP/GeoSite databases.
+/// The first entry is a CDN mirror, followed by the upstream releases.
+pub const DEFAULT_GEOIP_DOWNLOAD_URLS: &[&str] = &[
+    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@release/geoip.dat",
+    "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.dat",
+];
+pub const DEFAULT_GEOSITE_DOWNLOAD_URLS: &[&str] = &[
+    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@release/geosite.dat",
+    "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.dat",
+];
+pub const DEFAULT_GEO_UPDATE_INTERVAL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,10 +64,46 @@ pub struct RouteOptions {
 pub struct GeoDatabaseOptions {
     #[serde(default)]
     pub path: Option<String>,
+    /// Legacy single source; kept for compatibility, tried before `download_urls`.
     #[serde(default)]
     pub download_url: Option<String>,
+    /// Ordered fallback sources. User-supplied mirrors come first, built-in sources last.
+    #[serde(default)]
+    pub download_urls: Vec<String>,
+    /// Accepted for config compatibility; downloads always use the direct network path.
     #[serde(default)]
     pub download_detour: Option<String>,
+    #[serde(default)]
+    pub update_interval: Option<DurationValue>,
+}
+
+impl GeoDatabaseOptions {
+    /// Configured sources in priority order, deduplicated, with built-in fallbacks appended.
+    pub fn source_urls(&self, defaults: &[&str]) -> Vec<String> {
+        let mut urls: Vec<String> = Vec::new();
+        let mut push = |value: &str| {
+            let value = value.trim();
+            if !value.is_empty() && !urls.iter().any(|u| u == value) {
+                urls.push(value.to_string());
+            }
+        };
+        if let Some(url) = &self.download_url {
+            push(url);
+        }
+        for url in &self.download_urls {
+            push(url);
+        }
+        for url in defaults {
+            push(url);
+        }
+        urls
+    }
+
+    pub fn effective_update_interval(&self) -> Duration {
+        self.update_interval
+            .map(DurationValue::get)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_GEO_UPDATE_INTERVAL_SECS))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

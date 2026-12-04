@@ -628,11 +628,10 @@ mod urltest_tests {
                 }
             }
         });
-        // Bind then drop to obtain a port that is guaranteed closed.
-        let dead_port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // TEST-NET-1 is unroutable locally; a bound-then-dropped loopback port can be
+        // reclaimed by another process and made the "dead" member randomly healthy.
+        let dead_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let dead_port = 9;
 
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let reg = {
@@ -672,12 +671,10 @@ mod urltest_tests {
         );
         group.set_target(
             "dead",
-            ProbeRequest::new(Target::Ip(std::net::IpAddr::V4(
-                std::net::Ipv4Addr::LOCALHOST,
-            )))
-            .port(dead_port)
-            .with_checks(vec![Check::Tcp])
-            .timeout(std::time::Duration::from_millis(300)),
+            ProbeRequest::new(Target::Ip(dead_addr))
+                .port(dead_port)
+                .with_checks(vec![Check::Tcp])
+                .timeout(std::time::Duration::from_millis(300)),
         );
 
         assert_eq!(group.refresh().await.as_deref(), Some("good"));

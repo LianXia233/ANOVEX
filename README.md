@@ -43,7 +43,7 @@
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **配置迁移（`anovex convert` / `anovex import`）**
-  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy；legacy `fake-ip` 跳过并告警）与 TUN 映射；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略并告警，改为注入 anovex 基于本地 `GeoIP.dat`/`GeoSite.dat` 的内核分流规则；不支持项逐条告警而非静默丢弃。
+  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy；legacy `fake-ip` 跳过并告警）与 TUN 映射；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略并告警，改为注入 anovex 基于本地 `GeoIP.dat`/`GeoSite.dat` 的内核分流规则；内核在数据库缺失时按“用户镜像优先、内置 CDN/上游兜底”的顺序自动下载，校验后原子落盘，并按周期刷新；不支持项逐条告警而非静默丢弃。
   - `anovex import` 支持 http(s) 订阅链接（含 base64 订阅）导入并校验后落盘。
 - **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
   - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。
@@ -174,7 +174,7 @@ anovex takeover --simulate
 - **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
 - **透明代理入站**：`redirect` / `tproxy` 已实现（TCP 走 `SO_ORIGINAL_DST` / TPROXY 本地地址恢复目标，UDP 走 `IP_RECVORIGDSTADDR`），但**内核转发规则需另行安装**（`anovex_platform::transparent::plan_rules` 生成 iptables/nft 命令）；TPROXY 需要内核 `xt_TPROXY` 模块，部分 nftables 环境下 REDIRECT UDP 无法恢复原始目标。非 Linux 平台显式返回 `Unsupported`。
 - **REALITY 兼容性**：`REALITY` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通。
-- **Geo 分流依赖数据库**：`geoip` / `geosite` 规则必须配合 `[route.geoip.path]` / `[route.geosite.path]` 加载 `.dat` 数据库；未配置路径时规则不命中并落入 `final` 出站，启动日志会明确告警（`geo rules are configured but no GeoIP/GeoSite database is loaded`）。
+- **Geo 分流数据库由内核托管**：`[route.geoip]` / `[route.geosite]` 可只写 `path`（相对路径按配置文件目录解析），内核在文件缺失时自动下载：先尝试 `download_url` / `download_urls`（可配置稳定加速源），再回退内置 jsDelivr CDN 与上游 releases；响应经 protobuf 解析校验后原子替换，失败逐源告警但不阻断启动。默认每 24h 刷新磁盘文件（`update_interval` 可改，配置重载后生效）；下载走直连，不经系统代理或 `download_detour`。仍缺库时规则不命中并落入 `final`，启动告警 `geo rules are configured but no GeoIP/GeoSite database is loaded`。
 - **Fake-IP 已退役**：引擎只返回真实 IP；导入配置中的 legacy `fakeip` 服务器/规则会被跳过并告警，不再参与分流。
 
 ---

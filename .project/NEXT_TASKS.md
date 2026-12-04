@@ -63,6 +63,7 @@
 - [x] TUN 数据面：非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈
 - [x] selector / urltest / loadbalance UDP session 委托，消除分组 UDP 会话不支持
 - [x] Geo 规则缺库显式告警，规则引用与 `.dat` 路径状态不再静默漂移
+- [x] Geo 数据库缺库由内核多源自动下载（用户镜像优先 + 内置 CDN/上游兜底）、校验后原子落盘，默认 24h 刷新
 - [x] `DOCS-002` 全仓文档按代码现状收敛（`README.md`、`CHANGELOG.md`、`ROADMAP.md`、`HANDOFF.md`、`AGENTS.md`、`docs/*`、`.project/*`、`examples/config.toml`）
 
 ---

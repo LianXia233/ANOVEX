@@ -1341,11 +1341,21 @@ impl Config {
             ("geosite", self.route.geosite.as_ref()),
         ] {
             if let Some(geo) = geo {
-                if geo.path.is_none() {
-                    return Err(ConfigError::unsupported(
-                        format!("route.{name}"),
-                        "legacy GeoIP/GeoSite database requires a local `path`; remote download is not implemented",
+                if geo
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.trim().is_empty())
+                {
+                    return Err(ConfigError::invalid(
+                        format!("route.{name}.path"),
+                        "must not be empty",
                     ));
+                }
+                if let Some(url) = &geo.download_url {
+                    validate_url(url, &format!("route.{name}.download_url"))?;
+                }
+                for (idx, url) in geo.download_urls.iter().enumerate() {
+                    validate_url(url, &format!("route.{name}.download_urls[{idx}]"))?;
                 }
             }
         }

@@ -25,10 +25,10 @@
   - **入站**：`socks` / `http` / `mixed` / `direct` / `tun`（双栈 IPv4/IPv6 TCP+UDP）/ `shadowsocks`（含 SS-2022 + 0-RTT）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + REALITY）/ `vmess` / `naive` / `anytls` / `hysteria2` / `tuic` v5
   - **出站**：`direct` / `block` / `socks` / `http` / `shadowsocks`（含 `2022-blake3-*` + SIP003 `v2ray-plugin`/`obfs-local`）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + Xray 原生兼容 `vless.tls.reality` + `tls.utls`）/ `vmess`（含 `chacha20-poly1305` / `none` / `zero`）/ `naive` / `anytls` / `hysteria2`（含端口跳跃 `server_ports` / `hop_interval`）/ `tuic` v5（含 `0-RTT` + `udp_over_stream`）/ `shadowtls` v3 / `ssh` / `tor` / `wireguard`
   - **传输层**：`tcp` / `ws` / `httpupgrade` / `http` / `grpc` / `http2` / `quic`
-  - **运行时链路修复**：VMess 请求头/KDF/分块长度对齐 V2Fly 与 sing-vmess；TUN 非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈；代理组 UDP session 委托；Geo 规则缺库显式告警
+  - **运行时链路修复**：VMess 请求头/KDF/分块长度对齐 V2Fly 与 sing-vmess；TUN 非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈；代理组 UDP session 委托；Geo 规则缺库告警 + 内核多源自动下载与 24h 刷新
 - **DNS、路由与代理组**
   - 全链路 DNS 引擎（UDP / TCP / DoT / DoH / DoQ / DoH3，Real-IP DNS 且 fake-IP 已退役；6 种传输 detour；节点域名专用解析器按 profile 隔离、禁 detour、配置/订阅独占，未下发时默认直连 DoH 回退且可关闭，严格拨号不回退系统解析器）
-  - 路由规则、SRS/Geo 数据、Geo 缺库告警、`SelectorGroup` / `LoadBalanceGroup` / `UrlTestGroup`（真实隧道 HTTP 测速）与 UDP session 委托
+  - 路由规则、SRS/Geo 数据、Geo 缺库告警与内核自动下载/周期刷新、`SelectorGroup` / `LoadBalanceGroup` / `UrlTestGroup`（真实隧道 HTTP 测速）与 UDP session 委托
 - **Runtime、API 与内置 WebUI**
   - 内置 WebUI（默认监听 `127.0.0.1:9090` `/anovex/`），支持配置热重载、订阅导入/更新、节点切换与测速、`allowInsecure` 开关及真实 DNS/TUN/Mode 状态展示
   - REST / Clash / v2ray API 与优雅退出、Recovery 自愈

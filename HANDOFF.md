@@ -32,7 +32,7 @@
 - TOML 全量结构校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff（`load.rs`）+ `ReloadConfig` 恢复动作。
 - Mihomo/Clash YAML 转换器（`mihomo.rs`）与 `anovex import` 订阅导入（强制校验后落盘，不支持项逐条 warning）；订阅中的 `GEOIP`/`GEOSITE` 国内外分流默认忽略，固定使用 anovex 本地 `GeoIP.dat`/`GeoSite.dat` 内核分流规则。
 - 域名 / IP / CIDR / 端口 / 网络 / 入站 / Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
-- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；Geo 规则必须配置 `[route.geoip.path]` / `[route.geosite.path]`，缺库时规则不命中并落入 `final`，启动日志明确告警。
+- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；`[route.geoip]` / `[route.geosite]` 的 `path` 可省略（相对路径按配置文件目录解析），内核在缺库时按 `download_url` → `download_urls` → 内置 CDN/上游 releases 顺序直连下载、protobuf 校验后原子落盘，默认每 24h 刷新；全部源失败时规则不命中并落入 `final`，启动日志告警。
 - 代理组：`selector`、`urltest`（支持真实穿透隧道 HTTP 测速）、`fallback`（手动）、`loadbalance`（轮询）；三类可选组均委托成员 `connect_udp_session()`，UDP 不再报 `does not support UDP sessions`。
 
 ### 3.2 DNS 引擎
@@ -63,7 +63,7 @@
 | 历史协议 | `hysteria` v1、`shadowsocksr` | 上游已移除，`NOT_SUPPORTED` |
 | 平台能力 | Linux `TUN` / `redirect` / `tproxy` / DNS 接管 | 需 Linux + 特权/内核模块，非 Linux 显式返回 `Unsupported` |
 | TUN 数据面 | TUN `sniff` | 暂不支持，校验期显式拒绝（明文/透明入站默认支持 sniff） |
-| Geo 分流 | 规则存在但 `.dat` 未加载 | `geoip` / `geosite` 规则不命中，流量落入 `final`；启动日志告警并要求设置 `route.geoip.path` / `route.geosite.path` |
+| Geo 分流 | 所有镜像/内置源均无法下载或校验 `.dat` | `geoip` / `geosite` 规则不命中，流量落入 `final`；启动日志逐源告警，内核不阻断启动 |
 | DNS | legacy `fakeip` | 引擎已退役假 IP；配置中的 fakeip 服务器/规则仅兼容识别，运行时跳过并告警 |
 | 匹配数据源 | 网络接口 / 网络类型匹配器 | 缺平台数据源，仍为 `PLANNED` |
 | Mihomo 转换 | `SSR` / `snell` / `hysteria` v1 / `.mrs` | 逐条 warning 跳过，不静默丢弃（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 已支持） |
@@ -79,7 +79,7 @@
 - `[recovery]` 的退避参数必须 `> 0`。
 - TUN：`auto_route` 默认开启，由进程自己安装 `fwmark` 策略路由（默认 table 105 / mark `0x163` / priority 105）；外部脚本接管路由时应显式关闭。
 - VMess：请求头 ATYP 用 `IPv4=1 / Domain=2 / IPv6=3`，KDF 为嵌套 HMAC，chunk 长度字段为密文长度（含 16 字节 tag），响应头惰性读取并校验 `V`。
-- Geo 分流：`[[route.rules]]` 中的 `geoip`/`geosite` 必须有 `[route.geoip.path]` / `[route.geosite.path]` 指向实际 `.dat`，否则规则不命中并落入 `final`（现有启动告警）。
+- Geo 分流：优先使用内核注入的 `GeoIP.dat` / `GeoSite.dat` 分流规则；`[route.geoip.path]` / `[route.geosite.path]` 指向实际 `.dat`（可省略，按配置目录解析），缺库时内核自动下载并校验，全部失败才落入 `final`（启动告警）。可配置 `download_urls` 指定稳定加速源，`update_interval` 控制刷新周期。
 - `Config::parse_str` 内部已执行语义校验；测试 cwd 为 crate 目录，证书路径写作 `tests/data/cert.pem`。
 - 提交身份须为 `LianXia233 <49828512+LianXia233@users.noreply.github.com>`；不提交任何令牌，push 使用临时 token URL。
 

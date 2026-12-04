@@ -21,6 +21,6 @@
   - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP，非阻塞读/逐帧写/MSS 分段/UDP MTU 上界（anovex-protocol）
   - 路由规则、selector/urltest/loadbalance/fallback（含 UDP session 委托）、Geo 缺库告警、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
 - 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
-- 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 数据库缺失时规则不命中并落入 final（已有启动告警）
+- 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 全部下载源不可用时规则不命中并落入 final（已逐源告警）
 - 最近更新日期：2026-12-04
 - 下一步开发方向：入站 shadowtls v3 → 入站 ssh → 接口/网络类型匹配数据源；按需补齐 Geo 数据自动发现
