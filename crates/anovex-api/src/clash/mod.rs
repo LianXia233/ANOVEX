@@ -232,7 +232,10 @@ pub(crate) fn resolved_host(
 /// source of truth for the protocol actually in use — never hard-coded.
 fn outbound_protocols(state: &ClashState) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if let Some(list) = config_json(state).get("outbounds").and_then(|v| v.as_array()) {
+    if let Some(list) = config_json(state)
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+    {
         for ob in list {
             let (Some(tag), Some(proto)) = (
                 ob.get("tag").and_then(|v| v.as_str()),
@@ -307,10 +310,7 @@ fn proxy_groups(state: &ClashState) -> Value {
             // The protocol is the real config `type` (trojan / hysteria2 / ...).
             // `type` keeps the coarse kind for API compatibility; `protocol`
             // carries the value the WebUI displays on the node card.
-            let protocol = protocols
-                .get(&tag)
-                .map(String::as_str)
-                .unwrap_or(kind);
+            let protocol = protocols.get(&tag).map(String::as_str).unwrap_or(kind);
             nodes.push(json!({
                 "name": tag,
                 "type": kind,

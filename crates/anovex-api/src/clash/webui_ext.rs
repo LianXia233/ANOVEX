@@ -1564,9 +1564,18 @@ fn live_config_profile(s: &ClashState) -> Option<Value> {
     let cfg = super::config_json(s);
     let outbounds = cfg.get("outbounds").and_then(|v| v.as_array())?;
 
-    let group_types = ["selector", "urltest", "fallback", "loadbalance", "direct", "block"];
-    let infra_types = ["direct", "block", "reject", "fakeip", "dns", "mixed",
-        "redir", "redirect", "tproxy", "tun", "http", "socks"];
+    let group_types = [
+        "selector",
+        "urltest",
+        "fallback",
+        "loadbalance",
+        "direct",
+        "block",
+    ];
+    let infra_types = [
+        "direct", "block", "reject", "fakeip", "dns", "mixed", "redir", "redirect", "tproxy",
+        "tun", "http", "socks",
+    ];
     let mut proxies = 0usize;
     let mut groups = 0usize;
     for ob in outbounds {

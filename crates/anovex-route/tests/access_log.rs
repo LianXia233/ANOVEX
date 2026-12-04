@@ -93,9 +93,7 @@ fn select_emits_access_log_for_default_outbound() {
     let lines = sink.lock().unwrap();
     let access: Vec<_> = lines
         .iter()
-        .filter(|(target, msg)| {
-            target == "anovex_route::access" && msg.starts_with("[allow]")
-        })
+        .filter(|(target, msg)| target == "anovex_route::access" && msg.starts_with("[allow]"))
         .collect();
     assert!(
         !access.is_empty(),
