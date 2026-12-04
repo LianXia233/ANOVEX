@@ -146,7 +146,7 @@ sing-box 基准内的全部协议/传输/平台模块均已实现并通过编译
 | TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/IPv6 TCP 握手 + UDP session + 出站桥接 e2e）；非阻塞读、逐帧写、MSS/MTU 分段与进程内 rtnetlink 策略路由已接线；redirect/tproxy 透明入站已实现并接线到 router（TCP SO_ORIGINAL_DST / TPROXY 本地地址，UDP IP_RECVORIGDSTADDR） | 真内核 TUN 设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面。redirect TCP 已在隔离 netns 用真 iptables REDIRECT 端到端验证；TPROXY 绑定已验证但本沙箱缺 `xt_TPROXY` 内核模块无法做完整转发；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成（需特权安装）。非 Linux 目标编译为显式 `Unsupported` |
 | wireguard | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation/92B response、MAC1 + MAC2/cookie、ChaCha20-Poly1305 传输 | 已用独立实现生成的字节级握手向量验证 initiation/response/chain key/transport keys 完全一致；本端不主动发 cookie reply（仅消费对端发送的），普通握手不受影响 |
 | REALITY / uTLS | 手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证/密钥调度，10 单测 | 认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通 |
-| Geo 分流 | `geoip` / `geosite` 规则与 legacy `.dat` 解析已实现；内核托管缺库下载与周期刷新 | `path` 可省略（相对路径按配置目录解析）；缺库时按 `download_url` → `download_urls` → 内置 jsDelivr/raw 镜像与 v2fly 上游 releases 直连下载，protobuf 校验后原子落盘，`update_interval` 默认 24h 刷新磁盘文件；全部源失败时规则不命中并落入 `final`，启动告警（递归检查路由/DNS/嵌套规则） |
+| Geo 分流 | `geoip` / `geosite` 规则与 legacy `.dat` 解析已实现；内核托管缺库下载与周期刷新 | `path` 可省略（相对路径按配置目录解析）；缺库时按 `download_url` → `download_urls` → 内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 直连下载，protobuf 校验后原子落盘，`update_interval` 默认 24h 刷新磁盘文件；全部源失败时规则不命中并落入 `final`，启动告警（递归检查路由/DNS/嵌套规则） |
 | tor | SOCKS5→Tor SocksPort + .onion 域名透传 e2e | Tor 进程监管交外部 supervisor（executable_path/torrc 配置对齐） |
 | hysteria v1 | — | 上游 testing 分支已移除该协议目录，非当前基准 |
 

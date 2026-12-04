@@ -21,13 +21,20 @@ pub const BEHAVIOR_IPCIDR: &str = "ipcidr";
 pub const BEHAVIOR_CLASSICAL: &str = "classical";
 
 /// Ordered fallback sources for the core-managed GeoIP/GeoSite databases.
-/// The first entry is a CDN mirror, followed by the upstream releases.
+/// A reverse-proxy mirror of the upstream raw file is tried first: it is the
+/// only source measured to serve the full ~11 MB database quickly from CN
+/// networks. jsDelivr / raw / upstream releases are kept as fallbacks because
+/// their reachability varies by region and ISP.
 pub const DEFAULT_GEOIP_DOWNLOAD_URLS: &[&str] = &[
+    "https://gh-proxy.com/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat",
+    "https://ghfast.top/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat",
     "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat",
     "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat",
     "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
 ];
 pub const DEFAULT_GEOSITE_DOWNLOAD_URLS: &[&str] = &[
+    "https://gh-proxy.com/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
+    "https://ghfast.top/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
     "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
     "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat",
     "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat",

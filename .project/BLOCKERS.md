@@ -14,4 +14,4 @@
 | `BLK-004` | VLESS REALITY / uTLS | ✅ 已解决 | 已实现 `tls.utls`（Chrome/Firefox/Safari 指纹）及 Xray 原生兼容的 `vless.tls.reality`（X25519 + HKDF + Ed25519 伪造证书 + HMAC-SHA512 校验），已完成入出站 E2E 验证 |
 | `BLK-005` | 真内核 TUN 数据面测试 | ⚠️ 环境受限 | `LinuxTunDevice`（`/dev/net/tun` + `TUNSETIFF`）已实现并在特权路由环境完成端到端验证；沙箱无 `CAP_NET_ADMIN` 无法打开真设备，CI/本地通过 `MemoryTunDevice` 完成 IPv4/IPv6 TCP + UDP 真实 E2E 验证，非 Linux 显式返回 `Unsupported` |
 | `BLK-006` | WireGuard 标准互通 | ✅ 已解决 | 采用标准 BLAKE2s-256 / HMAC-BLAKE2s KDF、148B/92B 报文、MAC1（keyed BLAKE2s-128）与 cookie reply 消费，独立参考实现字节级握手向量全部匹配 |
-| `BLK-007` | Geo 分流数据库 | ✅ 已解决 | 内核在缺库时按 `download_url` / `download_urls` → 内置 jsDelivr/CDN 与上游 releases 直连下载并校验落盘，默认 24h 刷新；全部源失败才告警并落入 `final` |
+| `BLK-007` | Geo 分流数据库 | ✅ 已解决 | 内核在缺库时按 `download_url` / `download_urls` → 内置加速镜像/CDN 与上游 releases 直连下载并校验落盘，默认 24h 刷新；全部源失败才告警并落入 `final` |

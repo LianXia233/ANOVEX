@@ -83,7 +83,7 @@ tolerance = 50
 final = "direct"
 
 # Geo 分流数据库由内核托管：相对 path 按本配置文件目录解析；缺库时按
-# download_url -> download_urls -> 内置 jsDelivr/raw 镜像与 v2fly 上游 releases 顺序直连下载，
+# download_url -> download_urls -> 内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 顺序直连下载，
 # protobuf 校验后原子落盘；update_interval 控制刷新周期（默认 24h，"0s" 关闭）。
 # 用户配置的稳定加速源优先；全部源失败时规则不命中并落入 final，启动告警。
 # [route.geoip]

@@ -137,6 +137,6 @@
 
 ## D-0017 Geo 数据库缺库由内核自动下载与周期刷新（2026-12-04）
 - **背景**：国内外分流必须使用内核自己的 `GeoIP.dat` / `GeoSite.dat`；新部署或清盘后缺库会让分流静默退化，依赖设备脚本预置数据库不可靠。
-- **方案**：`route.geoip` / `route.geosite` 支持 `download_urls` 有序镜像，`download_url` 兼容旧配置；用户源优先，内置 jsDelivr/raw 镜像与 v2fly 上游 releases 兜底。启动时缺库才下载，下载走直连且忽略 `download_detour`；响应必须能通过 protobuf 解析并含条目，写入临时文件后原子改名。`update_interval` 默认 24h 刷新磁盘文件，配置重载后生效；全部源失败仅告警，不阻断启动。
+- **方案**：`route.geoip` / `route.geosite` 支持 `download_urls` 有序镜像，`download_url` 兼容旧配置；用户源优先，内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 兜底。启动时缺库才下载，下载走直连且忽略 `download_detour`；响应必须能通过 protobuf 解析并含条目，写入临时文件后原子改名。`update_interval` 默认 24h 刷新磁盘文件，配置重载后生效；全部源失败仅告警，不阻断启动。
 - **影响**：分流默认规则在缺库时可自愈；镜像顺序可覆盖；刷新不会热替换内存 matcher，日志明确提示需重载。
 - **允许变更**：是。
