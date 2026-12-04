@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anovex_common::connection::ConnectionTracker;
 use anovex_dns::engine::DnsEngine;
@@ -38,8 +38,14 @@ use tokio_util::sync::CancellationToken;
 pub const VERSION: &str = "1.0.0-anovex";
 
 /// Rolling traffic sample used by `/status.traffic` and the WebSocket traffic topic.
+///
+/// Sampling is owned by the kernel (one 1s task per process), not by readers: when the rate
+/// was derived inside every status/traffic read, the WebSocket tick and REST polls sampled
+/// the counters back to back, each seeing a tiny window that was often zero. That aliased the
+/// displayed rate to 0.0 B/s and made the history a sawtooth of spikes and flat lines.
 pub struct TrafficMeter {
     inner: Mutex<MeterInner>,
+    sampler_running: AtomicBool,
 }
 
 struct MeterInner {
@@ -68,11 +74,37 @@ impl Default for TrafficMeter {
                 history_up: VecDeque::with_capacity(60),
                 history_down: VecDeque::with_capacity(60),
             }),
+            sampler_running: AtomicBool::new(false),
         }
     }
 }
 
 impl TrafficMeter {
+    /// Starts the kernel-side sampler. Idempotent: later calls (or extra routers in tests)
+    /// find the flag set and return, so counters are never sampled by two tickers.
+    pub fn spawn_sampler(
+        self: Arc<Self>,
+        connections: Arc<ConnectionTracker>,
+        shutdown: CancellationToken,
+    ) {
+        if self.sampler_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let (up, down) = connections.totals();
+                        self.sample(up, down);
+                    }
+                }
+            }
+        });
+    }
+
     pub fn sample(&self, up: u64, down: u64) {
         let mut inner = self.inner.lock();
         let elapsed = inner.last_at.elapsed().as_secs_f64().max(0.2);
@@ -95,18 +127,18 @@ impl TrafficMeter {
         inner.history_down.push_back(down_rate);
     }
 
-    pub fn snapshot(&self, up: u64, down: u64) -> Value {
-        self.sample(up, down);
+    /// Read-only view; the sampler task is the only writer.
+    pub fn snapshot(&self) -> Value {
         let inner = self.inner.lock();
         json!({
-            "up": up,
-            "down": down,
+            "up": inner.last_up,
+            "down": inner.last_down,
             "upRate": inner.up_rate,
             "downRate": inner.down_rate,
             "peakUp": inner.peak_up,
             "peakDown": inner.peak_down,
-            "totalUp": up,
-            "totalDown": down,
+            "totalUp": inner.last_up,
+            "totalDown": inner.last_down,
             "history": {
                 "up": inner.history_up.iter().copied().collect::<Vec<_>>(),
                 "down": inner.history_down.iter().copied().collect::<Vec<_>>(),
@@ -383,8 +415,7 @@ fn proxy_groups(state: &ClashState) -> Value {
 }
 
 fn traffic_snapshot(state: &ClashState) -> Value {
-    let (up, down) = state.connections.totals();
-    state.traffic.snapshot(up, down)
+    state.traffic.snapshot()
 }
 
 fn memory_snapshot() -> Value {
@@ -1430,6 +1461,8 @@ async fn hello() -> Response {
 /// Builds the complete Clash WebUI router, mounted under `/anovex/api` by the caller.
 pub fn router(state: Arc<ClashState>) -> AxumRouter {
     if tokio::runtime::Handle::try_current().is_ok() {
+        Arc::clone(&state.traffic)
+            .spawn_sampler(Arc::clone(&state.connections), state.shutdown.clone());
         webui_ext::spawn_profile_scheduler(Arc::clone(&state));
         webui_ext::spawn_restore_transparent_mode(&state);
     }
@@ -1492,7 +1525,40 @@ async fn not_implemented(
 #[cfg(test)]
 mod tests {
     use super::cfg_has_ipv6;
+    use super::{ConnectionTracker, TrafficMeter};
     use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// The kernel sampler is the only writer: a read must never re-sample the counters.
+    /// Without the background task the rate would stay 0 between reader-driven samples,
+    /// which is what made the dashboard show `0.0 B/s` while traffic was flowing.
+    #[tokio::test]
+    async fn background_sampler_computes_rate_without_status_reads() {
+        let tracker = Arc::new(ConnectionTracker::default());
+        let meter = Arc::new(TrafficMeter::default());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        Arc::clone(&meter).spawn_sampler(Arc::clone(&tracker), shutdown.clone());
+
+        // First tick samples immediately, the next one lands after one second.
+        tracker.add_down(2_000);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let snap = meter.snapshot();
+        assert!(
+            snap["peakDown"].as_u64().unwrap_or(0) > 0,
+            "background sampler must observe traffic without status reads: {snap}"
+        );
+        assert!(
+            snap["totalDown"].as_u64().unwrap_or(0) >= 2_000,
+            "totals must come from the sampler: {snap}"
+        );
+
+        // Reads are pure: they neither change the rate nor append history.
+        let before = meter.snapshot();
+        let again = meter.snapshot();
+        assert_eq!(before, again);
+        shutdown.cancel();
+    }
 
     /// WebUI status must reflect the real config, not a hardcoded `ipv6: true`.
     #[test]

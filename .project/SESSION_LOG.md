@@ -2,6 +2,12 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-04 内核自采样实时流量：修复仪表盘 0.0 B/s 与锯齿历史
+- 症状：仪表盘上传/下载长期显示 `0.0 B/s`，峰值与累计正常，折线图呈「尖峰 + 平线」锯齿。
+- 根因：`TrafficMeter::sample()` 由每次读取 `/status`、WS `traffic` 帧时顺带调用。同一 WebUI 的 WS 2s tick 与 REST 轮询交错采样，双方都把对方的时间窗切成亚秒级小窗，空窗即记 0，历史数组也被大量 0 填充；实机 192.168.88.186 复现：仅单一轮询者时速率正常（下载峰值 9.6 MB/s），WebUI 在线时被切碎。
+- 修复：`TrafficMeter` 增加 `spawn_sampler`，由内核在 API 路由装配时启动单个 1s 定时任务（带 shutdown 取消、`AtomicBool` 幂等防重复）；`snapshot()` 改为纯读，速率/峰值/历史只由采样任务写入。
+- 测试：新增 `background_sampler_computes_rate_without_status_reads`（无状态读取时后台采样仍能观察到流量、读取不可变）；`cargo test -p anovex-api --lib` 12 项全过，`cargo fmt --all --check`、`cargo clippy -p anovex-api --all-targets -- -D warnings` 通过。
+
 ## 2026-12-04 WebUI 样式回归修复：状态卡「IP 资料」值按钮化
 - 回归来源：`6f6aaf8` 把 `statusCard` 的 IP 资料值从 `<div>` 改成 `<button data-act="ip-detail">`，但 `.status-cell-value.is-muted` 未重置 `<button>` 的 UA 样式（边框/背景/内边距），仪表盘上渲染成一个带灰框的大号方块，长 ISP 名还会挤出卡片。
 - 修复：`.status-cell-value.is-muted` 清零 `border/background/padding`，保持 16px/700 弱化文本与自动换行；补 hover 变色和 `:focus-visible` 焦点环，保留点击打开 IP 资料详情的能力。
