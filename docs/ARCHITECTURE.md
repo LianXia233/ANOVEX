@@ -1,7 +1,9 @@
 # ANOVEX 架构
 
-ANOVEX 是以 [sing-box](https://github.com/SagerNet/sing-box) 为唯一功能基准、用 Rust + Tokio
-从底层构建的独立网络代理与网络管理核心。本文描述当前真实架构、数据流、模块依赖与客观受限项。
+ANOVEX 是以 [sing-box](https://github.com/SagerNet/sing-box) 为主要功能基准，并参考
+[Mihomo](https://github.com/MetaCubeX/mihomo) 与 [Xray-core](https://github.com/XTLS/Xray-core)
+配置语义、用 Rust + Tokio 从底层构建的独立网络代理与网络管理核心。本文描述当前真实架构、
+数据流、模块依赖与客观受限项。
 
 ## 1. 模块分层
 
@@ -21,14 +23,14 @@ flowchart TB
     subgraph Data["数据面"]
         ROUTE["anovex-route<br/>规则路由 / 代理组 / 出站注册表"]
         PROTO["anovex-protocol<br/>入站/出站 / 协议 / 传输"]
-        DNS["anovex-dns<br/>引擎 / 缓存 / 多传输 / fakeip"]
+        DNS["anovex-dns<br/>Real-IP 引擎 / 缓存 / 多传输 / profile 解析器"]
         MATCH["anovex-match<br/>域名/IP/端口 / 规则集 / GeoIP"]
     end
 
     subgraph Base["基础层"]
         COMMON["anovex-common<br/>地址 / 拨号抽象 / 连接追踪 / 统计"]
         PROBE["anovex-probe<br/>并发探针 / P50/P95/抖动"]
-        PLAT["anovex-platform<br/>DNS 接管 / 进程反查"]
+        PLAT["anovex-platform<br/>DNS 接管 / 进程反查 / TUN 策略路由"]
     end
 
     CLI --> RT
@@ -79,13 +81,16 @@ sequenceDiagram
 ## 3. DNS 查询流与 detour
 
 节点域名解析（`dns.proxy_server_nameserver`，Mihomo `proxy-server-nameserver` 语义）是一条与主
-DNS 引擎完全隔离的旁路：runtime 为其构建一个仅直连（校验层拒绝 detour）、独立缓存、无规则的
-私有引擎，只注入到代理出站的拨号器（TCP 系 dialer 与 hysteria2/tuic/quic/ssh 的 `resolve_server`）。
-它只解析节点服务器域名，不参与路由分流、不服务 DNS 查询流量，因此不存在"解析节点域名需要走代理、
-走代理又需要解析节点域名"的环回。订阅/配置未下发解析器时，回退到内置国内 DoH（IP 形式，免 bootstrap）。
+DNS 引擎完全隔离的旁路：runtime 为每个配置实例构建一个仅直连（配置校验与运行期双重拒绝
+`detour`）、独立缓存、无规则的私有引擎，只注入到该配置代理出站的拨号器（TCP 系 dialer 与
+hysteria2/tuic/quic/ssh 的 `resolve_server`）。它只解析当前配置的节点服务器域名，不参与路由分流、
+不服务 DNS 查询流量，因此既不存在跨配置解析泄漏，也不存在"解析节点域名需要走代理、走代理又
+需要解析节点域名"的环回。节点拨号器为严格模式：无可用专用解析器或解析失败时域名解析直接失败，
+不回退 `tokio::net::lookup_host` 等系统解析器；IP 字面量与 bootstrap 仍直连。配置/订阅下发时独占，
+未下发时默认回退内置国内 DoH（IP 形式，免 bootstrap），`proxy_server_nameserver_fallback = false`
+可关闭回退。主 DNS 引擎保持 Real-IP 语义，fake-IP 已退役。
 
 ```mermaid
-sequenceDiagram
 sequenceDiagram
     participant E as DnsEngine
     participant RU as DnsRouter
@@ -94,7 +99,7 @@ sequenceDiagram
     participant OB as 出站代理
     participant U as DNS 上游
 
-    E->>E: hosts / cache / fakeip 命中?
+    E->>E: hosts / cache 命中? (Real-IP，无 fake-ip)
     E->>RU: 规则 → server 组
     RU->>X: exchange(query)
     alt 无 detour
@@ -120,15 +125,28 @@ sequenceDiagram
 | TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/IPv6 TCP 终止 + UDP session 桥接 |
 | UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH/tor/wireguard 显式不支持 |
 
+### 4.1 TUN 数据路径不变量
+
+- `LinuxTunDevice` 以 `O_NONBLOCK` 打开 `/dev/net/tun`；无包可读时立即返回 `None`，否则
+  `drain_device` 会占住任务，使 `pump_outbound` / `pump_udp` 永远收不到回包。
+- 每次 `write()` 只写一帧。TUN 设备把一次写视为一个 IP 包，多个回包拼接会被内核判为畸形帧并丢弃。
+- TCP 出站按 `MAX_TCP_SEGMENT_PAYLOAD = 1460` 分段，MSS 选项只在 SYN 段发出；UDP 超过
+  `MAX_UDP_PAYLOAD = 1472` 直接丢弃，避免 DF 帧超过 MTU 后在内核侧静默消失。
+- 设备 `open()` 自行设置 MTU、地址、`IFF_UP` 与 `rp_filter=0`，并通过最小 rtnetlink 实现安装
+  `default dev <tun> table N` 与 `fwmark → table` 规则；`auto_route` 默认开启，可用
+  `route_table` / `route_mark` / `route_rule_priority` 覆盖（默认 105 / `0x163` / 105）。
+  `Drop` 时移除规则，因此进程重启或设备重建后数据路径自愈，不依赖外部脚本。
+
 ## 5. 客观受限项（诚实边界，非功能缺失）
 
 sing-box 基准内的全部协议/传输/平台模块均已实现并通过编译、单测与 e2e。下列条目是**实现已完成但存在互通/环境边界**的部分，均已在代码与文档中显式标注，不以占位冒充完成：
 
 | 项目 | 实现状态 | 边界说明 |
 | --- | --- | --- |
-| TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/IPv6 TCP 握手 + UDP session + 出站桥接 e2e）；redirect/tproxy 透明入站已实现并接线到 router（TCP SO_ORIGINAL_DST / TPROXY 本地地址，UDP IP_RECVORIGDSTADDR） | 真内核 TUN 设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面。redirect TCP 已在隔离 netns 用真 iptables REDIRECT 端到端验证；TPROXY 绑定已验证但本沙箱缺 `xt_TPROXY` 内核模块无法做完整转发；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成（需特权安装）。非 Linux 目标编译为显式 `Unsupported` |
+| TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/IPv6 TCP 握手 + UDP session + 出站桥接 e2e）；非阻塞读、逐帧写、MSS/MTU 分段与进程内 rtnetlink 策略路由已接线；redirect/tproxy 透明入站已实现并接线到 router（TCP SO_ORIGINAL_DST / TPROXY 本地地址，UDP IP_RECVORIGDSTADDR） | 真内核 TUN 设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面。redirect TCP 已在隔离 netns 用真 iptables REDIRECT 端到端验证；TPROXY 绑定已验证但本沙箱缺 `xt_TPROXY` 内核模块无法做完整转发；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成（需特权安装）。非 Linux 目标编译为显式 `Unsupported` |
 | wireguard | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation/92B response、MAC1 + MAC2/cookie、ChaCha20-Poly1305 传输 | 已用独立实现生成的字节级握手向量验证 initiation/response/chain key/transport keys 完全一致；本端不主动发 cookie reply（仅消费对端发送的），普通握手不受影响 |
 | REALITY / uTLS | 手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证/密钥调度，10 单测 | 认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通 |
+| Geo 分流 | `geoip` / `geosite` 规则与 legacy `.dat` 解析已实现 | 必须配置 `[route.geoip.path]` / `[route.geosite.path]`；缺库时规则不命中并落入 `final`，启动时告警（递归检查路由/DNS/嵌套规则） |
 | tor | SOCKS5→Tor SocksPort + .onion 域名透传 e2e | Tor 进程监管交外部 supervisor（executable_path/torrc 配置对齐） |
 | hysteria v1 | — | 上游 testing 分支已移除该协议目录，非当前基准 |
 
@@ -149,8 +167,9 @@ Linux 专属能力（`LinuxTunDevice`、`/proc` 进程反查、ICMP ping socket�
 `anovex-option/src/mihomo.rs` 提供 Mihomo/Clash YAML → ANOVEX TOML 的纯 Rust 转换（无外部
 二进制依赖），CLI 侧 `anovex convert --format mihomo` 与 `anovex import <url|file>` 复用同一条
 管线：读取（HTTP(S) 订阅 / 本地文件）→ 自动识别（YAML 或 sing-box JSON）→ 可选 base64 订阅
-解码 → 转换 → `Config::parse_str` 强制校验 → 原子写盘。未实现项（SSR/snell/hysteria v1、
-rule-providers、逻辑规则等）逐条输出 warning，不静默丢弃。
+解码 → 转换 → `Config::parse_str` 强制校验 → 原子写盘。已支持 `rule-providers`（`http`/`file`/
+`inline`，`yaml`/`text`/`srs`）与 `AND`/`OR`/`NOT` 逻辑规则；未实现项（SSR/snell/hysteria v1、
+`.mrs` 等）和 legacy `fake-ip` 逐条输出 warning 并跳过，不静默丢弃。
 
 内置 WebUI 由 `experimental.clash_api` 驱动，静态资源通过 `include_dir` 编译进二进制。
 未显式配置 `external_controller` 时默认监听 `127.0.0.1:9090`（高位端口，无需 root），

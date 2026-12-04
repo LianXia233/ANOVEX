@@ -1,5 +1,7 @@
 # Development Session Log
 
+> 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警及 fake-IP 退役。
+
 ## 2026-12-04 WebUI 全量接线合并 + 协议全特性增强 + 文档同步
 - **WebUI 与安全加固（PR #2 合并 + `75b0bc9`）**：
   - 修复 Codex Review 遗留项：备份目录路径遍历隔离（`resolve_backup_path` + `ProfileStore::is_safe_id`）、`/proxy` 透明代理状态如实上报、`dns.enable = false` 彻底移除 DNS 配置段、刷新启用中订阅后自动触发 `--supervise` 重启、后台订阅自动更新调度器（`spawn_profile_scheduler`）。

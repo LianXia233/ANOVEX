@@ -4,5 +4,6 @@
 - 测试：`cargo test --workspace -j 2` 全绿（`anovex-api` 8 项、`anovex-protocol` 85 单测 + 5 TUN E2E、`anovex-route` 5 项、`anovex-dns` 44+2 项、`anovex-match` 18+5 项、`anovex-runtime` `clash_api_e2e` 3 项 + `clash_system_e2e` 2 项等；Windows 本地单测与 E2E 全绿，TUN/接管受非 Linux 限制显式返回 `Unsupported`）
 - Clippy：`cargo clippy --workspace --all-targets -- -D warnings` 通过（严格模式无告警）
 - 格式：`cargo fmt --all --check` 通过
-- 已知边界：redirect/tproxy 入站已实现（redirect TCP 真 iptables REDIRECT netns 端到端通过，TPROXY 绑定已验证但无 xt_TPROXY 内核模块无法做完整转发）；真内核 TUN 需 CAP_NET_ADMIN；入站 shadowtls/ssh 仍为 PLANNED；Mihomo 转换对 SSR/snell/hysteria v1/.mrs 逐条 warning 跳过。均属诚实边界，见 ARCHITECTURE.md 第 5 节
+- 运行时链路：VMess 与 V2Fly/sing-vmess 线格式对齐；DNS profile 隔离与节点域名严格直连解析器已接线；TUN 非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与 rtnetlink 策略路由已落地；代理组 UDP session 委托与 Geo 缺库告警已覆盖
+- 已知边界：redirect/tproxy 入站已实现（redirect TCP 真 iptables REDIRECT netns 端到端通过，TPROXY 绑定已验证但无 xt_TPROXY 内核模块无法做完整转发）；真内核 TUN 需 CAP_NET_ADMIN（特权路由环境已端到端验证，CI/sandbox 仅 MemoryTunDevice）；入站 shadowtls/ssh 仍为 PLANNED；Mihomo 转换对 SSR/snell/hysteria v1/.mrs 与 VLESS reality-opts 逐条 warning 跳过；fake-IP 已退役，legacy 配置仅跳过告警；Geo 规则需外部 `.dat` 路径，缺失时告警并落入 final；`vmess_interop` 用例依赖外部 sing-vmess 参考服务，未启动时该用例失败非回归。均属诚实边界，见 ARCHITECTURE.md 第 5 节
 - 交叉构建：musl 静态二进制 `x86_64-unknown-linux-musl` release 构建通过（修正 `libc::Ioctl` 类型以兼容 musl 的 ioctl request 签名）；适用于 ImmortalWrt/musl 目标

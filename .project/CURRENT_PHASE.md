@@ -8,9 +8,9 @@
 
 | 维度 | 内容 |
 | :--- | :--- |
-| **当前阶段** | 核心协议全特性、WebUI 托管与文档对齐已完成；剩余零散 `PLANNED` 项按需推进 |
+| **当前阶段** | 核心协议全特性、WebUI 托管与运行时链路修复已完成；剩余零散 `PLANNED` 项按需推进 |
 | **阶段目标** | 保持全工作区零警告与真实 E2E 覆盖，逐步补齐剩余入站协议与路由匹配数据源 |
-| **当前阻塞/限制** | Linux 特权能力（内核 TUN / Redirect / TProxy / 系统 DNS 接管）需 `CAP_NET_ADMIN` / `root`；`quic`/`h3` DNS detour 不经 TCP 出站隧道（显式拒绝） |
+| **当前阻塞/限制** | Linux 特权能力（内核 TUN / Redirect / TProxy / 系统 DNS 接管）需 `CAP_NET_ADMIN` / `root`；`quic` / `h3` DNS detour 经出站 UDP 会话，不经 TCP 出站隧道；Geo 规则需外部 `.dat` 路径，缺失时告警并落入 `final` |
 | **验收标准** | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 及全套 E2E / 单元测试全部通过 |
 
 ---
@@ -20,14 +20,15 @@
 - **跨平台构建与配置转换**
   - Windows / Linux 双平台编译与 CI 验证（`windows-portability`、`cross-compile`）；Android (`aarch64-linux-android`) 交叉编译验证
   - Mihomo/Clash YAML → TOML 转换与 CLI `convert` / `import`（支持本地文件、订阅 URL 与 base64 分享链接，解析 `Subscription-Userinfo`，支持 `rule-providers` + `RULE-SET` 与 `AND`/`OR`/`NOT` 逻辑规则）
-  - 配置诚实边界校验 `reject_ignored_fields`（显式拒绝未接线的 TUN `sniff` 等字段）
+  - 配置诚实边界校验 `reject_ignored_fields`（未接线字段显式拒绝；TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 已实现并接受，TUN `sniff` 仍拒绝）
 - **全协议与扩展特性**
   - **入站**：`socks` / `http` / `mixed` / `direct` / `tun`（双栈 IPv4/IPv6 TCP+UDP）/ `shadowsocks`（含 SS-2022 + 0-RTT）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + REALITY）/ `vmess` / `naive` / `anytls` / `hysteria2` / `tuic` v5
   - **出站**：`direct` / `block` / `socks` / `http` / `shadowsocks`（含 `2022-blake3-*` + SIP003 `v2ray-plugin`/`obfs-local`）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + Xray 原生兼容 `vless.tls.reality` + `tls.utls`）/ `vmess`（含 `chacha20-poly1305` / `none` / `zero`）/ `naive` / `anytls` / `hysteria2`（含端口跳跃 `server_ports` / `hop_interval`）/ `tuic` v5（含 `0-RTT` + `udp_over_stream`）/ `shadowtls` v3 / `ssh` / `tor` / `wireguard`
   - **传输层**：`tcp` / `ws` / `httpupgrade` / `http` / `grpc` / `http2` / `quic`
+  - **运行时链路修复**：VMess 请求头/KDF/分块长度对齐 V2Fly 与 sing-vmess；TUN 非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈；代理组 UDP session 委托；Geo 规则缺库显式告警
 - **DNS、路由与代理组**
-  - 全链路 DNS 引擎（UDP / TCP / DoT / DoH / DoQ / DoH3，支持 6 种传输 detour 与 `proxy_server_nameserver` 节点域名直连解析）
-  - 路由规则、SRS/Geo 数据、`SelectorGroup` / `LoadBalanceGroup` / `UrlTestGroup`（真实隧道 HTTP 测速）
+  - 全链路 DNS 引擎（UDP / TCP / DoT / DoH / DoQ / DoH3，Real-IP DNS 且 fake-IP 已退役；6 种传输 detour；节点域名专用解析器按 profile 隔离、禁 detour、配置/订阅独占，未下发时默认直连 DoH 回退且可关闭，严格拨号不回退系统解析器）
+  - 路由规则、SRS/Geo 数据、Geo 缺库告警、`SelectorGroup` / `LoadBalanceGroup` / `UrlTestGroup`（真实隧道 HTTP 测速）与 UDP session 委托
 - **Runtime、API 与内置 WebUI**
   - 内置 WebUI（默认监听 `127.0.0.1:9090` `/anovex/`），支持配置热重载、订阅导入/更新、节点切换与测速、`allowInsecure` 开关及真实 DNS/TUN/Mode 状态展示
   - REST / Clash / v2ray API 与优雅退出、Recovery 自愈

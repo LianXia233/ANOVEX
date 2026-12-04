@@ -9,12 +9,12 @@
 
 以 `SagerNet/sing-box`、`MetaCubeX/mihomo` 与 `XTLS/Xray-core` 为功能基准，使用 **Rust + Tokio + TOML** 从底层构建一个独立、生产级的网络代理与网络管理核心：
 
-1. **原生 DNS 引擎**：报文编解码、缓存/乐观刷新/持久化、分流、全 6 种传输（UDP/TCP/DoT/DoH/DoQ/DoH3）及其 `detour`、节点专用 `proxy_server_nameserver`。
+1. **原生 DNS 引擎**：报文编解码、缓存/乐观刷新/持久化、Real-IP 分流、全 6 种传输（UDP/TCP/DoT/DoH/DoQ/DoH3）及其 `detour`、按配置隔离并严格直连的节点专用 `proxy_server_nameserver`；legacy fake-ip 已退役。
 2. **平台 DNS 接管**：Linux `nftables` / `iptables` 事务式接管（权限/后端探测、字节级备份、回读验证、失败回滚、`--simulate`）。
 3. **原生异步网络探针**：DNS / TCP / TLS / HTTP / ICMP 分阶段计时、HTTP 吞吐测量、并发限流、单飞合并与统计。
 4. **完整协议栈、路由与自愈**：主流入站/出站/传输层、规则与规则集（JSON/SRS/GeoIP/GeoSite）、代理组与自愈引擎。
 5. **诚实边界**：禁止 TODO 占位、假数据、静默忽略未实现字段；未实现项在校验期或 API 显式报错。
-6. **工程门禁**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、GitHub Actions（Node 24 兼容 `actions/checkout@v5`）全绿。
+6. **工程门禁**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、GitHub Actions（`actions/checkout@v7`、`upload-artifact@v7`、`download-artifact@v8`）全绿。
 
 ---
 
@@ -32,18 +32,18 @@
 - TOML 全量结构校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff（`load.rs`）+ `ReloadConfig` 恢复动作。
 - Mihomo/Clash YAML 转换器（`mihomo.rs`）与 `anovex import` 订阅导入（强制校验后落盘，不支持项逐条 warning）。
 - 域名 / IP / CIDR / 端口 / 网络 / 入站 / Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
-- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`。
-- 代理组：`selector`、`urltest`（支持真实穿透隧道 HTTP 测速）、`fallback`（手动）、`loadbalance`（轮询）。
+- 规则集支持 `inline` / `local` / `remote`（JSON source + sing-box 二进制 **SRS**）与 legacy `geoip.dat` / `geosite.dat`；Geo 规则必须配置 `[route.geoip.path]` / `[route.geosite.path]`，缺库时规则不命中并落入 `final`，启动日志明确告警。
+- 代理组：`selector`、`urltest`（支持真实穿透隧道 HTTP 测速）、`fallback`（手动）、`loadbalance`（轮询）；三类可选组均委托成员 `connect_udp_session()`，UDP 不再报 `does not support UDP sessions`。
 
 ### 3.2 DNS 引擎
 - 报文编解码、压缩指针、EDNS0、EDNS Client Subnet（RFC 7871）、截断。
-- LRU + 负缓存 + 乐观刷新（可配 `optimistic.interval`）+ 单飞合并 + `disable_expire` + `reverse_mapping` + FakeIP（v4/v6）+ `experimental.cache_file` 原子持久化。
-- 客户端与服务端：UDP / TCP / DoT / DoH（RFC 8484 GET/POST）/ DoQ / DoH3；**全部 6 种上游传输支持 `detour`**。
-- `dns.proxy_server_nameserver`：专用于解析出站节点域名的直连隔离解析器，支持 Mihomo URL 字符串与表格双格式，缺省回退内置国内 DoH。
+- LRU + 负缓存 + 乐观刷新（可配 `optimistic.interval`）+ 单飞合并 + `disable_expire` + `reverse_mapping` + `experimental.cache_file` 原子持久化；默认 Real-IP DNS，legacy `fakeip` 配置跳过并告警。
+- 客户端与服务端：UDP / TCP / DoT / DoH（RFC 8484 GET/POST）/ DoQ / DoH3；**全部 6 种上游传输支持 `detour`**，但节点专用解析器禁止 detour。
+- `dns.proxy_server_nameserver`：专用于解析当前配置出站节点域名的直连隔离解析器，支持 Mihomo URL 字符串与表格双格式；配置/订阅下发时独占，未下发时默认回退内置国内 DoH，`proxy_server_nameserver_fallback = false` 可关闭。节点拨号器严格模式，无可用解析器或解析失败时域名解析直接失败，不回退系统解析器。
 - 审计环 + 上游统计 + 热门域名排名 + `[dns.prewarm]` 预热任务 + 按客户端 IP（`source_ip_cidr`）分流。
 
 ### 3.3 协议与传输栈
-- **入站**：`socks`（TCP + UDP associate，15s 握手超时）、`http`（CONNECT + absolute-form，15s 握手超时）、`mixed`、`direct`、`shadowsocks`（经典 AEAD + 0-RTT 首包粘包保留 + UDP）、`trojan`、`vless`、`vmess`（AEAD：`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`）、`naive`、`anytls`、`hysteria2`、`tuic` v5、`tun`（Linux `smoltcp` IPv4/IPv6 TCP + UDP）、`redirect` / `tproxy`（Linux）。
+- **入站**：`socks`（TCP + UDP associate，15s 握手超时）、`http`（CONNECT + absolute-form，15s 握手超时）、`mixed`、`direct`、`shadowsocks`（经典 AEAD + 0-RTT 首包粘包保留 + UDP）、`trojan`、`vless`、`vmess`（AEAD：`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，与 sing-vmess 对拍）、`naive`、`anytls`、`hysteria2`、`tuic` v5、`tun`（Linux `smoltcp` IPv4/IPv6 TCP + UDP，非阻塞读/逐帧写/MSS 分段，进程内 rtnetlink 策略路由自愈）、`redirect` / `tproxy`（Linux）。
 - **出站**：`direct`、`block`、`socks5`、`http`、`shadowsocks`（经典 AEAD + **Shadowsocks-2022 `2022-blake3-*` TCP/UDP** + 原生 **SIP003 `v2ray-plugin` / `obfs-local`**）、`trojan`、`vless`（**`xtls-rprx-vision`** + **XUDP `CMD_MUX`** + **`tls.reality` Xray 互通** + **`tls.utls`**）、`vmess`（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`）、`naive`、`anytls`、`hysteria2`（含 **`server_ports` / `hop_interval` 端口跳跃**）、`tuic` v5（native / UoT / **`udp_over_stream`** / **`zero_rtt_handshake`**）、`shadowtls` v3、`ssh`、`tor`、`wireguard`（标准 BLAKE2s/MAC1/cookie）、`warp`（Cloudflare WARP 设备注册与 WireGuard 数据面）、`reality`。
 - **传输层**：`tcp`、`tls`、`ws`（RFC 6455）、`httpupgrade`、`http`（HTTP/1.1 streaming）、`grpc`、`http2`（CONNECT）、`quic`（v2rayquic）、`reality` + `utls`（`chrome` / `firefox` / `safari`）。
 
@@ -63,6 +63,8 @@
 | 历史协议 | `hysteria` v1、`shadowsocksr` | 上游已移除，`NOT_SUPPORTED` |
 | 平台能力 | Linux `TUN` / `redirect` / `tproxy` / DNS 接管 | 需 Linux + 特权/内核模块，非 Linux 显式返回 `Unsupported` |
 | TUN 数据面 | TUN `sniff` | 暂不支持，校验期显式拒绝（明文/透明入站默认支持 sniff） |
+| Geo 分流 | 规则存在但 `.dat` 未加载 | `geoip` / `geosite` 规则不命中，流量落入 `final`；启动日志告警并要求设置 `route.geoip.path` / `route.geosite.path` |
+| DNS | legacy `fakeip` | 引擎已退役假 IP；配置中的 fakeip 服务器/规则仅兼容识别，运行时跳过并告警 |
 | 匹配数据源 | 网络接口 / 网络类型匹配器 | 缺平台数据源，仍为 `PLANNED` |
 | Mihomo 转换 | `SSR` / `snell` / `hysteria` v1 / `.mrs` | 逐条 warning 跳过，不静默丢弃（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 已支持） |
 | WireGuard | Cookie reply 主动签发 | 仅消费对端 cookie reply，普通握手与互操作不受影响 |
@@ -75,6 +77,9 @@
 - 所有代理出站返回 `Box<dyn anovex_route::outbound::OutboundStream>`。
 - `OutboundTarget::resolve` 的 DNS 参数是 `Option<Arc<DnsEngine>>`，用 `.as_ref()`，不要 `.as_deref()`。
 - `[recovery]` 的退避参数必须 `> 0`。
+- TUN：`auto_route` 默认开启，由进程自己安装 `fwmark` 策略路由（默认 table 105 / mark `0x163` / priority 105）；外部脚本接管路由时应显式关闭。
+- VMess：请求头 ATYP 用 `IPv4=1 / Domain=2 / IPv6=3`，KDF 为嵌套 HMAC，chunk 长度字段为密文长度（含 16 字节 tag），响应头惰性读取并校验 `V`。
+- Geo 分流：`[[route.rules]]` 中的 `geoip`/`geosite` 必须有 `[route.geoip.path]` / `[route.geosite.path]` 指向实际 `.dat`，否则规则不命中并落入 `final`（现有启动告警）。
 - `Config::parse_str` 内部已执行语义校验；测试 cwd 为 crate 目录，证书路径写作 `tests/data/cert.pem`。
 - 提交身份须为 `LianXia233 <49828512+LianXia233@users.noreply.github.com>`；不提交任何令牌，push 使用临时 token URL。
 

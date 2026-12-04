@@ -16,7 +16,7 @@
 - [x] `DNS-027` `dns.reverse_mapping` 反向映射 + Clash `/connections` 主机名补全
 - [x] `DNS-026` / `DNS-027` / `DNS-028` / `DNS-030` DNS detour 全传输支持（TCP / DoT / UDP / DoH / DoQ / DoH3 经出站隧道 E2E）
 - [x] `DNS-025` DNS 组级 `strategy`（`prefer_ipv4`/`prefer_ipv6`/`ipv4_only`/`ipv6_only`）
-- [x] `DNS-024` `experimental.cache_file` 缓存持久化（DNS 缓存 + FakeIP 分配表 + `cache_id` 校验 + 原子落盘）
+- [x] `DNS-024` `experimental.cache_file` 缓存持久化（DNS 缓存；legacy `store_fakeip` 字段仅兼容保留 + `cache_id` 校验 + 原子落盘）
 - [x] `PROBE-002` ICMP/TCP Ping、丢包与抖动统计
 - [x] `PROBE-003` HTTP 下载/上传吞吐测试（`Check::Throughput`）
 - [x] `PROTO-001` `direct`/`block` 出站 + `socks`/`http`/`mixed`/`direct` 入站（TCP + UDP associate）+ `socks`/`http` 出站
@@ -56,6 +56,14 @@
 - [x] `PROTO-010` VLESS `xtls-rprx-vision` + XUDP（`CMD_MUX`）+ Xray 原生兼容 `vless.tls.reality`（Ed25519 + HMAC-SHA512）+ `tls.utls` 指纹
 - [x] `CFG-005` Mihomo 转换补齐 `rule-providers`（`http`/`file`/`inline`，支持 `yaml`/`text`/`srs` + `anovex-match` 加载器）与逻辑规则（`AND`/`OR`/`NOT` 含嵌套）
 - [x] `DOCS-001` 全仓文档美化排版与真实状态同步（`README.md`、`CHANGELOG.md`、`ROADMAP.md`、`docs/*`、`HANDOFF.md`、`.project/*`）
+
+## 2026-12-04 运行时链路修复
+- [x] VMess 出站请求头/KDF/分块长度与 V2Fly、sing-vmess 对齐，并与官方服务端对拍
+- [x] DNS profile 隔离：节点域名专用解析器、禁 detour、默认直连 DoH 回退可关闭、无解析器 fail-closed
+- [x] TUN 数据面：非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈
+- [x] selector / urltest / loadbalance UDP session 委托，消除分组 UDP 会话不支持
+- [x] Geo 规则缺库显式告警，规则引用与 `.dat` 路径状态不再静默漂移
+- [x] `DOCS-002` 全仓文档按代码现状收敛（`README.md`、`CHANGELOG.md`、`ROADMAP.md`、`HANDOFF.md`、`AGENTS.md`、`docs/*`、`.project/*`、`examples/config.toml`）
 
 ---
 

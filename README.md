@@ -22,13 +22,14 @@
 - **原生 DNS 引擎（`anovex-dns`）**
   - 自研报文编解码（压缩指针、EDNS0、EDNS Client Subnet / RFC 7871、扩展 RCODE）。
   - 支持 **UDP / TCP / DoT / DoH / DoQ / DoH3** 全部 6 种上游传输，且 **全部支持 `dns.servers[].detour` 经任意出站隧道转发**（`quic` / `h3` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`）。
-  - **节点域名解析 `dns.proxy_server_nameserver`**（Mihomo `proxy-server-nameserver` 语义）：订阅/配置下发的 DoH/DoT 解析器专用于解析出站节点服务器域名，仅直连（禁 detour）杜绝环回；未下发时回退内置国内 DoH。
+  - **节点域名解析 `dns.proxy_server_nameserver`**（Mihomo `proxy-server-nameserver` 语义）：订阅/配置下发的 DoH/DoT/DoQ/DoH3/UDP/TCP 解析器专用于解析当前配置的出站节点服务器域名；专用引擎按 profile 隔离、仅直连（禁 detour）、独立缓存、无规则。配置/订阅下发时独占；未下发时默认回退内置国内 DoH，`proxy_server_nameserver_fallback = false` 可关闭回退。节点拨号器为严格模式：没有任何专用解析器或解析失败时域名解析直接失败，不回退系统解析器，避免跨配置解析泄漏与解析环回。
   - 内置 **UDP / TCP / DoT / DoH（RFC 8484 GET/POST）** DNS 服务端。
-  - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + FakeIP（v4/v6）+ `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
+  - **默认 Real-IP DNS**：DNS 始终返回真实上游 A/AAAA，配合入站 sniff 做域名规则匹配；legacy `fakeip` 配置仅作兼容识别，运行时跳过并告警，不再分配假 IP。
+  - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
 - **完整代理协议与传输栈（`anovex-protocol`）**
   - 入站与出站全覆盖主流 TCP/UDP 与 QUIC 协议（详见下方[协议矩阵](#协议支持矩阵)）。
   - 支持 `tcp` / `tls` / `ws`（RFC 6455）/ `httpupgrade` / `http`（HTTP/1.1 streaming）/ `http2`（CONNECT）/ `grpc`（Hunk over h2）/ `quic`（v2rayquic）/ `reality` + `utls`。
-  - 内置 **TUN userspace 协议栈**（基于 `smoltcp`，支持 IPv4/IPv6 TCP 终止与 IPv4/IPv6 UDP 会话转发）。
+  - 内置 **TUN userspace 协议栈**（基于 `smoltcp`，支持 IPv4/IPv6 TCP 终止与 IPv4/IPv6 UDP 会话转发）：非阻塞收包、每帧一次写入、按 MSS 分段与 MTU 约束；进程内通过 rtnetlink 自配地址、`fwmark` 策略路由与 `rp_filter`，TUN 重建/进程重启后自愈。
 - **路由与匹配引擎（`anovex-match`、`anovex-route`）**
   - 域名（exact / suffix / keyword / regex）、IP CIDR、端口、网络、入站、Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
   - 规则集支持 `inline` / `local` / `remote`（JSON source 与 sing-box 二进制 **SRS**）及 legacy `geoip.dat` / `geosite.dat`。
@@ -42,7 +43,7 @@
   - **DNS 引擎观测视图**（对齐 AtomDNS 能力集）：上游延迟/失败/成功率、缓存命中比、热门域名排名、查询日志与清缓存，数据来自内核审计环（不记录客户端 IP）。
   - **v2ray StatsService gRPC API**（`experimental.v2ray_api`，手写 protobuf over h2，支持 `GetStats` / `QueryStats` / `ListStats`）。
 - **配置迁移（`anovex convert` / `anovex import`）**
-  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy/fake-ip）与 TUN 映射；不支持项逐条告警而非静默丢弃。
+  - sing-box JSON → TOML，以及 **MetaCubeX/mihomo（Clash.Meta）YAML → TOML**：监听端口、ss/vmess/vless/trojan/hysteria2/tuic/socks5/http/wireguard/ssh 代理、`select/url-test/fallback/load-balance` 分组、常用规则（DOMAIN*/IP-CIDR/GEOIP/GEOSITE/PROCESS-NAME/MATCH）、DNS（nameserver/proxy-server-nameserver/nameserver-policy；legacy `fake-ip` 跳过并告警）与 TUN 映射；不支持项逐条告警而非静默丢弃。
   - `anovex import` 支持 http(s) 订阅链接（含 base64 订阅）导入并校验后落盘。
 - **严格配置与平台适配（`anovex-option`、`anovex-platform`）**
   - TOML 严格类型化解析、语义校验、环境变量覆盖（`ANOVEX_SECTION__FIELD`）、热加载 diff 及 sing-box JSON→TOML 转换。
@@ -62,7 +63,7 @@
 | **Shadowsocks** | ✅ | ✅ | 经典 AEAD（`aes-128/256-gcm`、`chacha20-ietf-poly1305`）+ **SS-2022**（`2022-blake3-*`）+ **SIP003**（`v2ray-plugin` / `obfs-local`），TCP + UDP |
 | **Trojan** | ✅ | ✅ | TLS + SHA-224，TCP + UoT + 多传输层 |
 | **VLESS** | ✅ | ✅ | TLS + UUID，支持 **`xtls-rprx-vision`**、**XUDP（`CMD_MUX`）**、**`tls.reality`（Xray 互通）+ `tls.utls`** 与多传输层 |
-| **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`），TCP + UDP |
+| **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`），TCP + UDP；请求头/KDF/分块长度对齐 V2Fly 规范，并与 sing-vmess 官方服务端对拍 |
 | **Naive** | ✅ | ✅ | HTTP/2 CONNECT over TLS + Basic 鉴权 |
 | **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证 + 多流会话 |
 | **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram + **端口跳跃（`server_ports` / `hop_interval`）** |
@@ -93,7 +94,7 @@ WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warps
 | `crates/anovex-route` | 路由表、Outbound trait、代理组（`selector` / `urltest` / `loadbalance` / `fallback`）、DNS detour 连接器 |
 | `crates/anovex-protocol` | 全部入站 / 出站协议、传输层（WS / HTTPUpgrade / HTTP / HTTP2 / gRPC / QUIC）与 TUN userspace 栈 |
 | `crates/anovex-recovery` | 自愈引擎（失败分类、退避策略、熔断器、动作执行与验证） |
-| `crates/anovex-platform` | Linux `/proc` 进程反查、nftables/iptables DNS 接管、TUN 设备抽象（非 Linux 显式 `Unsupported`） |
+| `crates/anovex-platform` | Linux `/proc` 进程反查、nftables/iptables DNS 接管、TUN 设备抽象与 rtnetlink 策略路由自编程（非 Linux 显式 `Unsupported`） |
 | `crates/anovex-api` | REST API、Clash 兼容 API + ANOVEX WebUI、v2ray StatsService gRPC API |
 | `crates/anovex-runtime` | 配置构建装配、运行时生命周期管理、Recovery 接线 |
 | `crates/anovex-cli` | `anovex` 二进制入口（`run` / `check` / `convert` / `import` / `probe` / `takeover`） |
@@ -173,6 +174,8 @@ anovex takeover --simulate
 - **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
 - **透明代理入站**：`redirect` / `tproxy` 已实现（TCP 走 `SO_ORIGINAL_DST` / TPROXY 本地地址恢复目标，UDP 走 `IP_RECVORIGDSTADDR`），但**内核转发规则需另行安装**（`anovex_platform::transparent::plan_rules` 生成 iptables/nft 命令）；TPROXY 需要内核 `xt_TPROXY` 模块，部分 nftables 环境下 REDIRECT UDP 无法恢复原始目标。非 Linux 平台显式返回 `Unsupported`。
 - **REALITY 兼容性**：`REALITY` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通。
+- **Geo 分流依赖数据库**：`geoip` / `geosite` 规则必须配合 `[route.geoip.path]` / `[route.geosite.path]` 加载 `.dat` 数据库；未配置路径时规则不命中并落入 `final` 出站，启动日志会明确告警（`geo rules are configured but no GeoIP/GeoSite database is loaded`）。
+- **Fake-IP 已退役**：引擎只返回真实 IP；导入配置中的 legacy `fakeip` 服务器/规则会被跳过并告警，不再参与分流。
 
 ---
 

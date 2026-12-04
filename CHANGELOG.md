@@ -3,7 +3,7 @@
 ## [0.1.1] - 2026-12-04（开发中）
 
 ### Fixed
-- **VMess 出站与标准实现互通**（实机定位，OnePixel 全部节点 `early eof` 根因）：修正请求头指令部分 4 处编码偏差与 1 处分块长度偏差，均对齐 V2Fly 规范与 sing-vmess / v2ray-core 实现。
+- **VMess 出站与标准实现互通**（实机定位，订阅节点 `early eof` 根因）：修正请求头指令部分 4 处编码偏差与 1 处分块长度偏差，均对齐 V2Fly 规范与 sing-vmess / v2ray-core 实现。
   - 响应认证字节 `V` 由 16 字节改为规范要求的 **1 字节**（`RequestHeader.response_v: [u8;16] → u8`）。
   - 补齐 `P|S` 字节之后的 **1 字节 Reserved(0x00)**；`Security` 置于低 4 位，高 4 位写入随机 padding 长度（0–15）并追加对应随机填充字节。
   - 地址类型改用 VMess 编码 **`IPv4=0x01 / Domain=0x02 / IPv6=0x03`**，不再复用 Shadowsocks 的 SOCKS5 编码（`Domain=3 / IPv6=4`）；此前服务端会把域名按 IPv6 解析并直接断连。
@@ -17,6 +17,9 @@
 - **节点域名解析禁止回退系统 DNS**（跨配置泄漏与解析环回）：`DirectDialer` 新增 `strict_resolver` 与 `new_strict()`；全部代理出站（vmess/vless/trojan/ss/ss2022/shadowsocks-tls/reality/anytls/naive/socks5/http/tor + hysteria2/tuic/quic/ssh 的 `resolve_server`）在当前配置没有可用 `proxy_server_nameserver` 时**显式失败**，不再静默经 `tokio::net::lookup_host` 走系统解析器——那会让节点域名绕过本机场下发的 DNS（跨配置解析）并可能经代理成环。
 - **机场下发的 DNS 强制直连**（防御纵深）：除配置校验层拒绝 `detour` 外，`build_proxy_server_resolver` 在运行期对任何带 `detour` 的 `proxy_server_nameserver` 硬失败，避免手改配置绕过校验后把解析请求隧道进代理形成死循环；bootstrap 解析器使用纯 IP 字面量 + 无 resolver 的 `DirectDialer`，严格直连。
 - 修复 `anovex-dns` 测试编译错误（`DnsRouter::new` 多传一个 `None` 参数，geo 经 `.with_geo()` 挂载）。
+- **TUN 数据面三处叠加缺陷修复**：`/dev/net/tun` 改用 `O_NONBLOCK`（阻塞读会永久占住 `drain_device`，使回包泵无法运行）；每帧一次 `write()`（多响应拼接会被内核当作畸形帧丢弃）；出站按 1460 字节分段且 MSS 选项仅在 SYN 发出，UDP 超 1472 字节丢弃，避免超过 MTU 的 DF 帧被静默丢弃。
+- **Geo 分流静默退化修复**：配置存在 `geoip`/`geosite` 规则但未加载 `.dat` 数据库时，启动时明确告警并提示设置 `route.geoip.path` / `route.geosite.path`；该告警递归检查嵌套规则与 DNS 规则，不再让分流无声地落入 `final` 出站。
+- **Fake-IP 退役**：运行时跳过 legacy `fakeip` 服务器/规则并告警，DNS 始终返回真实上游地址；导入与 WebUI 仅保留兼容字段识别。
 
 ### Added & Improved
 - **WebUI 与内核全量接线**（PR #2 + 审查加固）：`/anovex` 与 `/anovex/api/*`、订阅导入/定时自动更新调度器、`Subscription-Userinfo` 流量/到期解析、备份目录路径安全隔离、`anovex run --supervise` 自动重启、设置页「允许不安全连接（`allowInsecure`）」全局开关、出口 IP 与真实节点测速。
@@ -25,6 +28,8 @@
 - **VMess 加密套件扩展**：入站与出站新增 `chacha20-poly1305` 与 `none`/`zero`，并打通 `vmess://` 订阅 `scy` 字段解析。
 - **QUIC 系协议增强**：Hysteria2 新增端口跳跃（`server_ports` + `hop_interval` + `?mport=`）；TUIC v5 新增 `zero_rtt_handshake`（`into_0rtt()`）与 `udp_over_stream`。
 - **路由与入站稳定性**：`UrlTestGroup` 支持真实穿透隧道 HTTP 测速；明文 `socks` / `http` 入站增加 15s 握手读取超时。
+- **TUN 策略路由自愈**：新增最小 rtnetlink 实现，TUN 打开时进程内安装地址、UP、`rp_filter=0` 与 `fwmark` 策略路由（`auto_route` 默认开启，`route_table` / `route_mark` / `route_rule_priority` 可覆盖，默认 105 / `0x163` / 105），设备销毁时移除规则；不再依赖外部脚本，重启/respawn 后数据路径自愈。
+- **代理组 UDP 会话委托**：`selector` / `urltest` / `loadbalance` 补齐 `connect_udp_session()` 委托，修复 TUN/tproxy 下经组出站时的 `does not support UDP sessions`。
 
 ## [0.1.0] - 2026-12-03（开发中，未发布）
 ### Added

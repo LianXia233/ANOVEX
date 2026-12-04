@@ -4,23 +4,23 @@
 - 项目目标：以 SagerNet/sing-box 为功能基准，用 Rust + Tokio + TOML 原生重构一个独立、生产级的网络代理与网络管理核心
 - 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai）
 - 技术栈：Rust stable / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / smoltcp 0.11（proto-ipv4+ipv6）/ 自研 DNS 报文层
-- 当前阶段：sing-box 基准内可闭环模块完成；矩阵剩余入站 shadowtls/ssh（PLANNED）
+- 当前阶段：sing-box 基准内闭环模块完成；运行时链路已按代码与实机状态收敛（VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、Geo 缺库告警）；矩阵剩余入站 shadowtls/ssh（PLANNED）
 - 总体完成度：基准内核心 100%（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour/Mihomo 配置转换与订阅导入/内置 WebUI 默认高位端口）；入站 shadowtls/ssh 明确为 PLANNED，REALITY 认证 tag 与 Xray 原生不完全互通；Linux/Windows/Android 三平台编译验证（Android/Windows 为交叉 check）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master
-- 最新提交：本轮 feat：Mihomo/Clash YAML → TOML 转换 + 订阅导入（本地/URL/base64）+ 内置 WebUI 默认 127.0.0.1:9090 + 配置字段诚实边界（reject_ignored_fields）+ Windows/Android 交叉编译
-- 当前编译状态：`cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
-- 当前测试状态：`cargo test --workspace` 全绿（Linux；含 mihomo 转换单测 5、字段拒绝单测 6、mihomo 导入 runtime e2e 2）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
+- 最新提交：以 `git log -1 origin/master` 为准；运行时修复与 Geo 缺库告警已在 master
+- 当前编译状态：最近一次全量验证 `cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
+- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿（Linux；含 mihomo 转换单测 5、字段拒绝单测 6、mihomo 导入 runtime e2e 2）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
 - 已完成的核心功能：
-  - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector（anovex-common）
+  - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector / 节点域名严格解析器（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验（未实现字段显式拒绝）、热加载 diff、sing-box JSON→TOML、**Mihomo/Clash YAML→TOML**（anovex-option）
   - **CLI 配置迁移：`convert`（auto/singbox/mihomo）+ `import`（本地文件 / HTTP(S) 订阅 / base64，校验后写盘）**（anovex-cli）
   - 域名/IP/端口/进程/用户匹配、规则编译、inline/local/remote 规则集、SRS 二进制、legacy GeoIP/GeoSite（anovex-match）
-  - DNS 报文/缓存（LRU、负缓存、乐观刷新(窗口可配)、单飞、disable_expire、cache_file 持久化、prewarm 预热）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、hosts/fakeip/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping/按客户端分流(source_ip_cidr)、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（专用直连引擎 + 出站注入 + 国内 DoH 回退）、审计/上游统计/域名排名 + Clash API /dns/upstreams + WebUI「DNS 引擎」视图（anovex-dns）
-  - Linux/Android /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）（anovex-platform）
-  - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP（anovex-protocol）
-  - 路由规则、selector/urltest/loadbalance/fallback、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
-- 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider（显式 warning）
-- 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面
+  - DNS 报文/缓存（LRU、负缓存、乐观刷新(窗口可配)、单飞、disable_expire、cache_file 持久化、prewarm 预热）、UDP/TCP/DoT/DoH/DoQ/DoH3 客户端、Real-IP DNS（fake-IP 已退役）、hosts/分组 strategy/detour(udp/tcp/tls/https/quic/h3)/reverse_mapping/按客户端分流(source_ip_cidr)、UDP/TCP/DoT/DoH 服务端、节点域名解析 proxy_server_nameserver（profile 隔离专用直连引擎 + 出站严格注入 + 默认国内 DoH 回退可关闭）、审计/上游统计/域名排名 + Clash API /dns/upstreams + WebUI「DNS 引擎」视图（anovex-dns）
+  - Linux/Android /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）与最小 rtnetlink 策略路由自编程（anovex-platform）
+  - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/TUN；出站：direct/block/socks/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP，非阻塞读/逐帧写/MSS 分段/UDP MTU 上界（anovex-protocol）
+  - 路由规则、selector/urltest/loadbalance/fallback（含 UDP session 委托）、Geo 缺库告警、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
+- 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
+- 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 数据库缺失时规则不命中并落入 final（已有启动告警）
 - 最近更新日期：2026-12-04
-- 下一步开发方向：入站 shadowtls v3 → 入站 ssh → 接口/网络类型匹配数据源
+- 下一步开发方向：入站 shadowtls v3 → 入站 ssh → 接口/网络类型匹配数据源；按需补齐 Geo 数据自动发现
