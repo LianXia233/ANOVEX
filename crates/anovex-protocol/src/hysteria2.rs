@@ -325,14 +325,12 @@ impl Hysteria2Outbound {
                 OutboundError::Resolve(format!("hysteria2 server `{host}` has no address"))
             });
         }
-        let mut addrs = tokio::net::lookup_host((host.clone(), port))
-            .await
-            .map_err(|e| {
-                OutboundError::Resolve(format!("resolve hysteria2 server `{host}`: {e}"))
-            })?;
-        addrs.next().ok_or_else(|| {
-            OutboundError::Resolve(format!("hysteria2 server `{host}` has no address"))
-        })
+        // No profile nameserver: fail closed instead of leaking the node domain to the
+        // system resolver (cross-profile leakage / possible proxy loop).
+        Err(OutboundError::Resolve(format!(
+            "refusing to resolve hysteria2 server `{host}` through the system resolver: \
+             this profile has no proxy-server nameserver"
+        )))
     }
 
     /// Establishes a fresh QUIC connection and completes the HTTP/3 authentication exchange.

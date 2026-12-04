@@ -335,12 +335,12 @@ impl TuicOutbound {
                 OutboundError::Resolve(format!("tuic server `{host}` has no address"))
             });
         }
-        let mut addrs = tokio::net::lookup_host((host.clone(), port))
-            .await
-            .map_err(|e| OutboundError::Resolve(format!("resolve tuic server `{host}`: {e}")))?;
-        addrs
-            .next()
-            .ok_or_else(|| OutboundError::Resolve(format!("tuic server `{host}` has no address")))
+        // No profile nameserver: fail closed instead of leaking the node domain to the
+        // system resolver (cross-profile leakage / possible proxy loop).
+        Err(OutboundError::Resolve(format!(
+            "refusing to resolve tuic server `{host}` through the system resolver: \
+             this profile has no proxy-server nameserver"
+        )))
     }
 
     /// Establishes a fresh QUIC connection and completes the TUIC authentication exchange.

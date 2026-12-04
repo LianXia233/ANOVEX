@@ -703,8 +703,15 @@ impl ShadowsocksOutbound {
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
-        if let Some(resolver) = resolver {
-            self.dialer = DirectDialer::new_with_resolver("ss-out", self.timeout, resolver);
+        match resolver {
+            Some(resolver) => {
+                self.dialer = DirectDialer::new_with_resolver("ss-out", self.timeout, resolver);
+            }
+            // No profile nameserver: fail closed instead of leaking the node domain to the
+            // system resolver (cross-profile leakage / possible proxy loop).
+            None => {
+                self.dialer = DirectDialer::new_strict("ss-out", self.timeout);
+            }
         }
         self
     }

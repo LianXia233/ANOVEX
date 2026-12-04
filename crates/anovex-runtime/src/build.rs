@@ -823,6 +823,17 @@ fn build_proxy_server_resolver(
     let empty_registry: OutboundRegistry = Arc::new(RwLock::new(HashMap::new()));
     let mut upstreams: Vec<Arc<dyn Exchange>> = Vec::with_capacity(servers.len());
     for server in &servers {
+        // Defence in depth: validation already rejects `detour` on a proxy-server nameserver,
+        // but a bypassed/hand-edited config must fail hard here rather than silently tunnel the
+        // lookup through a proxy — that would resolve the node domain via the very proxy it is
+        // needed to reach (resolution loop).
+        if let Some(detour) = server.detour.as_deref() {
+            return Err(BuildError::Config(format!(
+                "dns.proxy_server_nameserver[{}] must resolve DIRECT: detour `{detour}` would \
+                 create a resolution loop through the proxy",
+                server.tag
+            )));
+        }
         let kind = transport_type(server);
         let exchange = build_exchange_with_bootstrap(
             server,
@@ -2049,5 +2060,51 @@ final = "direct"
         );
         // A domain from a DIFFERENT provider must never appear.
         assert!(!hosts.iter().any(|h| h.contains("other-provider")));
+    }
+
+    /// Two different subscriptions must produce disjoint node-domain scopes: applying profile B
+    /// can never leave profile A's node domains resolvable through B's nameserver.
+    #[test]
+    fn node_host_scopes_of_two_profiles_are_disjoint() {
+        let profile_a = r#"
+[[outbounds]]
+tag = "a1"
+type = "trojan"
+server = "node-a1.airport-a.test"
+server_port = 443
+password = "pw"
+tls.enabled = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        let profile_b = r#"
+[[outbounds]]
+tag = "b1"
+type = "trojan"
+server = "node-b1.airport-b.test"
+server_port = 443
+password = "pw"
+tls.enabled = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        let a = collect_node_hosts(&Config::parse_str(profile_a).expect("profile A parses"));
+        let b = collect_node_hosts(&Config::parse_str(profile_b).expect("profile B parses"));
+        assert!(
+            a.is_disjoint(&b),
+            "scopes must not overlap: a={a:?} b={b:?}"
+        );
+        assert!(!b.contains("node-a1.airport-a.test"));
+        assert!(!a.contains("node-b1.airport-b.test"));
     }
 }

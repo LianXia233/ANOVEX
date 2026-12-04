@@ -199,12 +199,12 @@ impl QuicClient {
                 OutboundError::Resolve(format!("quic server `{host}` has no address"))
             });
         }
-        let mut addrs = tokio::net::lookup_host((host.clone(), port))
-            .await
-            .map_err(|e| OutboundError::Resolve(format!("resolve quic server `{host}`: {e}")))?;
-        addrs
-            .next()
-            .ok_or_else(|| OutboundError::Resolve(format!("quic server `{host}` has no address")))
+        // No profile nameserver: fail closed instead of leaking the node domain to the
+        // system resolver (cross-profile leakage / possible proxy loop).
+        Err(OutboundError::Resolve(format!(
+            "refusing to resolve quic server `{host}` through the system resolver: \
+             this profile has no proxy-server nameserver"
+        )))
     }
 
     async fn connection(&self) -> Result<Connection, OutboundError> {

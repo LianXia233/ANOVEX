@@ -152,7 +152,7 @@ impl VmessInbound {
         })?;
 
         // Send the response header before any payload (both TCP and UDP modes).
-        let response = encode_response_header(&header.response_v, &header.key, &header.iv);
+        let response = encode_response_header(header.response_v, &header.key, &header.iv);
         stream.write_all(&response).await?;
         stream.flush().await?;
 

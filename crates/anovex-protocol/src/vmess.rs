@@ -24,7 +24,6 @@ use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
 };
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -73,7 +72,8 @@ impl VmessCipher {
         }
     }
 
-    fn tag_len(self) -> usize {
+    /// AEAD tag overhead appended to each sealed chunk.
+    pub fn tag_len(self) -> usize {
         match self {
             Self::Aes128Gcm | Self::ChaCha20Poly1305 => 16,
             Self::None => 0,
@@ -146,28 +146,76 @@ fn open_chunk(
     }
 }
 const VERSION: u8 = 1;
-const MAX_CHUNK: usize = 16 * 1024;
+/// Maximum on-wire chunk length (2-byte length field, VMess spec caps it at 2^14).
+const MAX_CHUNK: usize = 1 << 14;
+/// Maximum plaintext bytes per chunk; the length field carries the *sealed* length.
+const MAX_CHUNK_PLAIN: usize = MAX_CHUNK - 16;
 
-type HmacSha256 = Hmac<Sha256>;
+/// HMAC block size for SHA-256 (also used for the nested chain).
+const HMAC_BLOCK: usize = 64;
 
-/// V2Fly KDF: chain HMAC-SHA256 over `paths`, then absorb the master key.
-pub fn kdf(key: &[u8], paths: &[&[u8]]) -> [u8; 32] {
-    let mut creator: Vec<u8> = {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").expect("hmac key");
-        mac.update(&[]);
-        mac.finalize().into_bytes().to_vec()
-    };
-    for path in paths {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&creator).expect("hmac key");
-        mac.update(path);
-        creator = mac.finalize().into_bytes().to_vec();
+fn sha256_hash(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// HMAC-SHA256 generalised over an arbitrary 32-byte "hash function", which is
+/// what the V2Fly `hMacCreator` chain requires: every level uses the *parent*
+/// HMAC as its compression function rather than the parent's output as a key.
+fn hmac_with<F>(hash: &F, key: &[u8], msg: &[u8]) -> [u8; 32]
+where
+    F: Fn(&[u8]) -> [u8; 32],
+{
+    let mut padded = [0u8; HMAC_BLOCK];
+    if key.len() > HMAC_BLOCK {
+        padded[..32].copy_from_slice(&hash(key));
+    } else {
+        padded[..key.len()].copy_from_slice(key);
     }
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(&creator).expect("hmac key");
-    mac.update(key);
-    let out = mac.finalize().into_bytes();
-    let mut result = [0u8; 32];
-    result.copy_from_slice(&out);
-    result
+    let mut ipad = [0x36u8; HMAC_BLOCK];
+    let mut opad = [0x5cu8; HMAC_BLOCK];
+    for i in 0..HMAC_BLOCK {
+        ipad[i] ^= padded[i];
+        opad[i] ^= padded[i];
+    }
+    let mut inner_input = Vec::with_capacity(HMAC_BLOCK + msg.len());
+    inner_input.extend_from_slice(&ipad);
+    inner_input.extend_from_slice(msg);
+    let inner = hash(&inner_input);
+    let mut outer_input = Vec::with_capacity(HMAC_BLOCK + 32);
+    outer_input.extend_from_slice(&opad);
+    outer_input.extend_from_slice(&inner);
+    hash(&outer_input)
+}
+
+/// Evaluates the nested HMAC chain for `levels` over `data`.
+/// `levels[0]` is the root salt (`"VMess AEAD KDF"`) keyed with plain SHA-256;
+/// each subsequent level wraps its parent as the hash function.
+fn kdf_chain(levels: &[&[u8]], data: &[u8]) -> [u8; 32] {
+    match levels {
+        [] => sha256_hash(data),
+        [root] => hmac_with(&sha256_hash, root, data),
+        _ => {
+            let (parent, key) = levels.split_at(levels.len() - 1);
+            let hash = |d: &[u8]| kdf_chain(parent, d);
+            hmac_with(&hash, key[0], data)
+        }
+    }
+}
+
+/// V2Fly KDF: nested HMAC-SHA256 chain over `paths`, then absorb the master key.
+///
+/// The reference implementation builds `hmac.New(parent.Create, value)`, i.e.
+/// each level is an HMAC whose *compression function* is the parent HMAC.
+/// Flattening that into "use the parent digest as the next key" produces
+/// entirely different output and makes every server reject the auth ID.
+pub fn kdf(key: &[u8], paths: &[&[u8]]) -> [u8; 32] {
+    let mut levels: Vec<&[u8]> = Vec::with_capacity(paths.len() + 1);
+    levels.push(b"VMess AEAD KDF");
+    levels.extend_from_slice(paths);
+    kdf_chain(&levels, key)
 }
 
 pub fn cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
@@ -296,11 +344,89 @@ fn resp_len_keys(resp_key: &[u8; 16], resp_iv: &[u8; 16]) -> ([u8; 16], [u8; 12]
 pub struct RequestHeader {
     pub iv: [u8; 16],
     pub key: [u8; 16],
-    pub response_v: [u8; 16],
+    /// Response authentication byte `V`. The VMess spec defines it as a single random byte, and
+    /// the server echoes it back in the response header.
+    pub response_v: u8,
     pub option: u8,
     pub security: u8,
     pub command: u8,
     pub target: SocksAddr,
+}
+
+/// VMess address types. These differ from SOCKS5 (`Domain=3, IPv6=4`) and must not be reused
+/// from the Shadowsocks codec.
+const ATYP_IPV4: u8 = 0x01;
+const ATYP_DOMAIN: u8 = 0x02;
+const ATYP_IPV6: u8 = 0x03;
+
+/// Encodes the VMess instruction address: `T | A` (no port; the port precedes the address).
+fn encode_vmess_addr(target: &SocksAddr, out: &mut Vec<u8>) {
+    match target {
+        SocksAddr::Ip(std::net::IpAddr::V4(ip), _) => {
+            out.push(ATYP_IPV4);
+            out.extend_from_slice(&ip.octets());
+        }
+        SocksAddr::Ip(std::net::IpAddr::V6(ip), _) => {
+            out.push(ATYP_IPV6);
+            out.extend_from_slice(&ip.octets());
+        }
+        SocksAddr::Domain(domain, _) => {
+            out.push(ATYP_DOMAIN);
+            out.push(domain.len() as u8);
+            out.extend_from_slice(domain.as_bytes());
+        }
+    }
+}
+
+fn decode_vmess_addr(buf: &[u8], port: u16) -> io::Result<SocksAddr> {
+    let (atyp, rest) = buf
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty vmess address"))?;
+    match *atyp {
+        ATYP_IPV4 => {
+            if rest.len() < 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short vmess ipv4",
+                ));
+            }
+            Ok(SocksAddr::Ip(
+                std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]).into(),
+                port,
+            ))
+        }
+        ATYP_IPV6 => {
+            if rest.len() < 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short vmess ipv6",
+                ));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&rest[..16]);
+            Ok(SocksAddr::Ip(std::net::Ipv6Addr::from(octets).into(), port))
+        }
+        ATYP_DOMAIN => {
+            let len = *rest
+                .first()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short vmess domain"))?
+                as usize;
+            if rest.len() < 1 + len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "short vmess domain body",
+                ));
+            }
+            Ok(SocksAddr::Domain(
+                String::from_utf8_lossy(&rest[1..1 + len]).into_owned(),
+                port,
+            ))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported vmess address type {other}"),
+        )),
+    }
 }
 
 /// Encodes the full AEAD request envelope: `EAuID | ALength | Nonce | AHeader`.
@@ -322,18 +448,27 @@ pub fn encode_request(uuid: &[u8; 16], header: &RequestHeader) -> io::Result<Vec
     let mut eauid = eauid_plain;
     aes_ecb_encrypt(&eauid_key[..16], &mut eauid)?;
 
-    // Instruction plaintext.
-    let mut body = Vec::with_capacity(64);
+    // Instruction plaintext. Layout per the VMess specification:
+    //   Version(1) | RequestIV(16) | RequestKey(16) | ResponseV(1) | Option(1)
+    //   | (PaddingLen<<4 | Security)(1) | Reserved(1, 0x00) | Command(1)
+    //   | Port(2, BE) | AddressType(1) | Address | Padding | FNV1a(4)
+    let mut body = Vec::with_capacity(96);
     body.push(VERSION);
     body.extend_from_slice(&header.iv);
     body.extend_from_slice(&header.key);
-    body.extend_from_slice(&header.response_v);
+    body.push(header.response_v);
     body.push(header.option);
-    body.push(header.security);
+    // Random header padding (0..=15), announced in the high nibble.
+    let padding_len = (rand::random::<u8>() & 0x0f) as usize;
+    body.push(((padding_len as u8) << 4) | (header.security & 0x0f));
+    body.push(0); // Reserved, must be zero.
     body.push(header.command);
     body.extend_from_slice(&header.target.port().to_be_bytes());
-    let addr = crate::shadow::encode_target(&header.target);
-    body.extend_from_slice(&addr[..addr.len() - 2]);
+    encode_vmess_addr(&header.target, &mut body);
+    if padding_len > 0 {
+        let padding: Vec<u8> = (0..padding_len).map(|_| rand::random::<u8>()).collect();
+        body.extend_from_slice(&padding);
+    }
     let checksum = fnv1a(&body);
     body.extend_from_slice(&checksum.to_be_bytes());
 
@@ -427,7 +562,8 @@ pub fn parse_request(prefix: &[u8], uuid: &[u8; 16]) -> io::Result<Option<(Reque
 }
 
 fn parse_instruction(body: &[u8]) -> io::Result<RequestHeader> {
-    if body.len() < 1 + 16 + 16 + 16 + 3 + 2 + 1 + 4 {
+    // Version(1) IV(16) Key(16) V(1) Option(1) P|S(1) Reserved(1) Cmd(1) Port(2) T(1) + FNV1a(4)
+    if body.len() < 1 + 16 + 16 + 1 + 1 + 1 + 1 + 1 + 2 + 1 + 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "vmess header too short",
@@ -450,15 +586,20 @@ fn parse_instruction(body: &[u8]) -> io::Result<RequestHeader> {
     iv.copy_from_slice(&body[1..17]);
     let mut key = [0u8; 16];
     key.copy_from_slice(&body[17..33]);
-    let mut response_v = [0u8; 16];
-    response_v.copy_from_slice(&body[33..49]);
-    let option = body[49];
-    let security = body[50];
-    let command = body[51];
-    let port = u16::from_be_bytes([body[52], body[53]]);
-    let mut addr = body[54..body.len() - 4].to_vec();
-    addr.extend_from_slice(&port.to_be_bytes());
-    let target = crate::shadow::decode_target(&addr)?;
+    let response_v = body[33];
+    let option = body[34];
+    let padding_len = (body[35] >> 4) as usize;
+    let security = body[35] & 0x0f;
+    // body[36] is the reserved byte and is ignored on read.
+    let command = body[37];
+    let port = u16::from_be_bytes([body[38], body[39]]);
+    // Address runs from 40 up to the checksum, minus any trailing padding.
+    let addr_end = body
+        .len()
+        .checked_sub(4 + padding_len)
+        .filter(|end| *end >= 40)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "vmess bad padding"))?;
+    let target = decode_vmess_addr(&body[40..addr_end], port)?;
     Ok(RequestHeader {
         iv,
         key,
@@ -470,7 +611,7 @@ fn parse_instruction(body: &[u8]) -> io::Result<RequestHeader> {
     })
 }
 
-pub fn encode_response_header(response_v: &[u8; 16], req_key: &[u8], req_iv: &[u8]) -> Vec<u8> {
+pub fn encode_response_header(response_v: u8, req_key: &[u8], req_iv: &[u8]) -> Vec<u8> {
     let mut resp_key = [0u8; 16];
     let mut resp_iv = [0u8; 16];
     resp_key.copy_from_slice(&Sha256::digest(req_key)[..16]);
@@ -479,7 +620,7 @@ pub fn encode_response_header(response_v: &[u8; 16], req_key: &[u8], req_iv: &[u
     let (hk, hn) = resp_header_keys(&resp_key, &resp_iv);
 
     // Content: responseV | opt | cmd | length(=0)
-    let content = [response_v[0], 0u8, 0u8, 0u8];
+    let content = [response_v, 0u8, 0u8, 0u8];
     let sealed_len = seal(&lk, &ln, &(content.len() as u16).to_be_bytes(), &[]).expect("seal");
     let sealed_body = seal(&hk, &hn, &content, &[]).expect("seal");
     let mut out = Vec::with_capacity(sealed_len.len() + sealed_body.len());
@@ -488,35 +629,148 @@ pub fn encode_response_header(response_v: &[u8; 16], req_key: &[u8], req_iv: &[u
     out
 }
 
+/// Response-header reader state, driven lazily from the chunk reader's first `poll_read`.
+///
+/// VMess servers commonly withhold the response header until they have seen the client's first
+/// application bytes (TLS ClientHello / HTTP request), so reading it eagerly inside `connect()`
+/// deadlocks against those servers. Reading it on the first read instead both matches the
+/// reference behaviour (sing-vmess / v2ray-core read it lazily) and removes the deadlock.
+pub struct ResponseHeaderState {
+    lk: [u8; 16],
+    ln: [u8; 12],
+    hk: [u8; 16],
+    hn: [u8; 12],
+    expect_v: u8,
+    len_buf: [u8; 18],
+    len_filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+}
+
+impl ResponseHeaderState {
+    pub fn new(req_key: &[u8; 16], req_iv: &[u8; 16], expect_v: u8) -> Self {
+        let mut resp_key = [0u8; 16];
+        let mut resp_iv = [0u8; 16];
+        resp_key.copy_from_slice(&Sha256::digest(req_key)[..16]);
+        resp_iv.copy_from_slice(&Sha256::digest(req_iv)[..16]);
+        let (lk, ln) = resp_len_keys(&resp_key, &resp_iv);
+        let (hk, hn) = resp_header_keys(&resp_key, &resp_iv);
+        Self {
+            lk,
+            ln,
+            hk,
+            hn,
+            expect_v,
+            len_buf: [0u8; 18],
+            len_filled: 0,
+            body: Vec::new(),
+            body_filled: 0,
+        }
+    }
+
+    /// Drives the state machine to completion. `Poll::Ready(Ok(()))` means the header has been
+    /// consumed and verified and the caller may proceed to read chunks.
+    pub fn poll_consume<R>(&mut self, inner: &mut R, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+    {
+        loop {
+            if self.body.is_empty() {
+                // Phase 1: sealed 2-byte length.
+                if self.len_filled < 18 {
+                    let mut rb = ReadBuf::new(&mut self.len_buf[self.len_filled..]);
+                    match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {}
+                    }
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "vmess response header truncated",
+                        )));
+                    }
+                    self.len_filled += n;
+                    if self.len_filled < 18 {
+                        continue;
+                    }
+                }
+                let len_plain = open(&self.lk, &self.ln, &self.len_buf, &[])?;
+                if len_plain.len() != 2 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vmess response length",
+                    )));
+                }
+                let m = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+                if m == 0 || m > MAX_CHUNK {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vmess response header length out of range",
+                    )));
+                }
+                self.body = vec![0u8; m + 16];
+                self.body_filled = 0;
+            }
+
+            // Phase 2: sealed body.
+            while self.body_filled < self.body.len() {
+                let mut rb = ReadBuf::new(&mut self.body[self.body_filled..]);
+                match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let n = rb.filled().len();
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vmess response body truncated",
+                    )));
+                }
+                self.body_filled += n;
+            }
+
+            let content = open(&self.hk, &self.hn, &self.body, &[])?;
+            // Content: V | opt | cmd | cmdLen | cmd
+            if content.len() < 4 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess response header too short",
+                )));
+            }
+            if content[0] != self.expect_v {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess response header V mismatch",
+                )));
+            }
+            let cmd_len = content[3] as usize;
+            if content.len() < 4 + cmd_len {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess response command truncated",
+                )));
+            }
+            return Poll::Ready(Ok(()));
+        }
+    }
+}
+
+/// Eagerly reads and verifies the response header. Kept for tests and callers that know the
+/// server answers immediately; the outbound path uses [`ResponseHeaderState`] lazily instead.
 pub async fn read_response_header<S>(
     stream: &mut S,
-    req_key: &[u8],
-    req_iv: &[u8],
+    req_key: &[u8; 16],
+    req_iv: &[u8; 16],
+    expect_v: u8,
 ) -> io::Result<()>
 where
     S: AsyncRead + Unpin,
 {
-    let mut resp_key = [0u8; 16];
-    let mut resp_iv = [0u8; 16];
-    resp_key.copy_from_slice(&Sha256::digest(req_key)[..16]);
-    resp_iv.copy_from_slice(&Sha256::digest(req_iv)[..16]);
-    let (lk, ln) = resp_len_keys(&resp_key, &resp_iv);
-    let (hk, hn) = resp_header_keys(&resp_key, &resp_iv);
-
-    let mut sealed_len = [0u8; 18];
-    stream.read_exact(&mut sealed_len).await?;
-    let len_plain = open(&lk, &ln, &sealed_len, &[])?;
-    if len_plain.len() != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "vmess response length",
-        ));
-    }
-    let m = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
-    let mut sealed_body = vec![0u8; m + 16];
-    stream.read_exact(&mut sealed_body).await?;
-    let _ = open(&hk, &hn, &sealed_body, &[])?;
-    Ok(())
+    let mut state = ResponseHeaderState::new(req_key, req_iv, expect_v);
+    std::future::poll_fn(|cx| state.poll_consume(stream, cx)).await
 }
 
 /// Chunk writer: 2-byte plaintext length, then AES-128-GCM(plaintext) with a counter nonce.
@@ -560,8 +814,10 @@ impl ChunkWriter {
     fn encode(&mut self, data: &[u8]) -> io::Result<()> {
         let nonce = self.nonce();
         let sealed = seal_chunk(self.cipher, &self.key, &nonce, data)?;
+        // The length field carries the *sealed* length (plaintext + AEAD tag), matching
+        // v2ray-core / sing-vmess where the AEAD codec sits inside the chunk-length codec.
         self.out
-            .extend_from_slice(&(data.len() as u16).to_be_bytes());
+            .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
         self.out.extend_from_slice(&sealed);
         self.counter = self.counter.wrapping_add(1);
         Ok(())
@@ -603,7 +859,7 @@ impl AsyncWrite for ChunkWriter {
                 Poll::Ready(()) => {}
             }
         }
-        let take = buf.len().min(MAX_CHUNK);
+        let take = buf.len().min(MAX_CHUNK_PLAIN);
         self.encode(&buf[..take])?;
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
@@ -645,6 +901,14 @@ pub struct ChunkReader {
     plain: Vec<u8>,
     pos: usize,
     eof: bool,
+    response_header: Option<ResponseHeaderState>,
+    /// Partially received sealed chunk. Must survive a `Poll::Pending` return, otherwise the
+    /// bytes already consumed from the socket are lost and the stream desynchronises.
+    pending_sealed: Vec<u8>,
+    pending_filled: usize,
+    /// Partially received 2-byte chunk length; same rationale as `pending_sealed`.
+    pending_len: [u8; 2],
+    pending_len_filled: usize,
 }
 
 impl ChunkReader {
@@ -667,7 +931,18 @@ impl ChunkReader {
             plain: Vec::new(),
             pos: 0,
             eof: false,
+            response_header: None,
+            pending_sealed: Vec::new(),
+            pending_filled: 0,
+            pending_len: [0u8; 2],
+            pending_len_filled: 0,
         }
+    }
+
+    /// Makes this reader consume the VMess response header before the first chunk.
+    pub fn with_response_header(mut self, state: ResponseHeaderState) -> Self {
+        self.response_header = Some(state);
+        self
     }
 
     fn nonce(&self) -> [u8; 12] {
@@ -684,57 +959,110 @@ impl AsyncRead for ChunkReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let Some(mut state) = this.response_header.take() {
+            match state.poll_consume(&mut this.inner, cx) {
+                Poll::Pending => {
+                    this.response_header = Some(state);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         loop {
-            if self.pos < self.plain.len() {
-                let take = (self.plain.len() - self.pos).min(buf.remaining());
-                buf.put_slice(&self.plain[self.pos..self.pos + take]);
-                self.pos += take;
+            if this.pos < this.plain.len() {
+                let take = (this.plain.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.plain[this.pos..this.pos + take]);
+                this.pos += take;
                 return Poll::Ready(Ok(()));
             }
-            if self.eof {
+            if this.eof {
                 return Poll::Ready(Ok(()));
             }
-            let mut len_buf = [0u8; 2];
-            let mut rb = ReadBuf::new(&mut len_buf);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rb)? {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
+            // The 2-byte length may arrive split across TCP segments, and a `Poll::Pending` return
+            // must not discard what was already read — otherwise the stream desynchronises and
+            // every later length field decodes as garbage.
+            while this.pending_len_filled < 2 {
+                let mut rb = ReadBuf::new(&mut this.pending_len[this.pending_len_filled..]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {}
+                }
+                let n = rb.filled().len();
+                if n == 0 {
+                    if this.pending_len_filled == 0 {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vmess stream ended mid-length",
+                    )));
+                }
+                this.pending_len_filled += n;
             }
-            if rb.filled().len() < 2 {
-                self.eof = true;
-                return Poll::Ready(Ok(()));
-            }
+            // NOTE: `pending_len_filled` is reset only after the chunk body is fully consumed.
+            // Resetting it here would make a `Poll::Pending` during the body read re-enter this
+            // loop and consume the *next* chunk's length, desynchronising the stream.
+            let len_buf = this.pending_len;
+            // Sealed length: plaintext + AEAD tag.
             let len = u16::from_be_bytes(len_buf) as usize;
             if len == 0 {
-                self.eof = true;
+                this.eof = true;
                 return Poll::Ready(Ok(()));
             }
-            if len > MAX_CHUNK {
+            // The length field carries the *sealed* size (plaintext + AEAD tag), so a peer that
+            // fills a full 2^14 plaintext chunk legitimately sends MAX_CHUNK + tag bytes.
+            if std::env::var("ANOVEX_VMESS_DEBUG").is_ok() {
+                eprintln!(
+                    "[vmess-len] counter={} len={} len_buf={:02x?} limit={}",
+                    this.counter,
+                    len,
+                    len_buf,
+                    MAX_CHUNK + this.cipher.tag_len()
+                );
+            }
+            if len > MAX_CHUNK + this.cipher.tag_len() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "vmess chunk too large",
                 )));
             }
-            let total = len + self.cipher.tag_len();
-            let mut sealed = vec![0u8; total];
-            let mut rb = ReadBuf::new(&mut sealed);
-            while rb.filled().len() < total {
-                match Pin::new(&mut self.inner).poll_read(cx, &mut rb)? {
+            let total = len;
+            if this.pending_sealed.len() != total {
+                this.pending_sealed = vec![0u8; total];
+                this.pending_filled = 0;
+            }
+            while this.pending_filled < total {
+                let mut rb = ReadBuf::new(&mut this.pending_sealed[this.pending_filled..]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(()) => {}
                 }
-                if rb.filled().is_empty() {
+                let n = rb.filled().len();
+                if n == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "vmess stream ended mid-chunk",
                     )));
                 }
+                this.pending_filled += n;
             }
-            let nonce = self.nonce();
-            let plain = open_chunk(self.cipher, &self.key, &nonce, &sealed)?;
-            self.counter = self.counter.wrapping_add(1);
-            self.plain = plain;
-            self.pos = 0;
+            let sealed = std::mem::take(&mut this.pending_sealed);
+            this.pending_filled = 0;
+            this.pending_len_filled = 0;
+            let nonce = this.nonce();
+            if std::env::var("ANOVEX_VMESS_DEBUG").is_ok() {
+                eprintln!(
+                    "[vmess-read] counter={} len={} len_buf={:02x?}",
+                    this.counter, len, len_buf
+                );
+            }
+            let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed)?;
+            this.counter = this.counter.wrapping_add(1);
+            this.plain = plain;
+            this.pos = 0;
         }
     }
 }
@@ -831,8 +1159,15 @@ impl VmessOutbound {
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
-        if let Some(resolver) = resolver {
-            self.dialer = DirectDialer::new_with_resolver("vmess-out", self.timeout, resolver);
+        match resolver {
+            Some(resolver) => {
+                self.dialer = DirectDialer::new_with_resolver("vmess-out", self.timeout, resolver);
+            }
+            // No profile nameserver: fail closed instead of leaking the node domain to the
+            // system resolver (cross-profile leakage / possible proxy loop).
+            None => {
+                self.dialer = DirectDialer::new_strict("vmess-out", self.timeout);
+            }
         }
         self
     }
@@ -942,6 +1277,7 @@ async fn vmess_chunk_stream(
     };
     let envelope = encode_request(&uuid, &header)
         .map_err(|e| OutboundError::Invalid(format!("vmess header: {e}")))?;
+    let resp_header = ResponseHeaderState::new(&header.key, &header.iv, header.response_v);
 
     if tls {
         let name = server_name
@@ -965,16 +1301,16 @@ async fn vmess_chunk_stream(
             .await
             .map_err(OutboundError::Io)?;
         tls_stream.flush().await.map_err(OutboundError::Io)?;
-        read_response_header(&mut tls_stream, &header.key, &header.iv)
-            .await
-            .map_err(OutboundError::Io)?;
+        // The response header is consumed lazily on the first read, not here: some servers only
+        // emit it after receiving the client's first application bytes.
         let (read_half, write_half) = tokio::io::split(tls_stream);
         let reader = SplitChunkReader::with_cipher(
             read_half,
             resp_key(&header.key),
             resp_iv(&header.iv),
             cipher,
-        );
+        )
+        .with_response_header(resp_header);
         let writer = SplitChunkWriter::with_cipher(write_half, header.key, header.iv, cipher);
         return Ok(Box::new(VmessStreamGeneric { reader, writer }));
     }
@@ -985,16 +1321,14 @@ async fn vmess_chunk_stream(
         .await
         .map_err(OutboundError::Io)?;
     stream.flush().await.map_err(OutboundError::Io)?;
-    read_response_header(&mut stream, &header.key, &header.iv)
-        .await
-        .map_err(OutboundError::Io)?;
     let (read_half, write_half) = stream.into_split();
     let reader = ChunkReader::with_cipher(
         read_half,
         resp_key(&header.key),
         resp_iv(&header.iv),
         cipher,
-    );
+    )
+    .with_response_header(resp_header);
     let writer = ChunkWriter::with_cipher(write_half, header.key, header.iv, cipher);
     Ok(Box::new(VmessStream::new(reader, writer)))
 }
@@ -1120,6 +1454,13 @@ pub struct SplitChunkReader<R> {
     plain: Vec<u8>,
     pos: usize,
     eof: bool,
+    response_header: Option<ResponseHeaderState>,
+    /// See [`ChunkReader::pending_sealed`].
+    pending_sealed: Vec<u8>,
+    pending_filled: usize,
+    /// See [`ChunkReader::pending_len`].
+    pending_len: [u8; 2],
+    pending_len_filled: usize,
 }
 
 impl<R> SplitChunkReader<R> {
@@ -1137,7 +1478,18 @@ impl<R> SplitChunkReader<R> {
             plain: Vec::new(),
             pos: 0,
             eof: false,
+            response_header: None,
+            pending_sealed: Vec::new(),
+            pending_filled: 0,
+            pending_len: [0u8; 2],
+            pending_len_filled: 0,
         }
+    }
+
+    /// Makes this reader consume the VMess response header before the first chunk.
+    pub fn with_response_header(mut self, state: ResponseHeaderState) -> Self {
+        self.response_header = Some(state);
+        self
     }
 }
 
@@ -1187,53 +1539,97 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let Some(mut state) = this.response_header.take() {
+            match state.poll_consume(&mut this.inner, cx) {
+                Poll::Pending => {
+                    this.response_header = Some(state);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         loop {
-            if self.pos < self.plain.len() {
-                let take = (self.plain.len() - self.pos).min(buf.remaining());
-                buf.put_slice(&self.plain[self.pos..self.pos + take]);
-                self.pos += take;
+            if this.pos < this.plain.len() {
+                let take = (this.plain.len() - this.pos).min(buf.remaining());
+                buf.put_slice(&this.plain[this.pos..this.pos + take]);
+                this.pos += take;
                 return Poll::Ready(Ok(()));
             }
-            if self.eof {
+            if this.eof {
                 return Poll::Ready(Ok(()));
             }
-            let mut len_buf = [0u8; 2];
-            let mut rb = ReadBuf::new(&mut len_buf);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rb)? {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
-            }
-            if rb.filled().len() < 2 {
-                self.eof = true;
-                return Poll::Ready(Ok(()));
-            }
-            let len = u16::from_be_bytes(len_buf) as usize;
-            if len == 0 {
-                self.eof = true;
-                return Poll::Ready(Ok(()));
-            }
-            let total = len + self.cipher.tag_len();
-            let mut sealed = vec![0u8; total];
-            let mut rb = ReadBuf::new(&mut sealed);
-            while rb.filled().len() < total {
-                match Pin::new(&mut self.inner).poll_read(cx, &mut rb)? {
+            // The 2-byte length may arrive split across TCP segments, and a `Poll::Pending` return
+            // must not discard what was already read — otherwise the stream desynchronises and
+            // every later length field decodes as garbage.
+            while this.pending_len_filled < 2 {
+                let mut rb = ReadBuf::new(&mut this.pending_len[this.pending_len_filled..]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(()) => {}
                 }
-                if rb.filled().is_empty() {
+                let n = rb.filled().len();
+                if n == 0 {
+                    if this.pending_len_filled == 0 {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vmess stream ended mid-length",
+                    )));
+                }
+                this.pending_len_filled += n;
+            }
+            // NOTE: `pending_len_filled` is reset only after the chunk body is fully consumed.
+            // Resetting it here would make a `Poll::Pending` during the body read re-enter this
+            // loop and consume the *next* chunk's length, desynchronising the stream.
+            let len_buf = this.pending_len;
+            // Sealed length: plaintext + AEAD tag.
+            let len = u16::from_be_bytes(len_buf) as usize;
+            if len == 0 {
+                this.eof = true;
+                return Poll::Ready(Ok(()));
+            }
+            // The length field carries the *sealed* size (plaintext + AEAD tag), so a peer that
+            // fills a full 2^14 plaintext chunk legitimately sends MAX_CHUNK + tag bytes.
+            if len > MAX_CHUNK + this.cipher.tag_len() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess chunk too large",
+                )));
+            }
+            let total = len;
+            if this.pending_sealed.len() != total {
+                this.pending_sealed = vec![0u8; total];
+                this.pending_filled = 0;
+            }
+            while this.pending_filled < total {
+                let mut rb = ReadBuf::new(&mut this.pending_sealed[this.pending_filled..]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut rb)? {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {}
+                }
+                let n = rb.filled().len();
+                if n == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "vmess stream ended mid-chunk",
                     )));
                 }
+                this.pending_filled += n;
             }
+            let sealed = std::mem::take(&mut this.pending_sealed);
+            this.pending_filled = 0;
+            this.pending_len_filled = 0;
             let mut nonce = [0u8; 12];
-            nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
-            nonce[2..].copy_from_slice(&self.iv[2..12]);
-            let plain = open_chunk(self.cipher, &self.key, &nonce, &sealed)?;
-            self.counter = self.counter.wrapping_add(1);
-            self.plain = plain;
-            self.pos = 0;
+            nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
+            nonce[2..].copy_from_slice(&this.iv[2..12]);
+            let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed)?;
+            this.counter = this.counter.wrapping_add(1);
+            this.plain = plain;
+            this.pos = 0;
         }
     }
 }
@@ -1256,14 +1652,16 @@ where
                 Poll::Ready(()) => {}
             }
         }
-        let take = buf.len().min(MAX_CHUNK);
+        let take = buf.len().min(MAX_CHUNK_PLAIN);
         let this = self.as_mut().get_mut();
         let mut nonce = [0u8; 12];
         nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
         nonce[2..].copy_from_slice(&this.iv[2..12]);
         let sealed = seal_chunk(this.cipher, &this.key, &nonce, &buf[..take])?;
         this.counter = this.counter.wrapping_add(1);
-        this.out.extend_from_slice(&(take as u16).to_be_bytes());
+        // Length field carries the sealed length (plaintext + AEAD tag).
+        this.out
+            .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
         this.out.extend_from_slice(&sealed);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
@@ -1367,6 +1765,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kdf_matches_v2fly_reference_vectors() {
+        // Vectors produced by the reference Go `hMacCreator` chain.
+        let key = [0x11u8; 16];
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+
+        assert_eq!(
+            hex(kdf(&key, &[b"AES Auth ID Encryption"])),
+            "17006ab48d2107259c44f8ff7eb8348aaa910497084f75620e632f8a20be5ccd"
+        );
+        assert_eq!(
+            hex(kdf(&key, &[b"VMess Header AEAD Key"])),
+            "0e0626d8788a9b148461dbf54ca07a88bb4ce6d1e97d3540f62edeab928ff562"
+        );
+        assert_eq!(
+            hex(kdf(
+                &key,
+                &[
+                    b"VMess Header AEAD Key_Length",
+                    &[1u8, 2, 3],
+                    &[4u8, 5, 6, 7, 8, 9, 10, 11]
+                ]
+            )),
+            "6930f70fc3c6188469935a4076350f08c9494ea07499873153074735b3ac8468"
+        );
+    }
+
+    #[test]
     fn kdf_and_cmd_key_are_stable() {
         let uuid = [0x11u8; 16];
         let key = cmd_key(&uuid);
@@ -1384,7 +1809,7 @@ mod tests {
         let header = RequestHeader {
             iv: [1u8; 16],
             key: [2u8; 16],
-            response_v: [3u8; 16],
+            response_v: 0x5a,
             option: OPT_STANDARD,
             security: SEC_AES128_GCM,
             command: CMD_TCP,
@@ -1396,20 +1821,111 @@ mod tests {
         assert_eq!(parsed.target, header.target);
         assert_eq!(parsed.security, SEC_AES128_GCM);
         assert_eq!(parsed.iv, header.iv);
+        assert_eq!(parsed.key, header.key);
+        assert_eq!(parsed.response_v, header.response_v);
+        assert_eq!(parsed.option, OPT_STANDARD);
+        assert_eq!(parsed.command, CMD_TCP);
         // A different UUID must not authenticate.
         assert!(parse_request(&envelope, &[0x33u8; 16]).is_err());
+    }
+
+    /// The instruction body must follow the spec byte-for-byte: 1-byte V, a zero reserved byte,
+    /// and VMess address types (IPv4=1 / Domain=2 / IPv6=3) rather than SOCKS5 ones.
+    #[test]
+    fn instruction_layout_matches_spec() {
+        let uuid = [0x44u8; 16];
+        let header = RequestHeader {
+            iv: [1u8; 16],
+            key: [2u8; 16],
+            response_v: 0x7f,
+            option: OPT_STANDARD,
+            security: SEC_AES128_GCM,
+            command: CMD_TCP,
+            target: SocksAddr::Domain("example.com".into(), 443),
+        };
+        let envelope = encode_request(&uuid, &header).unwrap();
+        // Recover the instruction plaintext through the same AEAD path parse_request uses.
+        let nonce = &envelope[34..42];
+        let (hk, hn) = header_aead_keys(&cmd_key(&uuid), &envelope[..16], nonce);
+        let body = open(&hk, &hn, &envelope[42..], &envelope[..16]).unwrap();
+
+        assert_eq!(body[0], VERSION);
+        assert_eq!(&body[1..17], &header.iv);
+        assert_eq!(&body[17..33], &header.key);
+        assert_eq!(body[33], header.response_v, "V must be a single byte");
+        assert_eq!(body[34], OPT_STANDARD);
+        assert_eq!(body[35] & 0x0f, SEC_AES128_GCM, "security in low nibble");
+        assert_eq!(body[36], 0, "reserved byte must be zero");
+        assert_eq!(body[37], CMD_TCP);
+        assert_eq!(u16::from_be_bytes([body[38], body[39]]), 443);
+        assert_eq!(
+            body[40], 0x02,
+            "domain address type must be 0x02, not SOCKS5 0x03"
+        );
+        assert_eq!(body[41] as usize, "example.com".len());
+    }
+
+    #[test]
+    fn vmess_address_types_round_trip() {
+        for target in [
+            SocksAddr::Ip("1.2.3.4".parse().unwrap(), 80),
+            SocksAddr::Ip("2001:db8::1".parse().unwrap(), 80),
+            SocksAddr::Domain("a.example".into(), 80),
+        ] {
+            let mut buf = Vec::new();
+            encode_vmess_addr(&target, &mut buf);
+            let port = target.port();
+            assert_eq!(decode_vmess_addr(&buf, port).unwrap(), target);
+        }
+        // SOCKS5 codes must be rejected, not silently misparsed as VMess types.
+        assert!(decode_vmess_addr(&[0x04, 0, 0, 0, 0], 80).is_err());
     }
 
     #[tokio::test]
     async fn response_header_round_trip() {
         let req_key = [7u8; 16];
         let req_iv = [9u8; 16];
-        let bytes = encode_response_header(&[3u8; 16], &req_key, &req_iv);
+        let bytes = encode_response_header(0x5a, &req_key, &req_iv);
         let (mut a, mut b) = tokio::io::duplex(128);
         a.write_all(&bytes).await.unwrap();
-        read_response_header(&mut b, &req_key, &req_iv)
+        read_response_header(&mut b, &req_key, &req_iv, 0x5a)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_header_rejects_wrong_v() {
+        let req_key = [7u8; 16];
+        let req_iv = [9u8; 16];
+        let bytes = encode_response_header(0x5a, &req_key, &req_iv);
+        let (mut a, mut b) = tokio::io::duplex(128);
+        a.write_all(&bytes).await.unwrap();
+        assert!(read_response_header(&mut b, &req_key, &req_iv, 0x11)
+            .await
+            .is_err());
+    }
+
+    /// Chunk framing must use the sealed length so a v2ray/sing-vmess peer can decode it.
+    #[tokio::test]
+    async fn chunk_length_carries_sealed_size() {
+        use tokio::io::AsyncReadExt;
+        let (a, b) = tokio::io::duplex(1024);
+        let (_, write_half) = tokio::io::split(a);
+        let mut writer =
+            SplitChunkWriter::with_cipher(write_half, [3u8; 16], [4u8; 16], VmessCipher::Aes128Gcm);
+        writer.write_all(b"hello").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut raw = vec![0u8; 2 + 5 + 16];
+        let mut reader = b;
+        reader.read_exact(&mut raw).await.unwrap();
+        let len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+        assert_eq!(
+            len,
+            5 + 16,
+            "length field must include the 16-byte AEAD tag"
+        );
+        assert_eq!(raw.len() - 2, len);
     }
 
     #[test]

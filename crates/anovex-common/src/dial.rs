@@ -75,6 +75,11 @@ pub struct DirectDialer {
     keepalive: Option<Duration>,
     prefer_ipv6: bool,
     resolver: Option<Arc<dyn DomainResolver>>,
+    /// When true, a domain target that cannot be resolved through `resolver` fails hard
+    /// instead of falling back to the system resolver. Node-server dialers always set this:
+    /// a system-resolver fallback would resolve the node domain outside the profile's own
+    /// nameserver (cross-profile leakage) and could route the lookup through a proxy.
+    strict_resolver: bool,
 }
 
 impl DirectDialer {
@@ -85,6 +90,7 @@ impl DirectDialer {
             keepalive: Some(Duration::from_secs(30)),
             prefer_ipv6: false,
             resolver: None,
+            strict_resolver: false,
         })
     }
 
@@ -106,8 +112,15 @@ impl DirectDialer {
         self
     }
 
-    /// `DirectDialer::new` + [`Self::with_resolver`] in one step (`new` returns an `Arc`,
-    /// so the field-level builder cannot be chained onto it).
+    /// Makes domain resolution mandatory: without a resolver, or when the attached resolver
+    /// rejects/fails the name, the dial fails instead of consulting the system resolver.
+    pub fn strict(mut self) -> Self {
+        self.strict_resolver = true;
+        self
+    }
+
+    /// `DirectDialer::new` + [`Self::with_resolver`] + [`Self::strict`] in one step (`new`
+    /// returns an `Arc`, so the field-level builders cannot be chained onto it).
     pub fn new_with_resolver(
         tag: impl Into<String>,
         connect_timeout: Duration,
@@ -119,6 +132,22 @@ impl DirectDialer {
             keepalive: Some(Duration::from_secs(30)),
             prefer_ipv6: false,
             resolver: Some(resolver),
+            strict_resolver: true,
+        })
+    }
+
+    /// Strict dialer with NO resolver: every domain target fails immediately instead of
+    /// consulting the system resolver. Used for node-server outbounds when the profile has
+    /// no usable proxy-server nameserver — failing closed is the only way to guarantee the
+    /// node domain is never resolved outside the profile's own nameserver.
+    pub fn new_strict(tag: impl Into<String>, connect_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            tag: tag.into(),
+            connect_timeout,
+            keepalive: Some(Duration::from_secs(30)),
+            prefer_ipv6: false,
+            resolver: None,
+            strict_resolver: true,
         })
     }
 
@@ -126,10 +155,20 @@ impl DirectDialer {
         if let Some(addr) = target.as_socket_addr() {
             return Ok(vec![addr]);
         }
-        if let (Some(resolver), Some(host)) = (&self.resolver, target.domain()) {
-            return resolver.resolve(host, target.port()).await;
+        let Some(host) = target.domain() else {
+            return crate::net::resolve_target(target, self.connect_timeout).await;
+        };
+        match &self.resolver {
+            Some(resolver) => resolver.resolve(host, target.port()).await,
+            None if self.strict_resolver => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to resolve `{host}` through the system resolver: this dialer is \
+                     scoped to the profile's own proxy-server nameserver"
+                ),
+            )),
+            None => crate::net::resolve_target(target, self.connect_timeout).await,
         }
-        crate::net::resolve_target(target, self.connect_timeout).await
     }
 }
 
@@ -174,5 +213,41 @@ impl StreamConnector for DirectDialer {
 
     fn tag(&self) -> &str {
         &self.tag
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A strict dialer without a resolver must refuse to resolve a domain at all — this is what
+    /// guarantees a node domain never falls back to the system resolver (cross-profile leakage
+    /// and possible resolution through a proxy).
+    #[tokio::test]
+    async fn strict_dialer_without_resolver_refuses_domain() {
+        let dialer = DirectDialer::new_strict("node-out", Duration::from_secs(1));
+        let target = SocksAddr::Domain("node.example.test".into(), 443);
+        let err = dialer
+            .resolve_addrs(&target)
+            .await
+            .expect_err("strict dialer must not fall back to the system resolver");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("system resolver"),
+            "unexpected message: {err}"
+        );
+    }
+
+    /// Literal IP targets bypass resolution entirely, even in strict mode.
+    #[tokio::test]
+    async fn strict_dialer_passes_through_ip_literals() {
+        let dialer = DirectDialer::new_strict("node-out", Duration::from_secs(1));
+        let addr: SocketAddr = "1.2.3.4:443".parse().expect("literal addr");
+        let target = SocksAddr::new_ip(addr.ip(), addr.port());
+        let addrs = dialer
+            .resolve_addrs(&target)
+            .await
+            .expect("IP literals need no resolution");
+        assert_eq!(addrs, vec![addr]);
     }
 }

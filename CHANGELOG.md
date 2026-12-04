@@ -3,7 +3,20 @@
 ## [0.1.1] - 2026-12-04（开发中）
 
 ### Fixed
-- 修复 CI 检查中的编译错误与告警。
+- **VMess 出站与标准实现互通**（实机定位，OnePixel 全部节点 `early eof` 根因）：修正请求头指令部分 4 处编码偏差与 1 处分块长度偏差，均对齐 V2Fly 规范与 sing-vmess / v2ray-core 实现。
+  - 响应认证字节 `V` 由 16 字节改为规范要求的 **1 字节**（`RequestHeader.response_v: [u8;16] → u8`）。
+  - 补齐 `P|S` 字节之后的 **1 字节 Reserved(0x00)**；`Security` 置于低 4 位，高 4 位写入随机 padding 长度（0–15）并追加对应随机填充字节。
+  - 地址类型改用 VMess 编码 **`IPv4=0x01 / Domain=0x02 / IPv6=0x03`**，不再复用 Shadowsocks 的 SOCKS5 编码（`Domain=3 / IPv6=4`）；此前服务端会把域名按 IPv6 解析并直接断连。
+  - **分块长度字段改为密文长度**（明文 + 16 字节 AEAD tag），与 `StreamChunkWriter` 位于 `Aes128GcmWriter` 内层的参考实现一致；此前写明文长度导致对端读越界与认证失败。单块上限收敛为 `2^14`（明文 `16368`）。
+  - **响应头改为惰性读取**：从 `connect()` 内同步等待改为 `ChunkReader` / `SplitChunkReader` 首次 `poll_read` 时消费，消除「服务端需先收到首包应用数据才返回响应头」造成的死锁；同时新增响应头 `V` 一致性校验。
+  - 入站 `parse_instruction` 同步改用规范布局（含 padding 长度解析），服务端解析与出站编码一致。
+  - 新增单测：指令字节序逐字段断言、VMess 地址类型往返（并拒绝 SOCKS5 编码）、分块长度含 tag、响应头 `V` 校验通过与不匹配两条路径。
+  - 新增 `crates/anovex-protocol/tests/vmess_interop.rs`：与 sing-vmess 官方服务端端到端对拍（200000 字节多 chunk 双向回显），本地即可复现/回归真实机场的失败场景。
+- **VMess 分块读取跨 TCP 分片丢字节**（真实机场大响应体 `chunk too large` 根因）：`ChunkReader` / `SplitChunkReader` 的 2 字节长度与分块体读取在 `Poll::Pending` 时会丢弃已读字节，重入时重复读取导致流错位、后续长度字段解出垃圾值。改为持久化 `pending_len` / `pending_sealed` / `pending_filled` 字段，长度与分块体均循环读满；长度上限放宽为 `MAX_CHUNK + tag_len`（响应方向长度字段为密文长度）。
+- **VMess KDF 实现与规范不一致**（握手必然失败的根因）：`kdf()` 原实现把父级 HMAC **输出**当作下一层 key，而 V2Fly 规范是**层层嵌套的 HMAC hash 函数**（外层 key = path，内层 hash = 父级 HMAC）。修正后 authId 解密 CRC 校验通过，并与 sing-vmess 官方服务端互通成功。
+- **节点域名解析禁止回退系统 DNS**（跨配置泄漏与解析环回）：`DirectDialer` 新增 `strict_resolver` 与 `new_strict()`；全部代理出站（vmess/vless/trojan/ss/ss2022/shadowsocks-tls/reality/anytls/naive/socks5/http/tor + hysteria2/tuic/quic/ssh 的 `resolve_server`）在当前配置没有可用 `proxy_server_nameserver` 时**显式失败**，不再静默经 `tokio::net::lookup_host` 走系统解析器——那会让节点域名绕过本机场下发的 DNS（跨配置解析）并可能经代理成环。
+- **机场下发的 DNS 强制直连**（防御纵深）：除配置校验层拒绝 `detour` 外，`build_proxy_server_resolver` 在运行期对任何带 `detour` 的 `proxy_server_nameserver` 硬失败，避免手改配置绕过校验后把解析请求隧道进代理形成死循环；bootstrap 解析器使用纯 IP 字面量 + 无 resolver 的 `DirectDialer`，严格直连。
+- 修复 `anovex-dns` 测试编译错误（`DnsRouter::new` 多传一个 `None` 参数，geo 经 `.with_geo()` 挂载）。
 
 ### Added & Improved
 - **WebUI 与内核全量接线**（PR #2 + 审查加固）：`/anovex` 与 `/anovex/api/*`、订阅导入/定时自动更新调度器、`Subscription-Userinfo` 流量/到期解析、备份目录路径安全隔离、`anovex run --supervise` 自动重启、设置页「允许不安全连接（`allowInsecure`）」全局开关、出口 IP 与真实节点测速。

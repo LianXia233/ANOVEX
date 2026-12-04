@@ -49,12 +49,20 @@ impl TorOutbound {
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
-        if let Some(resolver) = resolver {
-            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
-                "tor-out",
-                self.timeout,
-                resolver,
-            );
+        match resolver {
+            Some(resolver) => {
+                self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                    "tor-out",
+                    self.timeout,
+                    resolver,
+                );
+            }
+            // No profile nameserver: fail closed instead of leaking the node domain to the
+            // system resolver (cross-profile leakage / possible proxy loop).
+            None => {
+                self.dialer =
+                    anovex_common::dial::DirectDialer::new_strict("tor-out", self.timeout);
+            }
         }
         self
     }

@@ -40,12 +40,22 @@ impl Socks5Outbound {
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
-        if let Some(resolver) = resolver {
-            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
-                "socks-out",
-                Duration::from_secs(10),
-                resolver,
-            );
+        match resolver {
+            Some(resolver) => {
+                self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                    "socks-out",
+                    Duration::from_secs(10),
+                    resolver,
+                );
+            }
+            // No profile nameserver: fail closed instead of leaking the node domain to the
+            // system resolver (cross-profile leakage / possible proxy loop).
+            None => {
+                self.dialer = anovex_common::dial::DirectDialer::new_strict(
+                    "socks-out",
+                    Duration::from_secs(10),
+                );
+            }
         }
         self
     }
@@ -206,12 +216,20 @@ impl HttpOutbound {
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
-        if let Some(resolver) = resolver {
-            self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
-                "http-out",
-                self.connect_timeout,
-                resolver,
-            );
+        match resolver {
+            Some(resolver) => {
+                self.dialer = anovex_common::dial::DirectDialer::new_with_resolver(
+                    "http-out",
+                    self.connect_timeout,
+                    resolver,
+                );
+            }
+            // No profile nameserver: fail closed instead of leaking the node domain to the
+            // system resolver (cross-profile leakage / possible proxy loop).
+            None => {
+                self.dialer =
+                    anovex_common::dial::DirectDialer::new_strict("http-out", self.connect_timeout);
+            }
         }
         self
     }
