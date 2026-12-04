@@ -263,6 +263,13 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         Ok(db) => Arc::new(db),
         Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
     };
+    if geo.is_empty() && geo_rules_exist(config) {
+        tracing::warn!(
+            "geo rules are configured but no GeoIP/GeoSite database is loaded; \
+             every geoip/geosite rule will be unmatched and traffic falls through \
+             to the final outbound. Set route.geoip.path and route.geosite.path."
+        );
+    }
 
     let mut urltest_refresh = None;
     let (outbounds, router, outbound_tags, outbound_registry) = build_route(
@@ -793,6 +800,22 @@ fn build_bootstrap_resolver(timeout: Duration, counters: Arc<Counters>) -> Arc<d
         optimistic_window: None,
     });
     DnsEngineResolver::new(engine) as Arc<dyn DomainResolver>
+}
+
+/// True when any route/DNS rule references a geo matcher. Used to warn when such
+/// rules are present but no GeoIP/GeoSite database was loaded, because otherwise
+/// they silently go unmatched and all traffic falls through to the final outbound.
+fn geo_rules_exist(config: &Config) -> bool {
+    fn rule_has_geo(rule: &anovex_option::rule::Rule) -> bool {
+        rule.geoip.is_some()
+            || rule.geosite.is_some()
+            || rule.source_geoip.is_some()
+            || rule
+                .rules
+                .as_ref()
+                .is_some_and(|nested| nested.iter().any(rule_has_geo))
+    }
+    config.route.rules.iter().any(rule_has_geo) || config.dns.rules.iter().any(rule_has_geo)
 }
 
 fn collect_node_hosts(config: &Config) -> HashSet<String> {
@@ -2022,8 +2045,44 @@ fn build_route(
 
 #[cfg(test)]
 mod tests {
-    use super::collect_node_hosts;
+    use super::{collect_node_hosts, geo_rules_exist};
     use anovex_option::Config;
+
+    #[test]
+    fn geo_rules_exist_detects_route_dns_and_nested_matchers() {
+        let base = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert!(!geo_rules_exist(
+            &Config::parse_str(base).expect("base parses")
+        ));
+
+        let route_geo = format!(
+            "{base}\n[[route.rules]]\ngeosite = [\"example-tag\"]\noutbound = \"direct\"\n"
+        );
+        assert!(geo_rules_exist(
+            &Config::parse_str(&route_geo).expect("route geo parses")
+        ));
+
+        let dns_geo = format!(
+            "{base}\n[[dns.servers]]\ntag = \"example-dns\"\naddress = \"127.0.0.1\"\nserver_port = 53\n\n[[dns.rules]]\ngeoip = [\"example-tag\"]\nserver = \"example-dns\"\n"
+        );
+        assert!(geo_rules_exist(
+            &Config::parse_str(&dns_geo).expect("dns geo parses")
+        ));
+
+        let nested = format!(
+            "{base}\n[[route.rules]]\noutbound = \"direct\"\n[[route.rules.rules]]\nsource_geoip = [\"example-tag\"]\noutbound = \"direct\"\n"
+        );
+        assert!(geo_rules_exist(
+            &Config::parse_str(&nested).expect("nested geo parses")
+        ));
+    }
 
     /// The node-domain allow-list must be derived ONLY from the current config's outbound
     /// servers, normalized (trailing dot / case), and exclude literal IPs. This is what keeps
