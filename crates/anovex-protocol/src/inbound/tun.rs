@@ -66,14 +66,8 @@ impl Inbound for TunInbound {
             device,
         );
         tracing::info!(tag = %self.tag, name = %self.name, mtu = self.mtu, "tun inbound started");
-        // Every other inbound spawns its accept/bridge loop and returns immediately so the
-        // runtime can finish starting the API listeners. Awaiting `bridge.run` inline here
-        // blocks `Runtime::start()` forever, preventing the Clash API / WebUI (port 9090)
-        // from ever binding. Spawn it and return like the other inbounds do.
-        let me_tag = self.tag.clone();
         tokio::spawn(async move {
             bridge.run(shutdown).await;
-            tracing::info!(tag = %me_tag, "tun inbound stopped");
         });
         Ok(())
     }

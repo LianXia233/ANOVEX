@@ -37,6 +37,7 @@ impl Default for SniffConfig {
 pub enum SniffProtocol {
     Tls,
     Http,
+    Quic,
 }
 
 /// A hostname recovered from inbound application bytes.
@@ -177,6 +178,178 @@ pub fn sniff(data: &[u8]) -> Option<SniffResult> {
                 protocol: SniffProtocol::Http,
             })
         })
+}
+
+/// Recover a domain from a QUIC v1/v2 Initial packet's ClientHello SNI (RFC 9000 / 9001).
+pub fn sniff_quic_sni(packet: &[u8]) -> Option<String> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes_gcm::{aead::Aead, aead::Payload, Aes128Gcm, Nonce};
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+
+    if packet.len() < 16 || (packet[0] & 0x80) == 0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    let (salt, is_v2) = match version {
+        0x0000_0001 => (
+            [
+                0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+                0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+            ],
+            false,
+        ),
+        0x6b33_43cf => (
+            [
+                0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26,
+                0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+            ],
+            true,
+        ),
+        _ => return None,
+    };
+    let pkt_type = (packet[0] & 0x30) >> 4;
+    if (!is_v2 && pkt_type != 0) || (is_v2 && pkt_type != 1) {
+        return None;
+    }
+
+    let mut pos = 5usize;
+    let dcid_len = *packet.get(pos)? as usize;
+    pos += 1;
+    let dcid = packet.get(pos..pos + dcid_len)?;
+    pos += dcid_len;
+    let scid_len = *packet.get(pos)? as usize;
+    pos += 1 + scid_len;
+    let (token_len, n) = decode_quic_varint(packet.get(pos..)?)?;
+    pos += n + token_len as usize;
+    let (payload_len, n) = decode_quic_varint(packet.get(pos..)?)?;
+    pos += n;
+    let pn_offset = pos;
+    let payload_end = pn_offset.checked_add(payload_len as usize)?;
+    if payload_end > packet.len() || pn_offset + 4 + 16 > packet.len() {
+        return None;
+    }
+
+    let hk_init = Hkdf::<Sha256>::new(Some(&salt), dcid);
+    let mut client_secret = [0u8; 32];
+    hkdf_expand_label(&hk_init, b"client in", &mut client_secret)?;
+    let hk_client = Hkdf::<Sha256>::from_prk(&client_secret).ok()?;
+    let mut key = [0u8; 16];
+    let mut iv = [0u8; 12];
+    let mut hp = [0u8; 16];
+    hkdf_expand_label(
+        &hk_client,
+        if is_v2 { b"quicv2 key" } else { b"quic key" },
+        &mut key,
+    )?;
+    hkdf_expand_label(
+        &hk_client,
+        if is_v2 { b"quicv2 iv" } else { b"quic iv" },
+        &mut iv,
+    )?;
+    hkdf_expand_label(
+        &hk_client,
+        if is_v2 { b"quicv2 hp" } else { b"quic hp" },
+        &mut hp,
+    )?;
+
+    let sample_offset = pn_offset + 4;
+    let sample: &[u8; 16] = packet
+        .get(sample_offset..sample_offset + 16)?
+        .try_into()
+        .ok()?;
+    let mut mask = aes::Block::from(*sample);
+    let hp_cipher = aes::Aes128::new_from_slice(&hp).ok()?;
+    hp_cipher.encrypt_block(&mut mask);
+
+    let first_byte = packet[0] ^ (mask[0] & 0x0f);
+    let pn_len = ((first_byte & 0x03) as usize) + 1;
+    if pn_offset + pn_len > payload_end {
+        return None;
+    }
+
+    let mut header = packet[..pn_offset + pn_len].to_vec();
+    header[0] = first_byte;
+    let mut pn: u64 = 0;
+    for i in 0..pn_len {
+        header[pn_offset + i] ^= mask[1 + i];
+        pn = (pn << 8) | (header[pn_offset + i] as u64);
+    }
+
+    let mut nonce_bytes = iv;
+    let pn_be = pn.to_be_bytes();
+    for i in 0..8 {
+        nonce_bytes[4 + i] ^= pn_be[i];
+    }
+    let aead = Aes128Gcm::new_from_slice(&key).ok()?;
+    let ciphertext = &packet[pn_offset + pn_len..payload_end];
+    let plaintext = aead
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: &header,
+            },
+        )
+        .ok()?;
+
+    let mut fpos = 0usize;
+    while fpos < plaintext.len() {
+        let ftype = plaintext[fpos];
+        fpos += 1;
+        match ftype {
+            0x00 | 0x01 => continue,
+            0x06 => {
+                let (_offset, n1) = decode_quic_varint(plaintext.get(fpos..)?)?;
+                fpos += n1;
+                let (len, n2) = decode_quic_varint(plaintext.get(fpos..)?)?;
+                fpos += n2;
+                let data = plaintext.get(fpos..fpos + len as usize)?;
+                let mut record = Vec::with_capacity(5 + data.len());
+                record.extend_from_slice(&[0x16, 0x03, 0x01]);
+                record.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                record.extend_from_slice(data);
+                if let Some(sni) = sniff_tls_sni(&record) {
+                    return Some(sni);
+                }
+                fpos += len as usize;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+/// Sniff a UDP datagram (QUIC Initial packet) for an SNI hostname.
+pub fn sniff_udp(packet: &[u8]) -> Option<SniffResult> {
+    sniff_quic_sni(packet).map(|domain| SniffResult {
+        domain,
+        protocol: SniffProtocol::Quic,
+    })
+}
+
+fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut val = (first & 0x3f) as u64;
+    for &b in &buf[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    Some((val, len))
+}
+
+fn hkdf_expand_label(hk: &hkdf::Hkdf<sha2::Sha256>, label: &[u8], out: &mut [u8]) -> Option<()> {
+    let full_label_len = 6 + label.len();
+    let mut info = Vec::with_capacity(3 + full_label_len + 1);
+    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+    info.push(full_label_len as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label);
+    info.push(0);
+    hk.expand(&info, out).ok()
 }
 
 /// Peek at the first application bytes of an established TCP stream and sniff a hostname.
@@ -364,5 +537,77 @@ mod tests {
         assert_eq!(normalize_domain("[::1]:443"), None);
         // Non-numeric suffix is treated as part of the host and rejected for the colon.
         assert_eq!(normalize_domain("example.com:notaport"), None);
+    }
+
+    #[test]
+    fn sniff_quic_initial_sni() {
+        use aes::cipher::{BlockEncrypt, KeyInit};
+        use aes_gcm::{aead::Aead, aead::Payload, Aes128Gcm, Nonce};
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+
+        let tls_record = client_hello("quic.example.com");
+        let hs_bytes = &tls_record[5..];
+        let mut frame = vec![0x06, 0x00];
+        let len_u16 = hs_bytes.len() as u16;
+        frame.extend_from_slice(&(0x4000u16 | len_u16).to_be_bytes());
+        frame.extend_from_slice(hs_bytes);
+        while frame.len() < 64 {
+            frame.push(0x00);
+        }
+
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let salt = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
+        let hk_init = Hkdf::<Sha256>::new(Some(&salt), &dcid);
+        let mut client_secret = [0u8; 32];
+        hkdf_expand_label(&hk_init, b"client in", &mut client_secret).unwrap();
+        let hk_client = Hkdf::<Sha256>::from_prk(&client_secret).unwrap();
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        hkdf_expand_label(&hk_client, b"quic key", &mut key).unwrap();
+        hkdf_expand_label(&hk_client, b"quic iv", &mut iv).unwrap();
+        hkdf_expand_label(&hk_client, b"quic hp", &mut hp).unwrap();
+
+        let pn_len = 2usize;
+        let payload_len = pn_len + frame.len() + 16;
+        let mut header = vec![0xc1, 0x00, 0x00, 0x00, 0x01, dcid.len() as u8];
+        header.extend_from_slice(&dcid);
+        header.push(0);
+        header.push(0);
+        header.extend_from_slice(&(0x4000u16 | payload_len as u16).to_be_bytes());
+        let pn_offset = header.len();
+        header.extend_from_slice(&[0x00, 0x02]);
+
+        let mut nonce = iv;
+        nonce[11] ^= 0x02;
+        let ct = Aes128Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &frame,
+                    aad: &header,
+                },
+            )
+            .unwrap();
+
+        let mut packet = header;
+        packet.extend_from_slice(&ct);
+        let sample: [u8; 16] = packet[pn_offset + 4..pn_offset + 20].try_into().unwrap();
+        let mut mask = aes::Block::from(sample);
+        aes::Aes128::new_from_slice(&hp)
+            .unwrap()
+            .encrypt_block(&mut mask);
+        packet[0] ^= mask[0] & 0x0f;
+        packet[pn_offset] ^= mask[1];
+        packet[pn_offset + 1] ^= mask[2];
+
+        let detected = sniff_udp(&packet).expect("QUIC SNI should be detected");
+        assert_eq!(detected.protocol, SniffProtocol::Quic);
+        assert_eq!(detected.domain, "quic.example.com");
     }
 }
