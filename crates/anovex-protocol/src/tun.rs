@@ -179,29 +179,26 @@ where
             if budget == 0 {
                 break;
             }
-            let (rx, tx) = {
-                let ts = now();
-                match self.device.receive(ts) {
-                    Some(pair) => pair,
-                    None => break,
-                }
+            // One `write()` per frame: a TUN device treats every write as exactly one packet, so
+            // concatenating several responses into a single write produces a malformed frame that
+            // the kernel silently drops. sing-tun follows the same rule in `BatchWrite`.
+            let responses = {
+                let (rx, _tx) = {
+                    let ts = now();
+                    match self.device.receive(ts) {
+                        Some(pair) => pair,
+                        None => break,
+                    }
+                };
+                let window = self.config.window;
+                let stats = &self.stats;
+                let outbound = &self.outbound;
+                rx.consume(|raw| handle_packet(raw, flows, udp_flows, isn, window, outbound, stats))
             };
             budget -= 1;
-            let window = self.config.window;
-            let stats = &self.stats;
-            let outbound = &self.outbound;
-            rx.consume(|raw| {
-                let packet = raw.to_vec();
-                let responses =
-                    handle_packet(&packet, flows, udp_flows, isn, window, outbound, stats);
-                tx.consume(responses.iter().map(|r| r.len()).sum(), |buf| {
-                    let mut off = 0usize;
-                    for r in &responses {
-                        buf[off..off + r.len()].copy_from_slice(r);
-                        off += r.len();
-                    }
-                });
-            });
+            for response in &responses {
+                self.write_raw(response);
+            }
         }
     }
 
