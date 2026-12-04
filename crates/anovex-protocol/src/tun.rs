@@ -32,6 +32,15 @@ use smoltcp::wire::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Largest TCP payload emitted in one segment. Matches the MSS advertised in our SYN-ACK and keeps
+/// every frame inside a 1500-byte LAN MTU; emitting more would produce a DF packet the kernel drops
+/// on the way to the client.
+const MAX_TCP_SEGMENT_PAYLOAD: usize = 1460;
+
+/// Largest UDP payload emitted in one datagram (1500 - 20 IP - 8 UDP). Oversized replies are dropped
+/// rather than emitted as a frame the kernel cannot deliver.
+const MAX_UDP_PAYLOAD: usize = 1472;
+
 /// Tun2socks configuration.
 #[derive(Debug, Clone)]
 pub struct TunBridgeConfig {
@@ -210,19 +219,24 @@ where
                     continue;
                 }
                 self.stats.lock().unwrap().payload_bytes_out += chunk.len() as u64;
-                let seg = build_tcp_ip(
-                    flow_key_dst(key),
-                    key.src_ip,
-                    key.dst_port,
-                    key.src_port,
-                    TcpControl::Psh,
-                    flow.seq,
-                    Some(flow.ack),
-                    self.config.window,
-                    &chunk,
-                );
-                flow.seq = TcpSeqNumber(flow.seq.0.wrapping_add(chunk.len() as i32));
-                self.write_raw(&seg);
+                // Segment to the MSS advertised in our SYN-ACK. A single oversized frame carries the
+                // DF bit, so the kernel drops it on any path with a smaller MTU (the LAN is 1500
+                // while the tunnel is 9000) and the client never sees the payload.
+                for segment in chunk.chunks(MAX_TCP_SEGMENT_PAYLOAD) {
+                    let seg = build_tcp_ip(
+                        flow_key_dst(key),
+                        key.src_ip,
+                        key.dst_port,
+                        key.src_port,
+                        TcpControl::Psh,
+                        flow.seq,
+                        Some(flow.ack),
+                        self.config.window,
+                        segment,
+                    );
+                    flow.seq = TcpSeqNumber(flow.seq.0.wrapping_add(segment.len() as i32));
+                    self.write_raw(&seg);
+                }
             }
         }
     }
@@ -241,6 +255,13 @@ where
         for (key, flow) in udp_flows.iter_mut() {
             while let Ok((remote, payload)) = flow.from_outbound.try_recv() {
                 if payload.is_empty() {
+                    continue;
+                }
+                if payload.len() > MAX_UDP_PAYLOAD {
+                    tracing::debug!(
+                        len = payload.len(),
+                        "tun2socks dropping oversized UDP reply"
+                    );
                     continue;
                 }
                 self.stats.lock().unwrap().udp_payload_bytes_out += payload.len() as u64;
@@ -779,6 +800,14 @@ fn build_tcp_ip(
     payload: &[u8],
 ) -> Vec<u8> {
     let caps = ChecksumCapabilities::default();
+    // MSS is a SYN-only option. smoltcp emits `max_seg_size` on *every* segment when it is set, which
+    // inflates data frames to 1504 bytes; with DF set the kernel drops them on a 1500-byte LAN path
+    // and the client never receives the payload.
+    let max_seg_size = if matches!(&control, TcpControl::Syn) {
+        Some(MAX_TCP_SEGMENT_PAYLOAD as u16)
+    } else {
+        None
+    };
     let tcp_repr = TcpRepr {
         src_port: remote_port,
         dst_port: local_port,
@@ -787,7 +816,7 @@ fn build_tcp_ip(
         ack_number: ack,
         window_len: window,
         window_scale: None,
-        max_seg_size: Some(1460),
+        max_seg_size,
         sack_permitted: false,
         sack_ranges: [None, None, None],
         payload,
