@@ -294,14 +294,31 @@ async fn auth_refresh_backup_mixin_core_and_mode() {
         .unwrap();
     assert_eq!(del_trav.status(), reqwest::StatusCode::BAD_REQUEST);
 
-    // The ACL editor has no enforcement path yet: saving must fail, not fake success.
+    // The ACL editor persists rules and reports them as supported.
     let acl_save = old
         .put(format!("{base}/anovex/api/proxy/acl"))
-        .json(&json!({"acl": {"ips": ["203.0.113.9"]}}))
+        .json(&json!({
+            "mode": "block",
+            "ips": ["203.0.113.9"],
+            "macs": [],
+            "bypass_cidrs": [],
+            "bypass_ports": [],
+            "local_takeover": false
+        }))
         .send()
         .await
         .unwrap();
-    assert_eq!(acl_save.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(acl_save.status(), reqwest::StatusCode::OK);
+    let acl_after: Value = old
+        .get(format!("{base}/anovex/api/proxy/acl"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acl_after["supported"], json!(true));
+    assert_eq!(acl_after["acl"]["ips"], json!(["203.0.113.9"]));
 
     // Profiles: import-local creates a durable profile, raw read and delete work.
     let yaml = "mixed-port: 7890\nproxies:\n  - name: local-ss\n    type: ss\n    server: 127.0.0.1\n    port: 1080\n    cipher: aes-128-gcm\n    password: pw\n";

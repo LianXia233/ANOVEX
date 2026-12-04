@@ -258,7 +258,6 @@ mod tests {
             rules,
             Some("global-ns".into()),
             servers,
-            None,
             Arc::new(Hosts::new()),
             Strategy::PreferIpv4,
             store,

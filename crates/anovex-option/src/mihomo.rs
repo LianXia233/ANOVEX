@@ -574,16 +574,6 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
             }
             apply_tls(&mut table, proxy, true, Some(server), warnings, name);
         }
-        "anytls" => {
-            table.insert("type".into(), tstr("anytls"));
-            table.insert("server".into(), tstr(server));
-            table.insert("server_port".into(), tport(port, 443));
-            table.insert(
-                "password".into(),
-                tstr(map_str(proxy, "password").unwrap_or("")),
-            );
-            apply_tls(&mut table, proxy, true, Some(server), warnings, name);
-        }
         "tuic" => {
             table.insert("type".into(), tstr("tuic"));
             table.insert("server".into(), tstr(server));

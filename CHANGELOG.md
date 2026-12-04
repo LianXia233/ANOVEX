@@ -2,6 +2,9 @@
 
 ## [0.1.1] - 2026-12-04（开发中）
 
+### Fixed
+- 修复 CI 检查中的编译错误与告警。
+
 ### Added & Improved
 - **WebUI 与内核全量接线**（PR #2 + 审查加固）：`/anovex` 与 `/anovex/api/*`、订阅导入/定时自动更新调度器、`Subscription-Userinfo` 流量/到期解析、备份目录路径安全隔离、`anovex run --supervise` 自动重启、设置页「允许不安全连接（`allowInsecure`）」全局开关、出口 IP 与真实节点测速。
 - **Shadowsocks 增强**：修复入站 `SsStream::accept` 0-RTT 首包粘包丢数据问题；新增 **Shadowsocks-2022**（`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` TCP + UDP）；新增原生 **SIP003** 插件（`v2ray-plugin` WebSocket/TLS 与 `obfs-local` HTTP/TLS）。

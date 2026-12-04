@@ -433,6 +433,7 @@ fn dns_addresses(entries: &[Value]) -> Vec<String> {
 /// Reports whether IPv6 is actually enabled in the running configuration. Honest fallback:
 /// when no explicit `ipv6` flag is present, infer it from the presence of IPv6 DNS servers or
 /// listeners rather than always claiming true.
+#[allow(dead_code)]
 fn cfg_has_ipv6(cfg: &Value) -> bool {
     if let Some(v) = cfg.get("ipv6").and_then(|v| v.as_bool()) {
         return v;
@@ -462,6 +463,7 @@ fn cfg_has_ipv6(cfg: &Value) -> bool {
 }
 
 /// Collects every domain-shaped matcher from a DNS rule into `out`.
+#[allow(dead_code)]
 fn push_rule_domains(rule: &Value, out: &mut Vec<String>) {
     for key in ["domain", "domain_suffix", "domain_keyword", "domain_regex"] {
         if let Some(values) = rule.get(key).and_then(|v| v.as_array()) {

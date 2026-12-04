@@ -594,6 +594,7 @@ struct ModeBody {
 /// Applies a transparent-proxy mode through the configured host hook. The core itself never
 /// touches netfilter/routing; `transparent_hook` is an operator-provided executable invoked as
 /// `HOOK <mode>`. This keeps WebUI mode switching real without hardcoding any system behavior.
+#[allow(dead_code)]
 async fn apply_transparent_hook(s: &ClashState, mode: &str) -> Result<(), String> {
     let hook = s.transparent_hook.as_ref().ok_or_else(|| {
         "未配置 experimental.clash_api.transparent_hook，无法切换透明代理模式".to_string()
