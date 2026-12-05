@@ -1,9 +1,15 @@
 //! AnyTLS: TLS + SHA-256 password authentication + multiplexed stream session.
-//! Client opens one stream per connection (protocol-valid); server accepts many streams per session.
+//! Both directions multiplex: the client keeps one TLS session alive and carries every proxied
+//! connection in its own stream, reusing the session from an idle pool once all streams finish.
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use anovex_common::addr::SocksAddr;
 use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
@@ -323,6 +329,458 @@ async fn write_waste_frames<W: tokio::io::AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// How long an unused session stays in the idle pool (sing-box `idle_session_timeout`).
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the idle pool is swept for dead or expired sessions.
+const IDLE_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound on pooled sessions; idle extras beyond this are closed instead of hoarded.
+const MAX_SESSIONS: usize = 8;
+/// Per-stream frame queue. A stream that stops reading blocks this queue and applies
+/// backpressure to the peer (the same trade-off as upstream's per-stream pipe).
+const STREAM_QUEUE: usize = 64;
+/// Marker bits for a stream whose uplink (client → server) / downlink (server → client) ended.
+const UP_DONE: u8 = 1;
+const DOWN_DONE: u8 = 2;
+
+/// Events the session reader delivers to one stream.
+enum StreamEvent {
+    SynAck(Result<(), String>),
+    Data(Bytes),
+    Fin,
+    Closed,
+}
+
+/// One multiplexed AnyTLS session: a single TLS connection carrying many streams.
+///
+/// The session owns the frame writer channel and the stream table. The reader task demultiplexes
+/// incoming frames by `stream_id`; writers from every stream share one ordered channel, so frames
+/// never interleave inside a TLS record.
+pub struct AnyTlsSession {
+    /// `None` once the session has been closed (dropping the sender ends the writer task).
+    frames: Mutex<Option<mpsc::Sender<Frame>>>,
+    pending: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
+    next_id: AtomicU32,
+    active: AtomicUsize,
+    closed: AtomicBool,
+    /// Last moment a stream started or finished; drives idle expiry.
+    last_used: Mutex<Instant>,
+    shutdown: CancellationToken,
+    /// Set by the pool that owns this session (kept for diagnostics / future pool hints).
+    pool: Mutex<Weak<SessionPool>>,
+}
+
+impl AnyTlsSession {
+    /// Dials, performs the TLS handshake, authenticates and advertises the padding scheme.
+    async fn open(
+        tcp: tokio::net::TcpStream,
+        password: &str,
+        server_name: &str,
+        insecure: bool,
+        alpn: Vec<String>,
+        timeout: Duration,
+    ) -> io::Result<Arc<Self>> {
+        let config = anovex_dns::tls_client::client_config(&TlsClientOptions {
+            alpn,
+            insecure,
+            ..Default::default()
+        })
+        .map_err(|e| io::Error::other(format!("anytls TLS setup: {e}")))?;
+        let connector = tokio_rustls::TlsConnector::from(config);
+        let server_name = anovex_dns::tls_client::server_name(server_name)
+            .map_err(|e| io::Error::other(format!("anytls SNI: {e}")))?;
+        let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "anytls TLS handshake timeout"))?
+            .map_err(|e| io::Error::other(format!("anytls TLS: {e}")))?;
+
+        // Authentication: sha256(password) | padding length | padding.
+        let padding = PaddingState::shared(PaddingScheme::default_scheme());
+        let padding_len = padding.lock().handshake_padding().min(u16::MAX as usize) as u16;
+        let mut auth = password_hash(password).to_vec();
+        auth.extend_from_slice(&padding_len.to_be_bytes());
+        let mut random_padding = vec![0u8; padding_len as usize];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_padding);
+        auth.extend_from_slice(&random_padding);
+        tls.write_all(&auth).await?;
+
+        let settings = Frame {
+            command: CMD_SETTINGS,
+            stream_id: 0,
+            data: settings_payload(&padding.lock().scheme.clone()),
+        };
+        tls.write_all(&settings.encode()).await?;
+        tls.flush().await?;
+
+        let (read_half, write_half) = tokio::io::split(tls);
+        let (frame_tx, frame_rx) = mpsc::channel::<Frame>(256);
+        let writer_padding = Arc::clone(&padding);
+        tokio::spawn(async move {
+            writer_task(write_half, frame_rx, writer_padding).await;
+        });
+
+        let session = Arc::new(Self {
+            frames: Mutex::new(Some(frame_tx)),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+            active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            last_used: Mutex::new(Instant::now()),
+            shutdown: CancellationToken::new(),
+            pool: Mutex::new(Weak::new()),
+        });
+        tokio::spawn(Self::read_loop(
+            Arc::clone(&session),
+            read_half,
+            Arc::clone(&padding),
+        ));
+        Ok(session)
+    }
+
+    fn attach_pool(&self, pool: &Arc<SessionPool>) {
+        *self.pool.lock() = Arc::downgrade(pool);
+    }
+
+    fn sender(&self) -> io::Result<mpsc::Sender<Frame>> {
+        self.frames
+            .lock()
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "anytls session closed"))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock() = Instant::now();
+    }
+
+    /// An idle session that has not been used for `timeout` is closed instead of kept forever.
+    fn is_expired(&self, timeout: Duration) -> bool {
+        self.is_idle() && self.last_used.lock().elapsed() > timeout
+    }
+
+    /// Closes the TLS connection: drops the writer channel (ending the writer task, which shuts the
+    /// write half down) and cancels the reader.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let tx = self.frames.lock().take();
+        drop(tx);
+        self.shutdown.cancel();
+    }
+
+    async fn read_loop<R>(session: Arc<Self>, mut reader: R, padding: Arc<Mutex<PaddingState>>)
+    where
+        R: AsyncReadExt + Unpin,
+    {
+        loop {
+            let frame = tokio::select! {
+                _ = session.shutdown.cancelled() => break,
+                frame = read_frame(&mut reader) => match frame {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                },
+            };
+            let id = frame.stream_id;
+            match frame.command {
+                CMD_UPDATE_PADDING => {
+                    let raw = String::from_utf8_lossy(&frame.data).into_owned();
+                    if !padding.lock().update_scheme(&raw) {
+                        tracing::debug!("anytls: server sent an unparsable padding scheme");
+                    }
+                }
+                CMD_SYNACK => {
+                    let tx = session.pending.lock().get(&id).cloned();
+                    if let Some(tx) = tx {
+                        let result = if frame.data.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(String::from_utf8_lossy(&frame.data).into_owned())
+                        };
+                        let _ = tx.send(StreamEvent::SynAck(result)).await;
+                    }
+                }
+                CMD_PSH => {
+                    let tx = session.pending.lock().get(&id).cloned();
+                    if let Some(tx) = tx {
+                        // Bounded send: a stalled stream backpressures the connection instead of
+                        // silently dropping bytes.
+                        if tx.send(StreamEvent::Data(frame.data)).await.is_err() {
+                            session.pending.lock().remove(&id);
+                        }
+                    }
+                }
+                CMD_FIN => {
+                    let tx = session.pending.lock().remove(&id);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(StreamEvent::Fin).await;
+                    }
+                }
+                CMD_HEART_REQUEST => {
+                    if let Ok(frames) = session.sender() {
+                        let _ = frames.send(heart_response(id)).await;
+                    }
+                }
+                CMD_ALERT => {
+                    let reason = String::from_utf8_lossy(&frame.data).into_owned();
+                    tracing::debug!(%reason, "anytls: server sent an alert");
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        session.closed.store(true, Ordering::Release);
+        session.shutdown.cancel();
+        let tx = session.frames.lock().take();
+        drop(tx);
+        let pending = std::mem::take(&mut *session.pending.lock());
+        for (_, tx) in pending {
+            // The channel may already be full; the receiver is gone by the time the stream ends,
+            // so a lossy notification is enough.
+            let _ = tx.try_send(StreamEvent::Closed);
+        }
+    }
+
+    /// Opens one stream toward `target` and waits for the server's SYNACK.
+    async fn connect_stream(
+        self: &Arc<Self>,
+        target: &SocksAddr,
+        timeout: Duration,
+    ) -> io::Result<tokio::io::DuplexStream> {
+        if self.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "anytls session closed",
+            ));
+        }
+        let frames = self.sender()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
+        self.pending.lock().insert(id, tx);
+        self.active.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+
+        let syn = Frame {
+            command: CMD_SYN,
+            stream_id: id,
+            data: Bytes::from(crate::shadow::encode_target(target)),
+        };
+        if frames.send(syn).await.is_err() {
+            self.pending.lock().remove(&id);
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "anytls session writer closed",
+            ));
+        }
+
+        let ack = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.recv().await {
+                    Some(StreamEvent::SynAck(result)) => return result,
+                    Some(StreamEvent::Data(_)) => continue,
+                    Some(StreamEvent::Fin) | Some(StreamEvent::Closed) | None => {
+                        return Err("anytls session closed before SYNACK".to_string())
+                    }
+                }
+            }
+        })
+        .await;
+        let failure = match ack {
+            Ok(Ok(())) => None,
+            Ok(Err(message)) => Some(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("anytls server rejected stream: {message}"),
+            )),
+            Err(_) => Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "anytls SYNACK timeout",
+            )),
+        };
+        if let Some(error) = failure {
+            // Tell the server this stream is gone; the FIN also evicts our pending entry.
+            let _ = frames.send(fin(id)).await;
+            self.pending.lock().remove(&id);
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            return Err(error);
+        }
+
+        let guard = Arc::new(StreamGuard::new(Arc::clone(self)));
+        let (local, bridge) = tokio::io::duplex(64 * 1024);
+        let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge);
+
+        let up_guard = Arc::clone(&guard);
+        let uplink = frames.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match bridge_read.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let frame = psh(id, Bytes::copy_from_slice(&buf[..n]));
+                        if uplink.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = uplink.send(fin(id)).await;
+            up_guard.mark(UP_DONE);
+        });
+
+        let down_guard = Arc::clone(&guard);
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    StreamEvent::Data(data) => {
+                        if bridge_write.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    StreamEvent::Fin | StreamEvent::Closed => break,
+                    StreamEvent::SynAck(_) => {}
+                }
+            }
+            let _ = bridge_write.shutdown().await;
+            down_guard.mark(DOWN_DONE);
+        });
+
+        Ok(local)
+    }
+
+    /// Accounts for one finished stream. Sessions stay pooled while they carry other streams, so
+    /// this only refreshes the idle clock; the sweeper retires them once they are unused.
+    fn finish_stream(self: &Arc<Self>) {
+        let became_idle = self.active.fetch_sub(1, Ordering::AcqRel) == 1;
+        if !became_idle {
+            return;
+        }
+        self.touch();
+    }
+}
+
+/// Tracks when both directions of one stream ended so the session is returned to the pool once.
+struct StreamGuard {
+    session: Arc<AnyTlsSession>,
+    done: std::sync::atomic::AtomicU8,
+}
+
+impl StreamGuard {
+    fn new(session: Arc<AnyTlsSession>) -> Self {
+        Self {
+            session,
+            done: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    fn mark(&self, bit: u8) {
+        let previous = self.done.fetch_or(bit, Ordering::AcqRel);
+        if (previous | bit) == (UP_DONE | DOWN_DONE) && previous != (UP_DONE | DOWN_DONE) {
+            self.session.finish_stream();
+        }
+    }
+}
+
+/// Session pool. One pool belongs to exactly one outbound (server + credentials + TLS settings),
+/// so reuse can never cross configurations.
+///
+/// Sessions are pooled while they are still in use: a new stream joins the newest healthy session
+/// (that is what makes the multiplexing pay off under concurrency), and the sweeper retires
+/// sessions once they have been idle for `IDLE_SESSION_TIMEOUT`.
+pub struct SessionPool {
+    sessions: Mutex<Vec<Arc<AnyTlsSession>>>,
+    /// Serialises first-session creation so a burst of connects shares one TLS handshake.
+    creation: tokio::sync::Mutex<()>,
+    reaper: AtomicBool,
+}
+
+impl SessionPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sessions: Mutex::new(Vec::new()),
+            creation: tokio::sync::Mutex::new(()),
+            reaper: AtomicBool::new(false),
+        })
+    }
+
+    /// Starts the idle sweeper once, on first use (a Tokio runtime is guaranteed by then).
+    fn ensure_reaper(self: &Arc<Self>) {
+        if self.reaper.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_SESSION_CHECK_INTERVAL).await;
+                let Some(pool) = weak.upgrade() else { break };
+                pool.sweep();
+            }
+        });
+    }
+
+    fn sweep(&self) {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|session| {
+            if session.is_closed() || session.is_expired(IDLE_SESSION_TIMEOUT) {
+                session.close();
+                false
+            } else {
+                true
+            }
+        });
+        // Honour the cap by retiring idle sessions, never by killing one that still carries
+        // streams.
+        while sessions.len() > MAX_SESSIONS {
+            match sessions.iter().position(|session| session.is_idle()) {
+                Some(index) => {
+                    let victim = sessions.remove(index);
+                    victim.close();
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Newest healthy, non-expired session, or `None` when a handshake is needed.
+    fn acquire(&self) -> Option<Arc<AnyTlsSession>> {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|session| !session.is_closed());
+        sessions
+            .iter()
+            .rev()
+            .find(|session| !session.is_expired(IDLE_SESSION_TIMEOUT))
+            .cloned()
+    }
+
+    fn track(&self, session: Arc<AnyTlsSession>) {
+        let mut sessions = self.sessions.lock();
+        sessions.retain(|existing| !existing.is_closed());
+        sessions.push(session);
+        while sessions.len() > MAX_SESSIONS {
+            match sessions.iter().position(|existing| existing.is_idle()) {
+                Some(index) => {
+                    let victim = sessions.remove(index);
+                    victim.close();
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Removes a session that failed mid-handshake so the next connect does not retry it.
+    fn forget(&self, session: &Arc<AnyTlsSession>) {
+        self.sessions
+            .lock()
+            .retain(|existing| !Arc::ptr_eq(existing, session));
+    }
+}
+
 pub struct AnyTlsOutbound {
     tag: String,
     server: SocksAddr,
@@ -332,6 +790,7 @@ pub struct AnyTlsOutbound {
     alpn: Vec<String>,
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
+    pool: Arc<SessionPool>,
 }
 
 impl AnyTlsOutbound {
@@ -352,8 +811,9 @@ impl AnyTlsOutbound {
             server_name,
             insecure,
             alpn,
-            dialer: DirectDialer::new("anytls-out", timeout),
             timeout,
+            dialer: DirectDialer::new("anytls-out", timeout),
+            pool: SessionPool::new(),
         }
     }
 
@@ -370,6 +830,54 @@ impl AnyTlsOutbound {
             }
         }
         self
+    }
+
+    async fn open_session(&self) -> Result<Arc<AnyTlsSession>, OutboundError> {
+        let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
+            .await
+            .map_err(|_| {
+                OutboundError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "anytls dial timeout",
+                ))
+            })?
+            .map_err(OutboundError::Io)?;
+        let name = self
+            .server_name
+            .clone()
+            .unwrap_or_else(|| self.server.host_string());
+        let session = AnyTlsSession::open(
+            stream,
+            &self.password,
+            &name,
+            self.insecure,
+            self.alpn.clone(),
+            self.timeout,
+        )
+        .await
+        .map_err(OutboundError::Io)?;
+        session.attach_pool(&self.pool);
+        Ok(session)
+    }
+
+    /// Returns a session to carry one more stream. Reuse prefers the newest healthy session even
+    /// when it is busy (that is the multiplexing win); first-time creation is serialised so a
+    /// burst of connects shares a single TLS handshake.
+    async fn session_for(&self, allow_reuse: bool) -> Result<Arc<AnyTlsSession>, OutboundError> {
+        if allow_reuse {
+            if let Some(session) = self.pool.acquire() {
+                return Ok(session);
+            }
+        }
+        let _creating = self.pool.creation.lock().await;
+        if allow_reuse {
+            if let Some(session) = self.pool.acquire() {
+                return Ok(session);
+            }
+        }
+        let session = self.open_session().await?;
+        self.pool.track(Arc::clone(&session));
+        Ok(session)
     }
 }
 
@@ -394,191 +902,24 @@ impl Outbound for AnyTlsOutbound {
                 return Err(OutboundError::Invalid("anytls needs a destination".into()))
             }
         };
-        let stream = tokio::time::timeout(self.timeout, self.dialer.dial_tcp(&self.server))
-            .await
-            .map_err(|_| {
-                OutboundError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "anytls dial timeout",
-                ))
-            })?
-            .map_err(OutboundError::Io)?;
-        let name = self
-            .server_name
-            .clone()
-            .unwrap_or_else(|| self.server.host_string());
-        let config = anovex_dns::tls_client::client_config(&TlsClientOptions {
-            alpn: self.alpn.clone(),
-            insecure: self.insecure,
-            ..Default::default()
-        })
-        .map_err(|e| OutboundError::Invalid(format!("anytls TLS setup: {e}")))?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let server_name = anovex_dns::tls_client::server_name(&name)
-            .map_err(|e| OutboundError::Invalid(format!("anytls SNI: {e}")))?;
-        let mut tls = connector
-            .connect(server_name, stream)
-            .await
-            .map_err(|e| OutboundError::Io(io::Error::other(format!("anytls TLS: {e}"))))?;
+        self.pool.ensure_reaper();
 
-        // Authentication: sha256(password) | padding length | padding.
-        let padding = PaddingState::shared(PaddingScheme::default_scheme());
-        // The authentication block carries the scheme's packet-0 padding so the very first
-        // record already matches the advertised shape.
-        let scheme_padding = padding.lock().handshake_padding();
-        let padding_len = scheme_padding.min(u16::MAX as usize) as u16;
-        let mut auth = password_hash(&self.password).to_vec();
-        auth.extend_from_slice(&padding_len.to_be_bytes());
-        let mut random_padding = vec![0u8; padding_len as usize];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random_padding);
-        auth.extend_from_slice(&random_padding);
-        tls.write_all(&auth).await.map_err(OutboundError::Io)?;
-
-        let settings = Frame {
-            command: CMD_SETTINGS,
-            stream_id: 0,
-            data: settings_payload(&padding.lock().scheme.clone()),
-        };
-        tls.write_all(&settings.encode())
-            .await
-            .map_err(OutboundError::Io)?;
-        let syn = Frame {
-            command: CMD_SYN,
-            stream_id: 1,
-            data: Bytes::from(crate::shadow::encode_target(&socks_target)),
-        };
-        tls.write_all(&syn.encode())
-            .await
-            .map_err(OutboundError::Io)?;
-        tls.flush().await.map_err(OutboundError::Io)?;
-
-        // Wait for SYNACK while serving heartbeats/waste.
-        loop {
-            let frame = tokio::time::timeout(self.timeout, read_frame(&mut tls))
-                .await
-                .map_err(|_| {
-                    OutboundError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "anytls SYNACK timeout",
-                    ))
-                })?
-                .map_err(OutboundError::Io)?;
-            match frame.command {
-                CMD_SYNACK if frame.stream_id == 1 => {
-                    if !frame.data.is_empty() {
-                        return Err(OutboundError::Invalid(format!(
-                            "anytls server rejected stream: {}",
-                            String::from_utf8_lossy(&frame.data)
-                        )));
-                    }
-                    break;
+        // A pooled session can die between `acquire` and the SYN write (server restart, idle
+        // timeout on the peer). Retry once with a fresh session instead of failing the request.
+        let mut last_error: Option<OutboundError> = None;
+        for attempt in 0..2 {
+            let session = self.session_for(attempt == 0).await?;
+            match session.connect_stream(&socks_target, self.timeout).await {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(error) => {
+                    self.pool.forget(&session);
+                    session.close();
+                    last_error = Some(OutboundError::Io(error));
                 }
-                CMD_HEART_REQUEST => {
-                    let reply = Frame {
-                        command: CMD_HEART_RESPONSE,
-                        stream_id: frame.stream_id,
-                        data: Bytes::new(),
-                    };
-                    tls.write_all(&reply.encode())
-                        .await
-                        .map_err(OutboundError::Io)?;
-                }
-                CMD_UPDATE_PADDING => {
-                    let raw = String::from_utf8_lossy(&frame.data).into_owned();
-                    padding.lock().update_scheme(&raw);
-                }
-                CMD_WASTE | CMD_SERVER_SETTINGS => {}
-                CMD_ALERT => {
-                    return Err(OutboundError::Invalid(format!(
-                        "anytls alert: {}",
-                        String::from_utf8_lossy(&frame.data)
-                    )))
-                }
-                _ => {}
             }
         }
-
-        let (mut read_half, mut write_half) = tokio::io::split(tls);
-        let (frame_tx, frame_rx) = mpsc::channel::<Frame>(64);
-        let writer_padding = std::sync::Arc::clone(&padding);
-        tokio::spawn(async move {
-            writer_task(&mut write_half, frame_rx, writer_padding).await;
-        });
-        let (local, bridge) = tokio::io::duplex(64 * 1024);
-        let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge);
-
-        let uplink_tx = frame_tx.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                match bridge_read.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let frame = Frame {
-                            command: CMD_PSH,
-                            stream_id: 1,
-                            data: Bytes::copy_from_slice(&buf[..n]),
-                        };
-                        if uplink_tx.send(frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let _ = uplink_tx
-                .send(Frame {
-                    command: CMD_FIN,
-                    stream_id: 1,
-                    data: Bytes::new(),
-                })
-                .await;
-        });
-
-        let (data_send, mut data_recv) = mpsc::channel::<Bytes>(64);
-        let heartbeat = frame_tx.clone();
-        let reader_padding = std::sync::Arc::clone(&padding);
-        tokio::spawn(async move {
-            while let Ok(frame) = read_frame(&mut read_half).await {
-                match frame.command {
-                    CMD_UPDATE_PADDING => {
-                        let raw = String::from_utf8_lossy(&frame.data).into_owned();
-                        if !reader_padding.lock().update_scheme(&raw) {
-                            tracing::debug!("anytls: server sent an unparsable padding scheme");
-                        }
-                    }
-                    CMD_PSH if frame.stream_id == 1 => {
-                        if data_send.send(frame.data).await.is_err() {
-                            break;
-                        }
-                    }
-                    CMD_FIN if frame.stream_id == 1 => break,
-                    CMD_HEART_REQUEST => {
-                        let _ = heartbeat
-                            .send(Frame {
-                                command: CMD_HEART_RESPONSE,
-                                stream_id: frame.stream_id,
-                                data: Bytes::new(),
-                            })
-                            .await;
-                    }
-                    CMD_ALERT => break,
-                    _ => {}
-                }
-            }
-            drop(data_send);
-        });
-
-        tokio::spawn(async move {
-            while let Some(data) = data_recv.recv().await {
-                if bridge_write.write_all(&data).await.is_err() {
-                    break;
-                }
-            }
-            let _ = bridge_write.shutdown().await;
-        });
-
-        Ok(Box::new(local))
+        Err(last_error
+            .unwrap_or_else(|| OutboundError::Io(io::Error::other("anytls connect failed"))))
     }
 }
 

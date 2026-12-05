@@ -4,6 +4,8 @@
 
 ### Added（2026-12-06 对照 sing-box 协议细节复刻）
 
+- **AnyTLS 客户端会话复用**（TD-029 部分收口）：客户端从「每目标一条 TLS 连接一条 stream」改为会话模型——`AnyTlsSession` 用单个 reader 任务按 `stream_id` 解复用 `SYNACK`/`PSH`/`FIN`/`HEART_REQUEST`/`UPDATE_PADDING`，`SessionPool` 优先复用最新健康会话（忙碌会话也可挂新 stream）、首次握手串行化避免并发建连风暴、空闲 30s 过期、上限 8、池内会话失效自动重连一次；`close()` 通过丢弃 writer channel + 取消 reader 真正关闭 TLS。测试：3 项 e2e（顺序 3 目标仅 1 条 TCP 连接、并发 3 目标仅 1 条 TCP 连接、池内会话被服务端杀死后快速失败），并做反向对照（禁用复用 → 立即退化为 3 条连接）。
+
 - **SOCKS5 出站 UDP ASSOCIATE**（TD-011 关闭）：`Socks5Outbound` 的 greeting/auth 抽为 `handshake()`，新增 `connect_udp_session()` 与 `Socks5UdpSession`（实现 `OutboundUdp`）。语义对齐上游：独立 UDP socket + 复用原控制连接；应答 `BND.ADDR` 为 `0.0.0.0`/`::` 时回落到控制连接 peer IP（不再重解析域名）；`FRAG≠0` 与畸形包丢弃而不摧毁关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 项编解码单测 + 2 项双 runtime e2e（单关联双目标 / 不可达目标不摧毁关联）。
 - **ShadowTLS v3 入站 + decoy `hmacIgnore`**（PROTO-011 / TD-014 / TD-023 关闭）：新增手写 ClientHello 解析与 SNI 提取、`verify_client_hello`、取消安全的 `FrameDecoder`、`ShadowTlsServerStream`、`accept_v3()`，以及 `inbound/shadowtls.rs`（把认证后的明文流经 loopback 交给 `detour` 入站，对应上游 detour 语义）。三条 HMAC 链按上游 `sing-shadowtls` 语义实现：无后缀链用于 decoy app-data 重打标签 + XOR（客户端侧即 ignore 链）、`S` 服务端→客户端、`C` 客户端→服务端。配置新增 `ShadowTlsInboundOptions` / `ShadowTlsUser` / `ShadowTlsHandshakeOptions`、`wildcard_sni`（off/authed/all），校验拒绝「detour 指向自身 / tun / redirect / tproxy / 嵌套 shadowtls」与非 v3 配置。测试：7 单测 + 3 e2e（全链路 relay / 错密码必须失败 / 配置校验拒绝）。
 - **AnyTLS 完整 padding scheme**（TD-029 部分）：替换占位实现为上游默认 `stop=8 / 0=30-30 / 1=100-400 / 2=400-500,c,500-1000×4 / 3=9-9,500-1000 / 4..7=500-1000`（md5 `75cff2ad89aadf5e257059ee571ebe11`），支持 `stop`（负数 → `u32::MAX`）与 `c`（check-mark 哨兵）；每帧前推进计数并按需写 waste 帧（≤65535 分片），认证块按 packet-0 尺寸填随机 padding；settings 帧携带 `padding-md5`，服务端不一致则下发 `CMD_UPDATE_PADDING`(6)，客户端握手与读循环均处理。测试：5 项单测（含上游 md5 常量比对）。
@@ -11,7 +13,7 @@
 ### Fixed（2026-12-06 测试稳定性）
 
 - **DNS 缓存并发用例长期假失败**：`cache::tests::concurrent_inserts_and_lookups_are_consistent` 在 512 容量下并发写 1600 键，却断言「刚插入即可读」，LRU 淘汰下该断言本身不成立（2 核全量必现）。改为容量留 5x 余量、断言「无淘汰 → 插入必可读且命中值正确」，并新增 `concurrent_eviction_never_exceeds_capacity` 在真实压力下验证容量上界、不返回错值、确有淘汰。
-- **DoH3 e2e 在低核机器上超时假失败**：`doh3_runtime_e2e` 单次 `resolve` 预算 4s，2 核跑全量时 QUIC 握手被 CPU 抢占拖过预算（单跑 0.05s 通过）。预算放宽到 20s，仍可捕获真正挂死。
+- **DoH3 e2e 的假失败**：表现为 `resolve` 成功但答案不是 mock 的 `127.0.0.1`——真实原因是 mock 端点尚未就绪（`Endpoint::server` 在 spawn 内才绑定）且 DNS 引擎回退到内置公共 DoH，拿回了 example.com 的真实 Cloudflare IP。修复：先绑定端点再 spawn accept、统一 `resolve_through_mock` 重试助手、测试配置 `public_dns_fallback = false` 禁止公网 DNS 掩盖故障；连跑 12 次稳定。
 
 ### Verified（2026-12-05 实机）
 

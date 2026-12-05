@@ -2,6 +2,19 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 AnyTLS 客户端会话复用 + DoH3 e2e 假失败根因
+
+- AnyTLS 客户端此前「每目标一条 TLS 连接一条 stream」，与上游 `anytls` 的多路复用语义不符。本轮把客户端改成会话模型：
+  - `AnyTlsSession`：一条 TLS 连接持有 writer 通道与 `pending: stream_id -> 事件通道`，单个 reader 任务按 `stream_id` 解复用 `SYNACK`/`PSH`/`FIN`/`HEART`/`UPDATE_PADDING`；`close()` 通过丢弃 writer sender（结束 writer_task 并 shutdown 写半）＋取消 reader 来真正关连接。
+  - `SessionPool`：池属于单个出站（server+口令+TLS 设置），`acquire()` 优先复用最新健康会话（**忙碌会话也可复用**，这才是并发的收益），首次握手用 `tokio::sync::Mutex` 串行化避免并发建连风暴；空闲 30s 过期、上限 8（超限只关空闲会话）、后台 30s 清扫；`forget()` 剔除握手失败的会话。
+  - 失败的池内会话重试一次新会话；`StreamGuard` 用两个 bit 记录上下行结束，两半都结束才减少活跃计数。
+  - 测试：`anytls_session_reuse_e2e` 三项——顺序 3 目标仅 1 条 TCP、并发 3 目标仅 1 条 TCP、服务端杀掉池内会话后请求快速失败（<20s 且必须报错而不是假成功）。另做反向对照：临时禁用 `acquire()` 复用后，顺序用例立刻退化为 3 条连接，证明断言有效。
+- 修 `doh3_runtime_e2e` 的第二个假失败根因（此前只放宽超时，治标）：`example.com` 返回了真实 Cloudflare IP（`172.66.147.243`/`104.20.23.154`），说明 mock h3 上游失败后，DNS 引擎回退到内置公共 DoH，把测试失败伪装成「解析成功但答案不对」。
+  - 症状根因二：mock 服务端在 `tokio::spawn` 内部才 `Endpoint::server(...)`，测试的 30ms sleep 在 2 核负载下不够，首个 QUIC 握手直接打到未就绪端点。
+  - 修复：`start_doh3_server` 改为**先绑定 Endpoint 再 spawn** accept 循环；两个用例统一用 `resolve_through_mock` 重试助手（错误/答案不符都重试，单次预算 20s）；配置加 `public_dns_fallback = false`，禁止真实公网 DNS 掩盖 mock 失败。连跑 12 次全绿。
+- 门禁：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 483 项全绿。
+- 新增技术债：TD-033（AnyTLS 无 per-stream 窗口，单流不读会反压整条会话）。
+
 ## 2026-12-06 协议细节对照 sing-box 复刻（SOCKS5 UDP / ShadowTLS v3 入站 / AnyTLS padding）
 
 - 基准：`sagernet/sing-box` 源码与官方中文文档（`sing-box.sagernet.org/zh/`）。逐项比对 ANOVEX 与上游的协议语义差异，挑出「已声明支持但语义不完整」的三处做补齐，并顺带修掉一个长期假失败测试。

@@ -30,3 +30,11 @@
 - 本轮新增：SOCKS5 出站 UDP 3 编解码单测 + 2 双 runtime e2e；ShadowTLS 入站 7 单测 + 3 e2e；AnyTLS padding 5 单测；DNS 缓存并发用例重写为 2 项（无压力 + 有压力）
 - 顺带修掉 2 个环境相关假失败：`cache::tests::concurrent_inserts_and_lookups_are_consistent`（断言在 LRU 淘汰下不成立）、`doh3_runtime_e2e`（2 核全量并发时单次 QUIC 握手超过 4s 预算，单跑 0.05s 通过；预算放宽到 20s 仍能捕获真正挂死）
 - 已知边界（未因本轮改变）：AnyTLS 客户端会话复用 / Naive padding 未实现（TD-029 剩余）；ShadowTLS 未与真实 sing-box 客户端互通实测；ssh 入站仍 PLANNED；WireGuard 数据面不封装 IP（TD-022）
+
+## 2026-12-06 AnyTLS 会话复用门禁
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过
+- `cargo test --workspace`：全绿，**483 项通过 / 0 失败 / 0 ignored**
+- 新增：`anytls_session_reuse_e2e` 3 项（顺序复用 1 条连接 / 并发复用 1 条连接 / 池内会话死亡后快速失败）；反向对照（禁用复用 → 3 条连接）验证断言有效
+- 修复：`doh3_runtime_e2e` 真实根因——mock 端点未就绪 + DNS 引擎回退内置公共 DoH；改为先绑定端点、重试助手、`public_dns_fallback = false`，连跑 12 次稳定

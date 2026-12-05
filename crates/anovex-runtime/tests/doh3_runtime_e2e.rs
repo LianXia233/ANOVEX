@@ -43,10 +43,13 @@ fn h3_server_config() -> ServerConfig {
 
 /// Minimal RFC 8484 DoH3 server: read the POST body (a DNS query), flip the response
 /// bit, attach one A record, and send the raw DNS wire message as the response body.
-fn start_doh3_server(port: u16) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let addr = format!("127.0.0.1:{port}").parse().unwrap();
-        let endpoint = Endpoint::server(h3_server_config(), addr).unwrap();
+/// Binds the QUIC endpoint before returning, so the caller never races the server's warm-up.
+fn start_doh3_server(port: u16) -> (Endpoint, tokio::task::JoinHandle<()>) {
+    let addr = format!("127.0.0.1:{port}").parse().unwrap();
+    let endpoint = Endpoint::server(h3_server_config(), addr).unwrap();
+    let accept_endpoint = endpoint.clone();
+    let handle = tokio::spawn(async move {
+        let endpoint = accept_endpoint;
         while let Some(incoming) = endpoint.accept().await {
             let Ok(connection) = incoming.await else {
                 continue;
@@ -111,14 +114,38 @@ fn start_doh3_server(port: u16) -> tokio::task::JoinHandle<()> {
                 }
             });
         }
-    })
+    });
+    (endpoint, handle)
+}
+
+/// Resolves until the mock server answers. A single attempt can lose a QUIC handshake when the
+/// box is saturated, so errors and unrelated answers are retried instead of failing the test.
+async fn resolve_through_mock(
+    engine: &Arc<anovex_dns::engine::DnsEngine>,
+    expected: std::net::IpAddr,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut last = String::from("no attempt made");
+    for attempt in 0..10 {
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
+        )
+        .await
+        {
+            Ok(Ok(ips)) if ips.contains(&expected) => return Ok(ips),
+            Ok(Ok(ips)) => last = format!("attempt {attempt}: unexpected answers {ips:?}"),
+            Ok(Err(e)) => last = format!("attempt {attempt}: {e}"),
+            Err(_) => last = format!("attempt {attempt}: timed out"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(last)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn h3_dns_server_resolves_through_engine() {
     let port = free_port();
-    let server = start_doh3_server(port);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (endpoint, server) = start_doh3_server(port);
 
     let text = format!(
         r#"
@@ -127,6 +154,7 @@ level = "warn"
 
 [dns]
 final = "doh3-up"
+public_dns_fallback = false
 
 [[dns.servers]]
 tag = "doh3-up"
@@ -159,26 +187,11 @@ final = "direct"
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let engine = runtime.dns_engine().expect("dns engine built");
 
-    // The mock h3 server may still be warming up under parallel test load; retry briefly.
-    // The per-attempt budget is generous on purpose: on a 2-core box running the whole
-    // workspace suite, CPU starvation can stretch a single QUIC handshake (Initial + TLS +
-    // h3 settings) well past 4s. The timeout still catches a genuine hang.
+    // The mock h3 server may lose a handshake under parallel test load; retry until it answers.
     let expected: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-    let mut ips = Vec::new();
-    for _ in 0..10 {
-        ips = tokio::time::timeout(
-            Duration::from_secs(20),
-            engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
-        )
+    resolve_through_mock(engine, expected)
         .await
-        .expect("resolve does not time out")
-        .expect("resolve succeeds");
-        if ips.contains(&expected) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ips.contains(&expected), "unexpected answers: {ips:?}");
+        .unwrap_or_else(|e| panic!("h3 resolve failed: {e}"));
 
     // A second query exercises connection reuse on the same h3 session.
     let ips2 = tokio::time::timeout(
@@ -188,22 +201,23 @@ final = "direct"
     .await
     .expect("second resolve does not time out")
     .expect("second resolve succeeds");
-    assert!(ips2.contains(&"127.0.0.1".parse().unwrap()));
+    assert!(ips2.contains(&expected));
 
     runtime.shutdown();
     runtime.wait().await;
     server.abort();
+    endpoint.close(0u32.into(), b"done");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn doh3_dns_server_resolves_through_detour() {
     let port = free_port();
-    let server = start_doh3_server(port);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (endpoint, server) = start_doh3_server(port);
     let text = format!(
         r#"
 [dns]
 final = "doh3-detour"
+public_dns_fallback = false
 
 [[dns.servers]]
 tag = "doh3-detour"
@@ -230,16 +244,13 @@ final = "direct"
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let engine = runtime.dns_engine().expect("dns engine built");
 
-    let ips = tokio::time::timeout(
-        Duration::from_secs(20),
-        engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
-    )
-    .await
-    .expect("resolve does not time out")
-    .expect("resolve succeeds");
-    assert!(ips.contains(&"127.0.0.1".parse().unwrap()));
+    let expected: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    resolve_through_mock(engine, expected)
+        .await
+        .unwrap_or_else(|e| panic!("h3 detour resolve failed: {e}"));
 
     runtime.shutdown();
     runtime.wait().await;
     server.abort();
+    endpoint.close(0u32.into(), b"done");
 }

@@ -78,7 +78,8 @@
 - TD-026（已解决）DoH 入站客户端 IP：axum 路由改用 `into_make_service_with_connect_info`，`source_ip_cidr` 规则对 DoH 入站生效；e2e 覆盖。
 - TD-027（已解决）DNS 接管自环：核心出站 socket 统一 `SO_MARK=0x1a2b`，nft `meta mark 0x1a2b accept` 与 iptables mark ACCEPT 规则排除自身上游；测试断言 3 条规则。
 - TD-028（已解决）`[testing]` 未消费旋钮与 API 端口冲突：`enabled/interval/test_url` 作为 urltest 默认值消费；其余 `test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 在配置校验期显式拒绝；`experimental.api` 与 `clash_api` 端口冲突校验并测试。
-- TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收。AnyTLS **padding scheme 已实现**（完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧写入与认证块 padding，5 单测含上游 md5 常量比对）；**仍未实现**：AnyTLS 客户端会话复用（多 stream 共享 TLS 会话 + 空闲会话池）、Naive padding。
+- TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收。AnyTLS **padding scheme 已实现**（完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧写入与认证块 padding）；**客户端会话复用也已实现**（单 TLS 会话多 stream、`SessionPool` 复用活跃会话、创建串行化、30s 空闲过期、上限 8、失败重试一次）。**仍未实现**：Naive padding。
 - TD-030（已解决）TUN IPv6/MTU：平台层安装 `fd00:99::1/126` 地址与 v4/v6 策略路由（`AF_UNSPEC` fwmark），TUN 桥按配置 MTU 推导 TCP MSS/UDP 上限；MemoryTunDevice IPv6 TCP/UDP e2e + aarch64 实机 IPv4 真内核 TCP/UDP 已验证；**IPv6 平台接线已有代码与单测，但尚未在实机复测**。
 - TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP 拨号；UDP 仅 VLESS/Trojan/VMess 可用（其 UDP 封装在到服务器的 TCP 隧道内），Socks/HTTP 出站本身无 UDP，Naive/AnyTLS/ShadowTLS/SSH 无 UDP。Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
+- TD-033 AnyTLS 单流无独立流控：协议没有 per-stream 窗口，某条 stream 的下游若不读，会把该 stream 的 64 帧队列填满，读循环随即阻塞，整条会话（其余 stream）一起被反压。当前选择「阻塞而不是丢字节」，属于诚实语义；若要隔离，需要引入每流独立缓冲与字节上限（超限关该流）。
 - TD-032（已解决）DoH detour 连接复用：`HttpsDetourTransport` 复用 TLS+h2 连接（失效重建、响应体 65535 上限）；DoQ/DoH3 endpoint 按目标地址族创建；DoT/TCP keep-alive 配置仍未暴露（不构成功能缺失）。

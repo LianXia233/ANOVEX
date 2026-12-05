@@ -114,7 +114,8 @@
 - [x] `PROTO-011` / `TD-014` 入站 `shadowtls` v3 + `TD-023` hmacIgnore：手写 ClientHello/SNI 解析、`wildcard_sni` 三态、decoy 透传与重打标签、`S`/`C` 链记录层、loopback `detour` 桥、取消安全帧解码；配置校验拒自身/tun/redirect/tproxy/嵌套。
 - [x] `TD-029`（部分）AnyTLS padding scheme：上游完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧与认证块 padding；md5 `75cff2ad...` 常量比对单测。
 - [x] 质量门禁：`cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。
-- [ ] `TD-029` 剩余：AnyTLS 客户端会话复用（多 stream 共享 TLS 会话 + 空闲池）、Naive padding。
+- [x] AnyTLS 客户端会话复用：`SessionPool` + 单会话多 stream + 空闲过期 + 失败回退；3 项 e2e（顺序复用 / 并发复用 / 死会话快速失败）。
+- [ ] `TD-029` 剩余：Naive padding；`TD-033` 每流独立缓冲（当前单流反压整条会话）。
 - [ ] `TD-023` 剩余：与真实 sing-box 客户端（uTLS TLS 握手）互通实测。
 
 ## 2026-12-06 审计后剩余任务
@@ -126,7 +127,7 @@
 - [x] `TD-026` DoH 服务端已接入 `ConnectInfo`，`source_ip_cidr` 对 DoH 生效。
 - [x] `TD-027` DNS 接管已用 `SO_MARK=0x1a2b` + nft/iptables mark ACCEPT 排除自身上游。
 - [x] `TD-028` `[testing] enabled/interval/test_url` 已消费，其余旋钮校验期拒绝；API 端口冲突已校验。
-- [ ] `TD-029`（部分）Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS padding scheme 已实现（md5 协商 + `CMD_UPDATE_PADDING`）；**仍未实现**：AnyTLS 客户端会话复用、Naive padding。
+- [ ] `TD-029`（部分）Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS padding scheme **与客户端会话复用**均已实现（md5 协商、`CMD_UPDATE_PADDING`、单会话多 stream、空闲池 30s/上限 8、创建串行化、失败重试）；**仍未实现**：Naive padding。
 - [x] `TD-030` TUN IPv6 地址/路由与按 MTU 计算 MSS/UDP 上限已实现（MemoryTunDevice IPv6 e2e；实机 IPv6 未复测）。
 - [x] `TD-031` 出站 `detour` 已用本地 TCP bridge 实现（单跳，TCP 承载协议），见 `anovex-runtime/src/detour.rs` 与 `detour_e2e`。
 - [x] `TD-032` DoH detour 已复用 TLS+h2，DoQ/DoH3 endpoint 按地址族创建；DoT/TCP keep-alive 仍未暴露。
