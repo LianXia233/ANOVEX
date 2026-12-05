@@ -48,6 +48,19 @@
         '<p class="sheet-note">打开后把路由器 dnsmasq 的上游指向 DNS 引擎，内网设备的查询会进入引擎并按这里的规则分流。引擎停止响应时 dnsmasq 自动回退到原上游，不会断网。</p>' +
       '</section>' +
       '<section class="card">' +
+        '<div class="card-head"><span class="glyph" data-icon="dns"></span><span class="card-title">主域名解析服务器</span></div>' +
+        field('启用 DNS 引擎',
+          '关闭后由系统 DNS 解析；开启时按下方服务器与分流规则解析（原「设置」页 DNS 项已合并至此）',
+          '<button class="switch" role="switch" aria-checked="false" aria-label="启用 DNS 引擎" data-role="enable" type="button"><span class="thumb"></span></button>') +
+        field('域名服务器预设',
+          '一键填入主流公共 DNS；国内域名优先使用，每行一个，支持 DoH(https://) / DoT(tls://)',
+          '<select class="select dns-role-select" data-role="nsPreset" aria-label="域名服务器预设">' +
+            '<option value="">自定义 / 保持</option><option value="ali">阿里 DoH + DoT</option>' +
+            '<option value="tencent">腾讯 DoH + DNSPod DoT</option><option value="dnspod">DNSPod DoT</option></select>') +
+        area('nameserver', 4, 'https://223.5.5.5/dns-query&#10;tls://dns.alidns.com') +
+        '<p class="sheet-note">DoH/DoT 域名的引导解析由内置公共 DNS 自动处理（bootstrap-free，IP 式端点），无需单独配置「默认 DNS」。</p>' +
+      '</section>' +
+      '<section class="card">' +
         '<div class="card-head"><span class="glyph" data-icon="dns"></span><span class="card-title">服务器分组</span></div>' +
         field('Fallback 服务器',
           '国外域名使用；主 nameserver 结果非 CN 时也回退到这里。每行一个 DoH / DoT / UDP 地址',
@@ -94,6 +107,9 @@
     const lanSwitch = ui.$('[data-role="lan"]', root);
     const lanLine = ui.$('[data-role="lan-status"]', root);
     const el = {
+      enable: ui.$('[data-role="enable"]', root),
+      nsPreset: ui.$('[data-role="nsPreset"]', root),
+      nameserver: ui.$('[data-role="nameserver"]', root),
       fallbackPreset: ui.$('[data-role="fallbackPreset"]', root),
       fallback: ui.$('[data-role="fallback"]', root),
       psnPreset: ui.$('[data-role="psnPreset"]', root),
@@ -116,8 +132,27 @@
     function bindSwitch(node) {
       node.addEventListener('click', function () { node.classList.toggle('is-on'); });
     }
+    bindSwitch(el.enable);
     bindSwitch(el.ipv6);
     bindSwitch(el.geoip);
+
+    const NS_PRESETS = {
+      ali: [
+        'https://223.5.5.5/dns-query',
+        'https://dns.alidns.com/dns-query',
+        'tls://dns.alidns.com'
+      ],
+      tencent: [
+        'https://doh.pub/dns-query',
+        'https://1.12.12.12/dns-query',
+        'tls://dot.pub'
+      ],
+      dnspod: ['https://doh.pub/dns-query', 'tls://dot.pub']
+    };
+    el.nsPreset.addEventListener('change', function () {
+      const preset = NS_PRESETS[el.nsPreset.value];
+      if (preset) { el.nameserver.value = preset.join('\n'); autoGrow(el.nameserver); }
+    });
 
     const CN_PRESETS = {
       'cn-mix': [
@@ -229,6 +264,8 @@
     api.dnsConfig().then(function (data) {
       const dns = data.dns || {};
       baseDns = dns;
+      el.enable.classList.toggle('is-on', dns.enable !== false);
+      el.nameserver.value = (dns.nameserver || []).join('\n');
       el.fallback.value = (dns.fallback || []).join('\n');
       const cfgPsn = dns['proxy-server-nameserver'] || [];
       const effPsn = dns['effective-proxy-server-nameserver'] || cfgPsn;
@@ -271,8 +308,13 @@
       const code = el.geoipCode.value.trim().toUpperCase();
       if (code && !/^[A-Z]{2}$/.test(code)) { ui.toast('国家码必须是两位字母，如 CN', 'error'); return; }
       // Keep the basic fields exactly as they are in the file; only the
-      // advanced keys are owned by this page.
+      // fields owned by this page are overwritten. The enable/nameserver keys
+      // were merged here from the old Settings DNS section.
+      const enable = el.enable.classList.contains('is-on');
       const dns = Object.assign({}, baseDns || {}, {
+        enable: enable,
+        'enhanced-mode': 'redir-host',
+        nameserver: lines(el.nameserver),
         fallback: lines(el.fallback),
         'proxy-server-nameserver': lines(el.proxyNs),
         'direct-nameserver': lines(el.directNs),

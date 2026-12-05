@@ -16,7 +16,7 @@
 
     /* Generic switches are saved in one batch. Remember the value from
      * before the user's edit so a failed save can roll it back. */
-    const switchKeys = ['allowLan', 'ipv6', 'allowInsecure', 'tun', 'dnsEnable'];
+    const switchKeys = ['allowLan', 'ipv6', 'allowInsecure', 'tun'];
     let pendingSwitch = {};
     let serviceBusy = false;
     function paintSaveDirty() {
@@ -51,18 +51,6 @@
             '<button class="switch" role="switch" aria-checked="false" aria-label="proxyLan" data-cfg="proxyLan" type="button"><span class="thumb"></span></button></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">当前状态</div><div class="row-desc" data-role="proxy-state">—</div></div>' +
             '<span class="chip" data-role="proxy-chip">—</span></div>' +
-        '</div></div>' +
-      '<div class="settings-group"><div class="settings-title">DNS(进阶)</div>' +
-        '<div class="settings-card">' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">启用 DNS 模块</div><div class="row-desc">关闭后由系统 DNS 解析</div></div>' +
-            '<button class="switch" role="switch" aria-checked="false" aria-label="dnsEnable" data-cfg="dnsEnable" type="button"><span class="thumb"></span></button></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">解析模式</div><div class="row-desc">自研 Real-IP DNS 引擎 + 入站 Sniff（TLS SNI / HTTP Host）</div></div>' +
-            '<span class="chip is-ok">Real-IP + Sniff</span></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">域名解析服务器</div><div class="row-desc">国内域名使用；每行一个，支持 DoH(https://) / DoT(tls://)</div></div>' +
-            '<select class="select" data-cfg="dnsPreset"><option value="">自定义 / 保持</option><option value="ali">阿里 DoH + DoT</option><option value="tencent">腾讯 DoH + DNSPod DoT</option><option value="dnspod">DNSPod DoT</option></select></div>' +
-          '<textarea class="input dns-area" data-cfg="dnsNameservers" rows="4" spellcheck="false"></textarea>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">默认 DNS(bootstrap)</div><div class="row-desc">用于解析 DoH/DoT 域名,每行一个</div></div></div>' +
-          '<textarea class="input dns-area" data-cfg="dnsDefaults" rows="2" spellcheck="false"></textarea>' +
         '</div></div>' +
       '<div class="settings-group"><div class="settings-title">内核</div>' +
         '<div class="settings-card">' +
@@ -117,33 +105,8 @@
       ipv6: ui.$('[data-cfg="ipv6"]', root),
       allowInsecure: ui.$('[data-cfg="allowInsecure"]', root),
       tun: ui.$('[data-cfg="tun"]', root),
-      dnsEnable: ui.$('[data-cfg="dnsEnable"]', root),
-      dnsMode: ui.$('[data-cfg="dnsMode"]', root),
-      dnsPreset: ui.$('[data-cfg="dnsPreset"]', root),
-      dnsNameservers: ui.$('[data-cfg="dnsNameservers"]', root),
-      dnsDefaults: ui.$('[data-cfg="dnsDefaults"]', root),
       proxyLan: ui.$('[data-cfg="proxyLan"]', root),
       tunStack: ui.$('[data-cfg="tunStack"]', root)
-    };
-
-    /* Vendor presets are just textarea prefill; the exact servers are
-     * persisted in anovex.dns UCI by the backend, so subscription updates
-     * cannot overwrite them. */
-    const DNS_PRESETS = {
-      ali: [
-        'https://223.5.5.5/dns-query',
-        'https://dns.alidns.com/dns-query',
-        'tls://dns.alidns.com'
-      ],
-      tencent: [
-        'https://doh.pub/dns-query',
-        'https://1.12.12.12/dns-query',
-        'tls://dot.pub'
-      ],
-      dnspod: [
-        'https://doh.pub/dns-query',
-        'tls://dot.pub'
-      ]
     };
 
     /* ANOVEX ships a single built-in Rust core — there is no mihomo/sing-box
@@ -177,7 +140,6 @@
     function fill() {
       const cfgNow = ctx.state.config || {};
       const statusNow = ctx.state.status || {};
-      const dns = statusNow.dns || {};
       controls.mode.value = cfgNow.mode || statusNow.mode || 'rule';
       /* Show whatever the core actually reports; an unknown value is added to
        * the list rather than leaving the field blank. */
@@ -188,12 +150,9 @@
       controls.logLevel.value = cfgNow.logLevel || statusNow.logLevel || 'info';
       switchKeys.forEach(function (key) {
         if (Object.prototype.hasOwnProperty.call(pendingSwitch, key)) return;
-        if (key === 'dnsEnable') { ui.setSwitch(controls[key], dns.enable !== false); return; }
         const value = cfgNow[key] != null ? cfgNow[key] : statusNow[key];
         ui.setSwitch(controls[key], !!value);
       });
-      controls.dnsNameservers.value = (dns.nameserver || []).join('\n');
-      controls.dnsDefaults.value = (dns['default-nameserver'] || []).join('\n');
       controls.tunStack.value = cfgNow.tunStack || statusNow.tunStack || 'mixed';
       const core = ui.$('[data-role="core-version"]', root);
       if (core && statusNow.coreVersion) {
@@ -273,11 +232,6 @@
         ui.setSwitch(controls[key], !ui.isSwitchOn(controls[key]));
         paintSaveDirty();
       });
-    });
-
-    controls.dnsPreset.addEventListener('change', function () {
-      const preset = DNS_PRESETS[controls.dnsPreset.value];
-      if (preset) controls.dnsNameservers.value = preset.join('\n');
     });
 
     controls.proxyMode.addEventListener('change', function () {
@@ -409,15 +363,7 @@
         ipv6Mode: controls.ipv6Mode.value,
         quic: controls.quic.value,
         tun: ui.isSwitchOn(controls.tun),
-        tunStack: controls.tunStack.value,
-        dns: {
-          enable: ui.isSwitchOn(controls.dnsEnable),
-          'enhanced-mode': 'redir-host',
-          nameserver: (controls.dnsNameservers.value || '').split('\n')
-            .map(function (s) { return s.trim(); }).filter(Boolean),
-          'default-nameserver': (controls.dnsDefaults.value || '').split('\n')
-            .map(function (s) { return s.trim(); }).filter(Boolean)
-        }
+        tunStack: controls.tunStack.value
       };
       ctx.api.saveConfig(patch)
         .then(function (reply) {
