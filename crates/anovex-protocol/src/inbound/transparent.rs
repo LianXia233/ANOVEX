@@ -10,6 +10,12 @@
 //! `anovex_platform::transparent::plan_rules`; the operator installs the steering rules. This
 //! keeps the data plane honest: binding the listener always succeeds without CAP_NET_ADMIN, but
 //! without the kernel rules no traffic is redirected to it.
+//!
+//! Dual-stack: when the listen address is the IPv4 wildcard (`0.0.0.0`), an additional IPv6
+//! wildcard (`[::]`) listener is brought up. Netfilter steers AAAA traffic with IPv6-specific
+//! `redirect` / `tproxy ip6` rules, so an IPv6 socket (with `IPV6_TRANSPARENT` and
+//! `IPV6_RECVORIGDSTADDR`) is required or IPv6-preferring clients such as Android WebView
+//! silently fail to load sites whose DNS returns AAAA records.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -76,7 +82,7 @@ impl Inbound for TransparentInbound {
     ) -> Result<(), InboundError> {
         let addr = super::socks::listen_addr(&self.listen, self.port)?;
         let tcp = self.spawn_tcp(addr, Arc::clone(&ctx), shutdown.clone())?;
-        let udp = self.spawn_udp(addr, ctx, shutdown.clone())?;
+        let udp = self.spawn_udp(addr, Arc::clone(&ctx), shutdown.clone())?;
         tracing::info!(
             tag = %self.tag,
             kind = self.kind(),
@@ -85,6 +91,29 @@ impl Inbound for TransparentInbound {
             udp,
             "transparent inbound listening (install netfilter rules to steer traffic here)"
         );
+
+        // A wildcard IPv4 bind leaves IPv6 traffic with no local listener: netfilter redirects
+        // AAAA connections to `[::1]:port`, so IPv6-preferring clients stall. Bring up a
+        // dedicated V6ONLY sibling on the same port when bound to 0.0.0.0. Failures here are
+        // non-fatal (e.g. IPv6 disabled) so the IPv4 data plane is never regressed.
+        if let Some(v6) = companion_ipv6_addr(addr) {
+            match self.spawn_tcp(v6, Arc::clone(&ctx), shutdown.clone()) {
+                Ok(enabled) => {
+                    tracing::info!(tag = %self.tag, %v6, enabled, "IPv6 transparent TCP listener up");
+                }
+                Err(e) => {
+                    tracing::warn!(tag = %self.tag, %v6, error = %e, "IPv6 transparent TCP listener unavailable")
+                }
+            }
+            match self.spawn_udp(v6, ctx, shutdown.clone()) {
+                Ok(enabled) => {
+                    tracing::info!(tag = %self.tag, %v6, enabled, "IPv6 transparent UDP listener up");
+                }
+                Err(e) => {
+                    tracing::warn!(tag = %self.tag, %v6, error = %e, "IPv6 transparent UDP listener unavailable")
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -123,7 +152,11 @@ impl TransparentInbound {
             source,
         })?;
         socket.set_reuse_address(true).ok();
-        if self.kind == TransparentKind::Tproxy && !set_transparent(&socket) {
+        // An IPv6 wildcard must be V6ONLY so it can coexist with the IPv4 wildcard bind.
+        if addr.is_ipv6() {
+            socket.set_only_v6(true).ok();
+        }
+        if self.kind == TransparentKind::Tproxy && !set_transparent(&socket, addr.is_ipv4()) {
             return Err(InboundError::Unsupported(
                 "IP_TRANSPARENT is unavailable; TPROXY requires CAP_NET_ADMIN/CAP_NET_RAW".into(),
             ));
@@ -187,15 +220,18 @@ impl TransparentInbound {
             source,
         })?;
         socket.set_reuse_address(true).ok();
-        if self.kind == TransparentKind::Tproxy && !set_transparent(&socket) {
+        if addr.is_ipv6() {
+            socket.set_only_v6(true).ok();
+        }
+        if self.kind == TransparentKind::Tproxy && !set_transparent(&socket, addr.is_ipv4()) {
             return Err(InboundError::Unsupported(
                 "IP_TRANSPARENT is unavailable; TPROXY requires CAP_NET_ADMIN/CAP_NET_RAW".into(),
             ));
         }
-        // Enable reception of the original destination ancillary data for both modes. For
-        // REDIRECT the kernel also supports SO_ORIGINAL_DST, but IP_RECVORIGDSTADDR covers the
-        // TPROXY case and is harmless here.
-        enable_orig_dst(&socket);
+        // Enable the address-family-correct original-destination ancillary data:
+        // IP_RECVORIGDSTADDR (SOL_IP/20) for IPv4, IPV6_RECVORIGDSTADDR (SOL_IPV6/74) for IPv6.
+        // Without the IPv6 option the kernel supplies no cmsg and AAAA datagrams are dropped.
+        enable_orig_dst(&socket, addr.is_ipv4());
         socket
             .bind(&socket2::SockAddr::from(addr))
             .map_err(|source| InboundError::Bind {
@@ -244,18 +280,22 @@ impl TransparentInbound {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn set_transparent(socket: &Socket) -> bool {
-    // IP_TRANSPARENT=19 on Linux; use the universal setsockopt via libc.
+fn set_transparent(socket: &Socket, ipv4: bool) -> bool {
+    // IP_TRANSPARENT (SOL_IP) / IPV6_TRANSPARENT (SOL_IPV6) on Linux. Use the named
+    // libc constants: IPV6_TRANSPARENT is 75, not the easily-confused 50.
     let one: libc::c_int = 1;
-    // SAFETY: `socket.as_raw_fd()` is a valid, owned socket fd for the duration of this
-    // call. `&one` points to a live `c_int` with the exact optlen we pass, and
-    // IP_TRANSPARENT's value is a `c_int` on Linux, so the kernel reads exactly the
-    // initialized bytes we provide. setsockopt does not retain the pointer.
+    let (level, optname) = if ipv4 {
+        (libc::SOL_IP, libc::IP_TRANSPARENT)
+    } else {
+        (libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
+    };
+    // SAFETY: owned socket fd for the call; `&one` is a live c_int of exactly optlen bytes,
+    // so the kernel reads only initialized bytes. setsockopt does not retain the pointer.
     let rc = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::SOL_IP,
-            19, // IP_TRANSPARENT
+            level,
+            optname,
             &one as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -264,23 +304,27 @@ fn set_transparent(socket: &Socket) -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn set_transparent(_socket: &Socket) -> bool {
+fn set_transparent(_socket: &Socket, _ipv4: bool) -> bool {
     false
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn enable_orig_dst(socket: &Socket) {
-    // IP_RECVORIGDSTADDR=20 (IPv4), IPV6_RECVORIGDSTADDR=74 on Linux.
+fn enable_orig_dst(socket: &Socket, ipv4: bool) {
+    // IP_RECVORIGDSTADDR (SOL_IP) / IPV6_RECVORIGDSTADDR (SOL_IPV6) on Linux.
     let one: libc::c_int = 1;
-    // SAFETY: valid owned socket fd; `&one` is a live `c_int` of exactly optlen bytes and
-    // IP_RECVORIGDSTADDR expects a `c_int` flag. The kernel copies the value and does not
-    // retain the pointer. A non-zero return is intentionally ignored: the destination is
-    // optional and callers fall back gracefully when no cmsg arrives.
+    let (level, optname) = if ipv4 {
+        (libc::SOL_IP, libc::IP_RECVORIGDSTADDR)
+    } else {
+        (libc::SOL_IPV6, libc::IPV6_RECVORIGDSTADDR)
+    };
+    // SAFETY: owned socket fd; `&one` is a live c_int of exactly optlen bytes. The kernel
+    // copies the value and does not retain the pointer. A non-zero return is intentionally
+    // ignored: callers fall back gracefully when no cmsg arrives.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::SOL_IP,
-            20,
+            level,
+            optname,
             &one as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
@@ -288,7 +332,7 @@ fn enable_orig_dst(socket: &Socket) {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn enable_orig_dst(_socket: &Socket) {}
+fn enable_orig_dst(_socket: &Socket, _ipv4: bool) {}
 
 /// Receives one UDP datagram together with the kernel-provided original destination from
 /// `IP_RECVORIGDSTADDR` (IPv4 cmsg level SOL_IP type 20) or `IPV6_RECVORIGDSTADDR` (level
@@ -432,8 +476,15 @@ fn tcp_original_dst(stream: &TcpStream, kind: TransparentKind) -> std::io::Resul
         // TPROXY leaves the destination address intact on the accepted socket.
         return stream.local_addr();
     }
+    // REDIRECT: SO_ORIGINAL_DST (SOL_IP/80) for IPv4 vs IP6T_SO_ORIGINAL_DST (SOL_IPV6/80)
+    // for IPv6. The v4-only variant fails with ENOPROTOOPT on an IPv6 connection.
     let sock = SockRef::from(stream);
-    sock.original_dst()?.as_socket().ok_or_else(|| {
+    let original = if stream.local_addr()?.is_ipv4() {
+        sock.original_dst()?
+    } else {
+        sock.original_dst_ipv6()?
+    };
+    original.as_socket().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "SO_ORIGINAL_DST is not a socket address",
@@ -502,4 +553,37 @@ async fn relay_udp(
     let _ = reply_socket.send_to(&resp[..n], peer).await;
     let _ = from;
     Ok(())
+}
+
+/// Returns the IPv6 wildcard sibling to bind alongside an IPv4 wildcard listener. Netfilter
+/// steers IPv6 transparent traffic to `[::]:port`; without this socket AAAA connections have
+/// no local listener. Only the IPv4 wildcard (0.0.0.0) needs a companion — explicit binds and
+/// IPv6 binds are left untouched.
+fn companion_ipv6_addr(addr: SocketAddr) -> Option<SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr};
+    if addr.is_ipv4() && addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        Some(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            addr.port(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_ipv6_only_for_ipv4_wildcard() {
+        let v4: SocketAddr = "0.0.0.0:7893".parse().unwrap();
+        assert_eq!(companion_ipv6_addr(v4), Some("[::]:7893".parse().unwrap()));
+        let loopback: SocketAddr = "127.0.0.1:7893".parse().unwrap();
+        assert_eq!(companion_ipv6_addr(loopback), None);
+        let v6: SocketAddr = "[::]:7893".parse().unwrap();
+        assert_eq!(companion_ipv6_addr(v6), None);
+        let v6_loop: SocketAddr = "[::1]:7893".parse().unwrap();
+        assert_eq!(companion_ipv6_addr(v6_loop), None);
+    }
 }
