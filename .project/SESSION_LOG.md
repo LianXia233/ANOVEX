@@ -421,3 +421,13 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - DNS 冷查询（每域名前清缓存）：国内 8 域名 0.08–0.14s（baidu/qq/taobao/jd/bilibili/163/douyin/zhihu），国外 8 域名经 dns-remote 加密 DoH 0.58–0.73s（google/github/cloudflare/youtube/wikipedia/amazon/microsoft/apple），缓存命中约 1.7ms。TCP 代理出口 4 站全 200（0.88–1.70s），UDP 1053 直查引擎 A/AAAA 正常。`/dns/audit` 核心未实现（`supported:false`，诚实边界）。
 - 防火墙只读核对：4 张表（fw4/bridge fw4/dnsmasq/anovex），anovex nat prerouting TCP redirect :7893、filter prerouting UDP tproxy :7894 + QUIC 443 reject，bypass_port 集合含 22/53/1053/7890-7894/9090；dnsmasq UDP53 劫持 counter 正常。
 - 文档来源透明化：按「合规透明式」统一优化 README/ARCHITECTURE/HANDOFF/ATOMDNS_ANALYSIS 的「独立重写/未复制源码」措辞；重写 `docs/LICENSE_NOTES.md` 为权威来源说明（许可立场 + 直接移植清单 + 上游致谢表：sing-box GPL-3.0 / mihomo GPL-3.0 / Xray-core MPL-2.0 / AtomDNS GPL-3.0 / v2ray-core MIT，许可证已联网核实）；README 增「许可证与致谢」段。
+
+### 2026-12-05（第五轮）— DNS 原生配置排版
+
+- 同步远端（fast-forward 到 9125a39，含 dns-native 新页面与透明代理 IPv6 修复）。
+- 顶部新增分区锚点导航（策略/缓存/节点/监听/上游/分组/规则/默认），JSON 模式自动隐藏；卡片带 id 与 scroll-margin。
+- 标量行改为 `is-inline`：桌面标题与控件同排、手机堆叠，页面高度约减半；原来所有行都整宽换行。
+- 原始 key 从灰色 pill 改成等宽 `field-key` 小标签；监听地址/端口、DoH 三字段、UDP/TCP 用 `field-group` / `switch-pair`，不再写内联 style。
+- JSON 编辑区统一 `code-area`：按行数自适应高度（隐藏时 scrollHeight 为 0 的坑已修）、失焦语法校验标红、工具栏「格式化 JSON」批量整理并提示错误数量。
+- 上游/分组/规则卡片头显示条数，编辑时实时刷新。
+- 实机：md5 da0a6c4b…，页面 200、/dns/raw 正常、内网解析正常。
