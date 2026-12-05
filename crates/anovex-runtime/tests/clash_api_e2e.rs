@@ -164,6 +164,18 @@ async fn clash_api_rest_auth_webui_and_selector() {
         .await
         .unwrap();
     assert!(index.contains("ANOVEX"), "webui index not served: {index}");
+    // The API port must be injected into the served index so a copy hosted on
+    // uhttpd :80 can build a correct cross-origin fallback. Assert it matches
+    // the real listener port, not a stale hardcoded value.
+    let expected_port_script = format!("window.ANOVEX_API_PORT={clash_port};");
+    assert!(
+        index.contains(&expected_port_script),
+        "webui index must inject the bound API port `{clash_port}` for the fallback; got: {index}"
+    );
+    assert!(
+        !index.contains("__ANOVEX_API_PORT__"),
+        "the API port injection marker must be replaced in the served HTML"
+    );
     let js = client
         .get(format!("{base}/anovex/js/api.js"))
         .send()

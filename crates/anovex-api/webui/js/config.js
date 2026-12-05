@@ -58,7 +58,14 @@ window.ANOVEXConfig = (function () {
   function fallbackApiBase() {
     const port = window.location.port;
     if (port && port !== '80' && port !== '443') return '';
-    const apiPort = Number(window.ANOVEX_API_PORT) || 9098;
+    /* The backend injects window.ANOVEX_API_PORT from the bound listener port
+     * (see lib.rs webui_index_with_port). Fall back to the core default 9090 —
+     * NEVER a stale hardcoded 9098, which has no listener and made every call
+     * from a :80-hosted copy of this UI fail to wire up. Guard the injected
+     * value so a NaN / out-of-range port can never produce a broken URL. */
+    const injected = Number(window.ANOVEX_API_PORT);
+    const apiPort = (Number.isInteger(injected) && injected > 0 && injected < 65536)
+      ? injected : 9090;
     if (String(apiPort) === port) return '';
     return window.location.protocol + '//' + window.location.hostname + ':' + apiPort + '/anovex/api';
   }

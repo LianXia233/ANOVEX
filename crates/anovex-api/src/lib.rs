@@ -225,26 +225,60 @@ fn webui_index() -> &'static [u8] {
         .unwrap_or(b"<!doctype html><title>ANOVEX</title>")
 }
 
+/// Inject the real API port into the WebUI index so `config.js` can build a correct
+/// cross-origin fallback when the page is served from uhttpd on :80. Without this the
+/// front-end falls back to a hardcoded port that may not match `external_controller`,
+/// and every API call 404s — the UI looks loaded but nothing wires up.
+///
+/// The injected value is a plain integer parsed from the bound listener port, so there is
+/// no injection surface: it can only be digits. The `ANOVEX_API_PORT_MARKER` placeholder is
+/// placed in `index.html` right before `config.js` is loaded.
+const ANOVEX_API_PORT_MARKER: &str = "__ANOVEX_API_PORT__";
+
+fn webui_index_with_port(port: u16) -> Vec<u8> {
+    let raw = webui_index();
+    let text = String::from_utf8_lossy(raw);
+    let script = format!("<script>window.ANOVEX_API_PORT={};</script>", port);
+    let injected = if text.contains(ANOVEX_API_PORT_MARKER) {
+        text.replacen(ANOVEX_API_PORT_MARKER, &script, 1)
+    } else {
+        // Fallback for an index.html built without the marker: prepend inside <head>.
+        text.replacen("<head>", &format!("<head>{script}"), 1)
+    };
+    injected.into_bytes()
+}
+
 /// Builds the combined Clash API + embedded WebUI router mounted under `/anovex`.
-pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
+pub fn clash_router(state: Arc<clash::ClashState>, api_port: u16) -> axum::Router {
     use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::get;
 
     let api = clash::router(state);
 
-    fn with_content_type(bytes: &'static [u8], ct: &str) -> Response {
+    fn with_content_type(bytes: impl Into<axum::body::Body>, ct: &str) -> Response {
         let value =
             HeaderValue::from_str(ct).unwrap_or_else(|_| HeaderValue::from_static("text/plain"));
-        (StatusCode::OK, [(CONTENT_TYPE, value)], bytes).into_response()
+        (StatusCode::OK, [(CONTENT_TYPE, value)], bytes.into()).into_response()
     }
+
+    // index.html is rendered per-request to inject the real API port (see
+    // webui_index_with_port); static assets keep the zero-copy &'static [u8] path.
+    let index_html = webui_index_with_port(api_port);
+    let index_handler = get(move || {
+        let body = index_html.clone();
+        async move { with_content_type(body, "text/html; charset=utf-8") }
+    });
 
     // Static asset handler: `/anovex/<path>` -> embedded file; directory -> index.
     let static_handler = get(
-        |axum::extract::Path(path): axum::extract::Path<String>| async move {
+        move |axum::extract::Path(path): axum::extract::Path<String>| async move {
             let clean = path.trim_start_matches('/');
             if clean.is_empty() || clean == "index.html" {
-                return with_content_type(webui_index(), "text/html; charset=utf-8");
+                return with_content_type(
+                    webui_index_with_port(api_port),
+                    "text/html; charset=utf-8",
+                );
             }
             // The wildcard can shadow `/anovex/api/*` for routes the inner API router lacks;
             // report those as an explicit unsupported API response instead of a static 404.
@@ -267,14 +301,8 @@ pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
 
     axum::Router::new()
         .nest("/anovex/api", api)
-        .route(
-            "/anovex",
-            get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
-        )
-        .route(
-            "/anovex/",
-            get(|| async { with_content_type(webui_index(), "text/html; charset=utf-8") }),
-        )
+        .route("/anovex", index_handler.clone())
+        .route("/anovex/", index_handler)
         .route("/anovex/{*path}", static_handler)
         .route(
             "/",
@@ -289,8 +317,9 @@ pub async fn serve_clash(
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
+    let api_port = addr.port();
     tracing::info!(%addr, "clash webui api listening");
-    axum::serve(listener, clash_router(state))
+    axum::serve(listener, clash_router(state, api_port))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await
 }
@@ -298,6 +327,33 @@ pub async fn serve_clash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webui_index_injects_real_api_port() {
+        let html = String::from_utf8(webui_index_with_port(9090)).unwrap();
+        assert!(
+            html.contains("window.ANOVEX_API_PORT=9090;"),
+            "index must carry the bound API port for the cross-origin fallback"
+        );
+        assert!(
+            !html.contains(ANOVEX_API_PORT_MARKER),
+            "the injection marker must be fully replaced"
+        );
+        // The injected value is placed before config.js so it is defined in time.
+        let port_at = html.find("window.ANOVEX_API_PORT=").unwrap();
+        let cfg_at = html.find("js/config.js").unwrap();
+        assert!(
+            port_at < cfg_at,
+            "port must be injected before config.js loads"
+        );
+    }
+
+    #[test]
+    fn webui_index_port_injection_handles_custom_port() {
+        let html = String::from_utf8(webui_index_with_port(19090)).unwrap();
+        assert!(html.contains("window.ANOVEX_API_PORT=19090;"));
+        assert!(!html.contains("ANOVEX_API_PORT=9090"));
+    }
 
     #[test]
     fn webui_mime_maps_known_assets_without_allocation() {
