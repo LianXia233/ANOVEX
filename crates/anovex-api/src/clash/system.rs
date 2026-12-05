@@ -456,8 +456,7 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
         )
         .route(
             "/config/sections",
-            get(super::webui_ext::config_sections_get)
-                .put(super::webui_ext::config_sections_put),
+            get(super::webui_ext::config_sections_get).put(super::webui_ext::config_sections_put),
         )
         .route(
             "/mixin",

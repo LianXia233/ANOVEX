@@ -326,7 +326,9 @@ mod linux {
                 if n >= 0 {
                     return r;
                 }
-                if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    tracing::debug!(len = to_write, error = %err, "tun write failed");
                     break;
                 }
                 let mut pfd = libc::pollfd {

@@ -25,6 +25,10 @@ impl Hosts {
         self.map.get(domain).map(|v| v.as_slice())
     }
 
+    pub fn merge(&mut self, other: Hosts) {
+        self.map.extend(other.map);
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

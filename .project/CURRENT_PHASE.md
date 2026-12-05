@@ -40,3 +40,8 @@
 1. **入站 `shadowtls` v3**：镜像出站 v3 状态机（`session_id` HMAC 认证 + KDF/XOR + HMAC 链记录层）与 E2E 验证
 2. **入站 `ssh`**：基于 `russh` server 实现 `direct-tcpip` / session 转发
 3. **接口 / 网络类型匹配数据源**：路由规则中的物理接口名与网络类型（Wi-Fi / Cellular）匹配
+
+## 2026-12-06 审计收口
+
+- 已完成：全量代码/协议审查、P0 修复批次、未实现能力显式拒绝、文档矩阵同步、本地门禁全绿、aarch64 实机端到端验证与清理。
+- 剩余 PLANNED：入站 `shadowtls`/`ssh`；接口/网络类型匹配数据源；WireGuard IP 封装数据面；ShadowTLS ignore 链/detour；VMess 入站 chunk masking；DNS Unknown RDATA 去压缩；DoH 服务端 client IP；TUN IPv6 平台接线（见 `.project/DEBT.md` TD-022..032）。

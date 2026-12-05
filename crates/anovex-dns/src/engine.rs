@@ -19,6 +19,19 @@ use crate::record::{RData, RecordType};
 use crate::router::{DnsQueryMeta, DnsRouter, DnsTarget, Strategy};
 
 const MAX_INFLIGHT_WAITERS: usize = 16;
+
+/// Removes an in-flight singleflight entry even if the leader future is cancelled/dropped.
+/// Without this, followers would wait on a broadcast channel whose sender is never dropped.
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<CacheKey, broadcast::Sender<Result<Message, DnsError>>>>,
+    key: CacheKey,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.lock().remove(&self.key);
+    }
+}
 const FAILURE_THRESHOLD: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -417,13 +430,20 @@ impl DnsEngine {
             };
         }
 
+        // Leader: the guard guarantees the entry disappears even if this future is dropped
+        // (connection aborted, shutdown, panic unwinding), closing the broadcast channel so
+        // followers fail fast instead of hanging forever.
+        let _guard = InflightGuard {
+            inflight: &self.inflight,
+            key: key.clone(),
+        };
         let result = self.exchange_with_failover(tag, query).await;
         if let Ok(response) = &result {
             if let Some(cache) = &self.config.cache {
                 cache.insert(key.clone(), response.clone());
             }
         }
-        // Wake all followers, then drop the entry.
+        // Wake all current followers, then drop the entry.
         if let Some(tx) = self.inflight.lock().remove(key) {
             let _ = tx.send(result.clone());
         }

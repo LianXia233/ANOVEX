@@ -93,7 +93,7 @@ pub(crate) async fn handle(
     ctx: &InboundContext,
 ) -> Result<(), InboundError> {
     let peer = peer_of(&stream);
-    let head = tokio::time::timeout(
+    let (head, early_body) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         read_headers(&mut stream, 64 * 1024),
     )
@@ -126,7 +126,7 @@ pub(crate) async fn handle(
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(&target, 443)?;
         let dest = host_to_socks(&host, port);
-        let remote = match open_tcp(ctx, &dest, peer, "tcp").await {
+        let mut remote = match open_tcp(ctx, &dest, peer, "tcp").await {
             Ok(remote) => remote,
             Err(e) => {
                 let response =
@@ -138,7 +138,12 @@ pub(crate) async fn handle(
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
-        tokio::io::copy_bidirectional(&mut stream, &mut Box::pin(remote)).await?;
+        // A client may pipeline its TLS ClientHello right after CONNECT; those bytes arrived
+        // together with the header and must be replayed to the target.
+        if !early_body.is_empty() {
+            remote.write_all(&early_body).await?;
+        }
+        tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
         return Ok(());
     }
 
@@ -178,6 +183,9 @@ pub(crate) async fn handle(
     }
     forwarded.push_str("\r\n");
     remote.write_all(forwarded.as_bytes()).await?;
+    if !early_body.is_empty() {
+        remote.write_all(&early_body).await?;
+    }
     tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
     Ok(())
 }

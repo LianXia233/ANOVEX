@@ -135,6 +135,8 @@ struct ObfsHttpStream {
     header_buf: Vec<u8>,
     pending: Vec<u8>,
     pos: usize,
+    out: Vec<u8>,
+    write_pending: Option<usize>,
 }
 
 impl ObfsHttpStream {
@@ -147,6 +149,8 @@ impl ObfsHttpStream {
             header_buf: Vec::new(),
             pending: Vec::new(),
             pos: 0,
+            out: Vec::new(),
+            write_pending: None,
         }
     }
 }
@@ -211,26 +215,60 @@ impl AsyncWrite for ObfsHttpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        // Drain anything left from a previous Pending write before accepting new bytes.
+        if !this.out.is_empty() {
+            loop {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.out) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sip003 obfs-http closed",
+                        )))
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        this.out.drain(..n);
+                        if this.out.is_empty() {
+                            return Poll::Ready(Ok(this.write_pending.take().unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+        }
+        let chunk = buf.len().min(16_384);
         if !this.wrote_header {
             let mut key = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut key);
             let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key);
-            let mut framed = format!(
+            let header = format!(
                 "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: curl/8.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {b64}\r\n\r\n",
                 this.host
-            )
-            .into_bytes();
-            framed.extend_from_slice(buf);
-            match Pin::new(&mut this.inner).poll_write(cx, &framed) {
+            );
+            this.out.extend_from_slice(header.as_bytes());
+            this.wrote_header = true;
+        }
+        this.out.extend_from_slice(&buf[..chunk]);
+        this.write_pending = Some(chunk);
+        loop {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.out) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(_)) => {
-                    this.wrote_header = true;
-                    return Poll::Ready(Ok(buf.len()));
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "sip003 obfs-http closed",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    this.out.drain(..n);
+                    if this.out.is_empty() {
+                        this.write_pending = None;
+                        return Poll::Ready(Ok(chunk));
+                    }
                 }
             }
         }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -254,6 +292,8 @@ struct ObfsTlsStream {
     in_buf: Vec<u8>,
     plain: Vec<u8>,
     pos: usize,
+    out: Vec<u8>,
+    write_pending: Option<usize>,
 }
 
 impl ObfsTlsStream {
@@ -266,6 +306,8 @@ impl ObfsTlsStream {
             in_buf: Vec::new(),
             plain: Vec::new(),
             pos: 0,
+            out: Vec::new(),
+            write_pending: None,
         }
     }
 }
@@ -331,23 +373,59 @@ impl AsyncWrite for ObfsTlsStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        if !this.out.is_empty() {
+            loop {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.out) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sip003 obfs-tls closed",
+                        )))
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        this.out.drain(..n);
+                        if this.out.is_empty() {
+                            return Poll::Ready(Ok(this.write_pending.take().unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+        }
         let chunk = buf.len().min(16_384);
-        let mut frame = Vec::with_capacity(5 + chunk + 64);
         if !this.wrote_hello {
             let sni = this.host.as_bytes();
-            frame.extend_from_slice(&[0x16, 0x03, 0x01]);
-            frame.extend_from_slice(&((sni.len() + 2) as u16).to_be_bytes());
-            frame.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-            frame.extend_from_slice(sni);
+            this.out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            this.out
+                .extend_from_slice(&((sni.len() + 2) as u16).to_be_bytes());
+            this.out
+                .extend_from_slice(&(sni.len() as u16).to_be_bytes());
+            this.out.extend_from_slice(sni);
             this.wrote_hello = true;
         }
-        frame.extend_from_slice(&[0x17, 0x03, 0x03]);
-        frame.extend_from_slice(&(chunk as u16).to_be_bytes());
-        frame.extend_from_slice(&buf[..chunk]);
-        match Pin::new(&mut this.inner).poll_write(cx, &frame) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(chunk)),
+        this.out.extend_from_slice(&[0x17, 0x03, 0x03]);
+        this.out.extend_from_slice(&(chunk as u16).to_be_bytes());
+        this.out.extend_from_slice(&buf[..chunk]);
+        this.write_pending = Some(chunk);
+        loop {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.out) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "sip003 obfs-tls closed",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => {
+                    this.out.drain(..n);
+                    if this.out.is_empty() {
+                        this.write_pending = None;
+                        return Poll::Ready(Ok(chunk));
+                    }
+                }
+            }
         }
     }
 

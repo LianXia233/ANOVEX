@@ -451,3 +451,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 
 - DNS 引擎开关只停监听；混入参与订阅应用并持久化；新增内核参数页（testing/recovery/cache_file/log/clash_api/v2ray_api）与 route.rules JSON 编辑器；备份页导出合并配置；设置页能力矩阵、IPv6 联动、写入告警。
 - 实机 md5 61af45f3…，UI/API/DNS/LAN 正常。
+
+
+## 2026-12-06 全量审计修复与实机验证（本轮）
+
+- 审查：5 个并行只读子审计覆盖 option→runtime、非 QUIC 协议、QUIC/TLS、DNS/路由、平台/API；逐条核验后修复 20 组 P0/P1。
+- 重点修复：DNS 名字解码放大与前向指针、SRS zlib/区间展开、SOCKS UDP 越界、SS 入站 UDP 通配、HTTP 首包余量、VLESS 响应头、全部写路径 Pending 重发、SS-2022 padding/UDP 方向、Tor IP 字面量、Hysteria2 Salamander obfs + UDP 分片/demux、TUIC native demux/分片、TUN 序列号与 Direct UDP override 环路、透明 UDP cmsg、nft 接管 stdin/持久化备份、ICMP 回包判定、API percent-decode panic。
+- 诚实边界：http/mixed 入站 TLS、http 出站 TLS/path/headers、出站 detour、独立 reality、DNS 上游 bind/interface/headers/independent_cache、TUN include/exclude、log.output、external_ui 显式 Unsupported；WireGuard/ShadowTLS/VMess 入站限制写入矩阵与 DEBT。
+- 本地门禁：fmt / clippy `-D warnings` / 432 项测试全绿（4 核）。
+- 实机：192.168.88.186（aarch64 ImmortalWrt，实机 IP 与任务给出的 192.68.88.186 不同，前者可达；用 Paramiko 密码登录）。验证 SOCKS/HTTP/Mixed、SS/Trojan/VLESS/VMess/Naive/AnyTLS/Hysteria2/TUIC（TCP+UDP，含并发 UDP 与 TUIC UoT）、DNS UDP/TCP/DoT/DoH/DoQ/DoH3、TUN 真内核 TCP+UDP、nft REDIRECT TCP+UDP。测试后清理 `/tmp/anovex-e2e`、netns、进程；生产 `/usr/bin/anovex`（md5 `61af45f3...`）与 `inet anovex` nft 表（md5 `e8b3677a...`）未改。

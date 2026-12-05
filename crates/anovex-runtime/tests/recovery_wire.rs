@@ -62,21 +62,37 @@ async fn recovery_engine_is_wired_and_honest() {
     let engine = runtime.recovery().expect("recovery engine built").clone();
     assert!(runtime.dns_server().is_some());
 
-    // SwitchDnsServer has no live implementation, so the report must NOT be counted as recovered.
+    // SwitchDnsServer is wired to the live DNS engine: the first DNS failure must really move
+    // the preferred upstream (the runtime injects a built-in fallback upstream, so an alternative
+    // always exists) and the action must be verified, not merely reported as attempted.
     let outcome = engine.report("dns-server", FailureKind::DnsTimeout).await;
-    match outcome {
-        RecoveryOutcome::Exhausted { attempts, .. } => assert_eq!(attempts, 1),
-        other => panic!("expected Exhausted, got {other:?}"),
+    match &outcome {
+        RecoveryOutcome::Recovered {
+            action: anovex_recovery::RecoveryAction::SwitchDnsServer { to: None, .. },
+            attempts: 1,
+        } => {}
+        other => panic!("expected live SwitchDnsServer recovery, got {other:?}"),
     }
+    let preferred = runtime
+        .dns_engine()
+        .expect("dns engine built")
+        .preferred_server();
+    assert!(
+        preferred.is_some(),
+        "successful DNS recovery must leave a preferred upstream selected"
+    );
     let events = engine.events(10);
     assert_eq!(events.len(), 1);
-    assert!(
-        !events[0].success,
-        "unsupported action must not be recorded as success"
-    );
+    assert!(events[0].success, "live switch must be recorded as success");
 
-    // Breaker threshold is 1 consecutive failure, so the next report is refused until cooldown.
-    let second = engine.report("dns-server", FailureKind::DnsTimeout).await;
+    // Unsupported platform repairs must still fail honestly instead of being counted as a
+    // recovery, and the breaker (threshold 1) must open on that failure.
+    let unsupported = engine.report("tun0", FailureKind::RouteLost).await;
+    match unsupported {
+        RecoveryOutcome::Exhausted { attempts, .. } => assert_eq!(attempts, 1),
+        other => panic!("expected Exhausted for unsupported action, got {other:?}"),
+    }
+    let second = engine.report("tun0", FailureKind::RouteLost).await;
     assert!(
         matches!(second, RecoveryOutcome::CircuitOpen { .. }),
         "breaker must open after threshold, got {second:?}"

@@ -425,6 +425,7 @@ impl Outbound for VlessOutbound {
         let req = build_request_with_flow(&self.uuid, CMD_CONNECT, &socks_target, self.vision);
         stream.write_all(&req).await.map_err(OutboundError::Io)?;
         stream.flush().await.map_err(OutboundError::Io)?;
+        read_response_header(&mut stream).await?;
         if self.vision {
             return Ok(Box::new(VisionStream::new(stream, self.uuid)));
         }
@@ -440,6 +441,7 @@ impl Outbound for VlessOutbound {
             let req = build_request_with_flow(&self.uuid, CMD_MUX, &placeholder, false);
             stream.write_all(&req).await.map_err(OutboundError::Io)?;
             stream.flush().await.map_err(OutboundError::Io)?;
+            read_response_header(&mut stream).await?;
             return Ok(Box::new(VlessXudpSession::new(stream)));
         }
         // CMD_UDP carries an unspecified placeholder target; each datagram carries its own.
@@ -613,7 +615,18 @@ where
         .await
         .map_err(OutboundError::Io)?;
     stream.flush().await.map_err(OutboundError::Io)?;
+    read_response_header(stream).await
+}
 
+/// Reads the VLESS response envelope `[version][addon_len][addons...]`.
+///
+/// Xray (and this project's inbound) writes this envelope for *every* command, including
+/// CONNECT and MUX. Leaving it unread makes the first two payload bytes appear as `00 00`,
+/// corrupting every tunnel.
+async fn read_response_header<S>(stream: &mut S) -> Result<(), OutboundError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut response = [0u8; 2];
     tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut response))
         .await
@@ -651,6 +664,9 @@ struct VisionStream {
     in_buf: Vec<u8>,
     plain: Vec<u8>,
     pos: usize,
+    out: Vec<u8>,
+    write_pending: Option<usize>,
+    pending_direct: bool,
 }
 
 impl VisionStream {
@@ -666,6 +682,9 @@ impl VisionStream {
             in_buf: Vec::new(),
             plain: Vec::new(),
             pos: 0,
+            out: Vec::new(),
+            write_pending: None,
+            pending_direct: false,
         }
     }
 }
@@ -760,30 +779,76 @@ impl tokio::io::AsyncWrite for VisionStream {
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        // Finish a frame left over from a previous Pending write before starting another.
+        if !this.out.is_empty() {
+            loop {
+                match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.out) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "vision stream closed",
+                        )))
+                    }
+                    std::task::Poll::Ready(Ok(n)) => {
+                        this.out.drain(..n);
+                        if this.out.is_empty() {
+                            if this.pending_direct {
+                                this.write_direct = true;
+                                this.pending_direct = false;
+                            }
+                            return std::task::Poll::Ready(Ok(this
+                                .write_pending
+                                .take()
+                                .unwrap_or(0)));
+                        }
+                    }
+                }
+            }
+        }
         if this.write_direct {
             return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
         }
         let chunk = buf.len().min(u16::MAX as usize);
         let is_tls_appdata = chunk >= 5 && buf[0] == 0x17 && buf[1] == 0x03 && buf[2] == 0x03;
         let cmd = if is_tls_appdata {
-            this.write_direct = true;
             VISION_DIRECT
         } else {
             VISION_CONTINUE
         };
-        let mut frame = Vec::with_capacity(16 + 5 + chunk);
         if !this.write_uuid_sent {
-            frame.extend_from_slice(&this.uuid);
+            this.out.extend_from_slice(&this.uuid);
             this.write_uuid_sent = true;
         }
-        frame.push(cmd);
-        frame.extend_from_slice(&(chunk as u16).to_be_bytes());
-        frame.extend_from_slice(&0u16.to_be_bytes());
-        frame.extend_from_slice(&buf[..chunk]);
-        match std::pin::Pin::new(&mut this.inner).poll_write(cx, &frame) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Ready(Ok(_)) => std::task::Poll::Ready(Ok(chunk)),
+        this.out.push(cmd);
+        this.out.extend_from_slice(&(chunk as u16).to_be_bytes());
+        this.out.extend_from_slice(&0u16.to_be_bytes());
+        this.out.extend_from_slice(&buf[..chunk]);
+        this.write_pending = Some(chunk);
+        this.pending_direct = is_tls_appdata;
+        loop {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.out) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vision stream closed",
+                    )))
+                }
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.out.drain(..n);
+                    if this.out.is_empty() {
+                        if this.pending_direct {
+                            this.write_direct = true;
+                            this.pending_direct = false;
+                        }
+                        this.write_pending = None;
+                        return std::task::Poll::Ready(Ok(chunk));
+                    }
+                }
+            }
         }
     }
 

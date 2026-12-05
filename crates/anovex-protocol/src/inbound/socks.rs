@@ -397,7 +397,8 @@ fn parse_udp_header(buf: &[u8]) -> Result<(SocksAddr, &[u8], u8), InboundError> 
     let atyp = buf[3];
     match atyp {
         0x01 => {
-            if buf.len() < 8 {
+            // RSV(2) FRAG(1) ATYP(1) IPv4(4) PORT(2) = 10 bytes before payload.
+            if buf.len() < 10 {
                 return Err(InboundError::Protocol("short ipv4 udp packet".into()));
             }
             let ip = Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]);
@@ -416,7 +417,8 @@ fn parse_udp_header(buf: &[u8]) -> Result<(SocksAddr, &[u8], u8), InboundError> 
             Ok((SocksAddr::new_domain(domain, port), payload, frag))
         }
         0x04 => {
-            if buf.len() < 20 {
+            // RSV(2) FRAG(1) ATYP(1) IPv6(16) PORT(2) = 22 bytes before payload.
+            if buf.len() < 22 {
                 return Err(InboundError::Protocol("short ipv6 udp packet".into()));
             }
             let mut octets = [0u8; 16];
@@ -467,4 +469,42 @@ pub fn listen_addr(listen: &str, port: u16) -> Result<SocketAddr, InboundError> 
     }
     .parse()
     .map_err(|e| InboundError::Invalid(format!("invalid listen address `{listen}:{port}`: {e}")))
+}
+
+#[cfg(test)]
+mod udp_header_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_ipv4_and_ipv6_udp_headers() {
+        // 8/9 bytes used to pass the old check and then index buf[8]/buf[9].
+        for len in 0..10 {
+            let buf = vec![0u8; len];
+            assert!(
+                parse_udp_header(&buf).is_err(),
+                "IPv4 header of {len} bytes must be rejected"
+            );
+        }
+        let mut v4 = vec![0u8; 10];
+        v4[3] = 1;
+        v4[8] = 0x14;
+        v4[9] = 0xe9;
+        assert!(parse_udp_header(&v4).is_ok());
+
+        for len in 0..22 {
+            let mut buf = vec![0u8; len];
+            if len >= 4 {
+                buf[3] = 4;
+            }
+            assert!(
+                parse_udp_header(&buf).is_err(),
+                "IPv6 header of {len} bytes must be rejected"
+            );
+        }
+        let mut v6 = vec![0u8; 22];
+        v6[3] = 4;
+        v6[20] = 0x00;
+        v6[21] = 0x35;
+        assert!(parse_udp_header(&v6).is_ok());
+    }
 }

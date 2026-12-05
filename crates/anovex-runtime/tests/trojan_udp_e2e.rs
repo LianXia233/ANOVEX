@@ -9,11 +9,19 @@ use anovex_runtime::Runtime;
 use tokio::net::UdpSocket;
 
 fn free_port() -> u16 {
-    StdUdp::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // The trojan inbound binds TCP *and* UDP on the same port. Windows keeps exclusions that
+    // differ per protocol (e.g. Hyper-V/WSL dynamic ranges), so a port that is free for UDP may
+    // still be denied for TCP (WSAEACCES). Probe both protocols and retry.
+    for _ in 0..64 {
+        let udp = StdUdp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if let Ok(tcp) = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            drop(tcp);
+            drop(udp);
+            return port;
+        }
+    }
+    panic!("could not find a free TCP+UDP port");
 }
 
 async fn udp_echo() -> (u16, tokio::task::JoinHandle<()>) {

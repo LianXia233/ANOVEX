@@ -197,6 +197,10 @@ struct TuicSession {
     // Synchronous mutex: every critical section is a short map get/insert/remove with no
     // `.await`, and it must be cleared from `Drop` (which cannot await a tokio Mutex).
     udp_stream_dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>>,
+    /// Native mode: one datagram reader per QUIC connection, routed by ASSOC_ID. Multiple
+    /// associations share the connection, so each calling `read_datagram()` would steal and
+    /// drop the others' packets.
+    udp_native_dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -489,9 +493,39 @@ impl TuicOutbound {
             });
         }
 
+        let udp_native_dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>> =
+            Arc::new(SyncMutex::new(HashMap::new()));
+        {
+            let datagram_conn = conn.clone();
+            let dispatch = Arc::clone(&udp_native_dispatch);
+            tokio::spawn(async move {
+                loop {
+                    let datagram = tokio::select! {
+                        d = datagram_conn.read_datagram() => d,
+                        _ = datagram_conn.closed() => break,
+                    };
+                    let Ok(datagram) = datagram else { break };
+                    if datagram.len() < 4 || datagram[0] != VERSION || datagram[1] != CMD_PACKET {
+                        continue;
+                    }
+                    let assoc_id = u16::from_be_bytes([datagram[2], datagram[3]]);
+                    let sender = dispatch.lock().get(&assoc_id).cloned();
+                    if let Some(sender) = sender {
+                        match sender.try_send(datagram) {
+                            Ok(()) | Err(TrySendError::Closed(_)) => {}
+                            Err(TrySendError::Full(_)) => {
+                                tracing::debug!(assoc_id, "tuic native udp queue full")
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(TuicSession {
             conn,
             udp_stream_dispatch,
+            udp_native_dispatch,
         })
     }
 
@@ -597,11 +631,15 @@ impl Outbound for TuicOutbound {
                 dispatch: Arc::clone(&session.udp_stream_dispatch),
             }));
         }
+        let (tx, rx) = mpsc::channel::<Bytes>(256);
+        session.udp_native_dispatch.lock().insert(assoc_id, tx);
         Ok(Box::new(TuicUdpSession {
             conn: session.conn.clone(),
             assoc_id,
             packet_id: AtomicU16::new(0),
             fragments: Mutex::new(HashMap::new()),
+            rx: Mutex::new(rx),
+            dispatch: Arc::clone(&session.udp_native_dispatch),
         }))
     }
 }
@@ -622,10 +660,13 @@ struct TuicUdpSession {
     assoc_id: u16,
     packet_id: AtomicU16,
     fragments: Mutex<HashMap<u16, Fragment>>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
+    dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>>,
 }
 
 impl Drop for TuicUdpSession {
     fn drop(&mut self) {
+        self.dispatch.lock().remove(&self.assoc_id);
         // Notify the server to release this UDP association (TUIC Dissociate). quinn's
         // send_datagram is synchronous; failure (e.g. connection already closed) is benign.
         let mut msg = Vec::with_capacity(4);
@@ -652,6 +693,31 @@ pub(crate) fn build_packet_bytes(
     packet.put_u16(packet_id);
     packet.put_u8(1); // fragment total: single fragment
     packet.put_u8(0); // fragment id
+    packet.put_u16(data.len() as u16);
+    packet.extend_from_slice(&addr);
+    packet.extend_from_slice(data);
+    Ok(Bytes::from(packet))
+}
+
+/// Builds one fragment of a native UDP datagram. TUIC payloads larger than the QUIC datagram
+/// limit must be split, with the same packet id and `frag_total`/`frag_id` in each part.
+pub(crate) fn build_packet_fragment(
+    assoc_id: u16,
+    packet_id: u16,
+    frag_total: u8,
+    frag_id: u8,
+    data: &[u8],
+    target: &SocksAddr,
+) -> Result<Bytes, OutboundError> {
+    let mut addr = Vec::with_capacity(32);
+    encode_addr(&mut addr, &target.host_string(), target.port())?;
+    let mut packet = Vec::with_capacity(12 + addr.len() + data.len());
+    packet.put_u8(VERSION);
+    packet.put_u8(CMD_PACKET);
+    packet.put_u16(assoc_id);
+    packet.put_u16(packet_id);
+    packet.put_u8(frag_total);
+    packet.put_u8(frag_id);
     packet.put_u16(data.len() as u16);
     packet.extend_from_slice(&addr);
     packet.extend_from_slice(data);
@@ -722,17 +788,52 @@ fn read_u16(cursor: &mut &[u8]) -> Result<u16, OutboundError> {
 impl OutboundUdp for TuicUdpSession {
     async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
         let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
-        let packet = build_packet_bytes(self.assoc_id, packet_id, data, target)?;
-        self.conn
-            .send_datagram(packet)
-            .map_err(|e| OutboundError::Io(io::Error::other(format!("tuic send_datagram: {e}"))))
+        // Split to fit the QUIC datagram limit; every fragment repeats the association header.
+        let mut addr = Vec::with_capacity(32);
+        encode_addr(&mut addr, &target.host_string(), target.port())?;
+        let max = self.conn.max_datagram_size().unwrap_or(1200);
+        let overhead = 12 + addr.len();
+        let chunk = max.saturating_sub(overhead).max(1);
+        let count = if data.is_empty() {
+            1
+        } else {
+            data.len().div_ceil(chunk)
+        };
+        if count > 255 {
+            return Err(OutboundError::Invalid(
+                "tuic UDP payload too large to fragment".into(),
+            ));
+        }
+        for frag_id in 0..count {
+            let part: &[u8] = if data.is_empty() {
+                &[]
+            } else {
+                let start = frag_id * chunk;
+                let end = (start + chunk).min(data.len());
+                &data[start..end]
+            };
+            let packet = build_packet_fragment(
+                self.assoc_id,
+                packet_id,
+                count as u8,
+                frag_id as u8,
+                part,
+                target,
+            )?;
+            self.conn.send_datagram(packet).map_err(|e| {
+                OutboundError::Io(io::Error::other(format!("tuic send_datagram: {e}")))
+            })?;
+        }
+        Ok(())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
+        let mut rx = self.rx.lock().await;
         loop {
-            let datagram = self.conn.read_datagram().await.map_err(|e| {
-                OutboundError::Io(io::Error::other(format!("tuic recv_datagram: {e}")))
-            })?;
+            let datagram = rx
+                .recv()
+                .await
+                .ok_or_else(|| OutboundError::Io(io::Error::other("tuic udp demux closed")))?;
             let mut fragments = self.fragments.lock().await;
             if let Some((payload, source)) =
                 parse_packet_bytes(&datagram, self.assoc_id, &mut fragments)?

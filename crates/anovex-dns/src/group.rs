@@ -281,6 +281,16 @@ impl Exchange for GroupExchange {
             };
             match next {
                 Some((idx, started, Ok(mut response))) => {
+                    // A fast SERVFAIL/REFUSED from one member must not win the race against a
+                    // slower healthy member. NXDOMAIN is a valid, cacheable answer.
+                    let rcode = response.response_code();
+                    if !rcode.is_success() && !rcode.is_nxdomain() {
+                        if let Some(h) = self.health.get(idx) {
+                            h.record_failure();
+                        }
+                        last_error = Some(DnsError::Rcode(rcode));
+                        continue;
+                    }
                     if let Some(h) = self.health.get(idx) {
                         h.record_success(started.elapsed());
                     }

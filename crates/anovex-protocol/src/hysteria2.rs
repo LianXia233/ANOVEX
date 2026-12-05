@@ -12,6 +12,7 @@
 //! - UDP: unreliable QUIC datagrams carrying UDPMessage
 //!   `[u32 sessionID][u16 packetID][u8 fragID][u8 fragCount][varint addrLen][addr][payload]`.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -26,14 +27,20 @@ use anovex_route::outbound::{
     Outbound, OutboundError, OutboundKind, OutboundStream, OutboundTarget, OutboundUdp,
 };
 use async_trait::async_trait;
+use blake2::{Blake2b256, Digest};
 use bytes::{Buf, BufMut, Bytes};
 use futures::future;
 use h3::client::SendRequest;
 use h3_quinn::OpenStreams;
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
+use parking_lot::Mutex as SyncMutex;
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{
+    AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, RecvStream, Runtime,
+    SendStream, TokioRuntime, UdpPoller,
+};
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 pub(crate) const HYSTERIA_ALPN: &str = "hysteria";
 pub(crate) const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
@@ -185,6 +192,255 @@ struct HysteriaSession {
     /// request's sender would otherwise be dropped.
     _sender: SendRequest<OpenStreams, Bytes>,
     udp: bool,
+    /// One datagram reader per QUIC connection, demultiplexed by Hysteria2 session id.
+    udp_demux: Arc<HysteriaUdpDemux>,
+}
+
+type UdpDatagram = (SocksAddr, Vec<u8>);
+
+struct UdpFragment {
+    parts: Vec<Option<Vec<u8>>>,
+    seen: usize,
+    updated: std::time::Instant,
+}
+
+/// Single reader for the QUIC connection's unreliable datagrams. Every UDP association shares
+/// the connection; letting each session call `read_datagram()` made them steal and discard each
+/// other's packets.
+struct HysteriaUdpDemux {
+    conn: Connection,
+    routes: SyncMutex<HashMap<u32, mpsc::Sender<UdpDatagram>>>,
+    fragments: SyncMutex<HashMap<(u32, u16), UdpFragment>>,
+}
+
+impl HysteriaUdpDemux {
+    fn start(conn: Connection) -> Arc<Self> {
+        let demux = Arc::new(Self {
+            conn: conn.clone(),
+            routes: SyncMutex::new(HashMap::new()),
+            fragments: SyncMutex::new(HashMap::new()),
+        });
+        let task = Arc::clone(&demux);
+        tokio::spawn(async move { task.run().await });
+        demux
+    }
+
+    async fn run(&self) {
+        loop {
+            let datagram = tokio::select! {
+                d = self.conn.read_datagram() => d,
+                _ = self.conn.closed() => break,
+            };
+            let Ok(datagram) = datagram else { break };
+            self.dispatch(&datagram);
+            // Opportunistically expire incomplete fragment sets.
+            let now = std::time::Instant::now();
+            self.fragments
+                .lock()
+                .retain(|_, f| now.duration_since(f.updated) < Duration::from_secs(30));
+        }
+    }
+
+    fn dispatch(&self, datagram: &[u8]) {
+        let mut cursor = datagram;
+        if cursor.len() < 8 {
+            return;
+        }
+        let session_id = cursor.get_u32();
+        let packet_id = cursor.get_u16();
+        let frag_id = cursor.get_u8();
+        let frag_count = cursor.get_u8();
+        let Ok(addr_len) = take_varint(&mut cursor) else {
+            return;
+        };
+        if addr_len > MAX_ADDR_LEN {
+            return;
+        }
+        let Ok(addr_bytes) = take_bytes(&mut cursor, addr_len as usize) else {
+            return;
+        };
+        let Ok(addr) = std::str::from_utf8(addr_bytes) else {
+            return;
+        };
+        let Ok(source) = parse_udp_addr(addr) else {
+            return;
+        };
+        let payload = cursor.to_vec();
+
+        let complete = if frag_count <= 1 {
+            Some(payload)
+        } else {
+            if frag_id >= frag_count {
+                return;
+            }
+            let mut fragments = self.fragments.lock();
+            if fragments.len() > 1024 {
+                fragments.clear();
+            }
+            let entry = fragments
+                .entry((session_id, packet_id))
+                .or_insert_with(|| UdpFragment {
+                    parts: vec![None; frag_count as usize],
+                    seen: 0,
+                    updated: std::time::Instant::now(),
+                });
+            if entry.parts.len() != frag_count as usize {
+                entry.parts = vec![None; frag_count as usize];
+                entry.seen = 0;
+            }
+            if entry.parts[frag_id as usize].is_none() {
+                entry.parts[frag_id as usize] = Some(payload);
+                entry.seen += 1;
+            }
+            entry.updated = std::time::Instant::now();
+            if entry.seen == entry.parts.len() {
+                let entry = fragments.remove(&(session_id, packet_id)).unwrap();
+                let mut joined = Vec::new();
+                for part in entry.parts.into_iter().flatten() {
+                    joined.extend_from_slice(&part);
+                }
+                Some(joined)
+            } else {
+                None
+            }
+        };
+        if let Some(payload) = complete {
+            if let Some(tx) = self.routes.lock().get(&session_id) {
+                let _ = tx.try_send((source, payload));
+            }
+        }
+    }
+
+    fn register(&self, id: u32, tx: mpsc::Sender<UdpDatagram>) -> bool {
+        let mut routes = self.routes.lock();
+        if routes.contains_key(&id) {
+            return false;
+        }
+        routes.insert(id, tx);
+        true
+    }
+
+    fn unregister(&self, id: u32) {
+        self.routes.lock().remove(&id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Salamander packet obfuscation (Hysteria2 `obfs.type = "salamander"`)
+// ---------------------------------------------------------------------------
+
+const SALAMANDER_SALT_LEN: usize = 8;
+const SALAMANDER_KEY_LEN: usize = 32;
+const SALAMANDER_MIN_PSK: usize = 4;
+
+/// BLAKE2b-256(PSK || salt), matching hysteria's `salamanderObfuscator.keyLocked`.
+fn salamander_key(psk: &[u8], salt: &[u8]) -> [u8; SALAMANDER_KEY_LEN] {
+    let mut hasher = Blake2b256::new();
+    hasher.update(psk);
+    hasher.update(salt);
+    hasher.finalize().into()
+}
+
+/// Wire format `[8-byte random salt][payload XOR BLAKE2b-256(PSK || salt)]`.
+fn salamander_obfuscate(psk: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut salt = [0u8; SALAMANDER_SALT_LEN];
+    rand::thread_rng().fill_bytes(&mut salt);
+    salamander_obfuscate_with_salt(psk, &salt, payload)
+}
+
+fn salamander_obfuscate_with_salt(psk: &[u8], salt: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; payload.len() + SALAMANDER_SALT_LEN];
+    out[..SALAMANDER_SALT_LEN].copy_from_slice(salt);
+    let key = salamander_key(psk, salt);
+    for (i, byte) in payload.iter().enumerate() {
+        out[SALAMANDER_SALT_LEN + i] = byte ^ key[i % SALAMANDER_KEY_LEN];
+    }
+    out
+}
+
+/// Reverses [`salamander_obfuscate`] in place. Returns `false` for a packet too short to carry
+/// the salt plus at least one payload byte (such a datagram is discarded by the caller).
+fn salamander_deobfuscate(psk: &[u8], packet: &mut [u8]) -> bool {
+    if packet.len() <= SALAMANDER_SALT_LEN {
+        return false;
+    }
+    let key = salamander_key(psk, &packet[..SALAMANDER_SALT_LEN]);
+    for i in SALAMANDER_SALT_LEN..packet.len() {
+        packet[i] ^= key[(i - SALAMANDER_SALT_LEN) % SALAMANDER_KEY_LEN];
+    }
+    true
+}
+
+/// A quinn UDP socket that applies Salamander obfuscation to every datagram in both directions.
+/// GSO/GRO are disabled because each wire datagram carries its own salt.
+#[derive(Debug)]
+struct SalamanderSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    psk: Arc<Vec<u8>>,
+}
+
+impl AsyncUdpSocket for SalamanderSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        // `max_transmit_segments` is 1, so quinn never batches datagrams here.
+        let obfuscated = salamander_obfuscate(&self.psk, transmit.contents);
+        self.inner.try_send(&Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &obfuscated,
+            segment_size: None,
+            src_ip: transmit.src_ip,
+        })
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let count = match self.inner.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(count)) => count,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => return Poll::Pending,
+        };
+        for i in 0..count.min(meta.len()).min(bufs.len()) {
+            let len = meta[i].len;
+            let buf = &mut bufs[i];
+            if len <= SALAMANDER_SALT_LEN {
+                // Malformed/keepalive datagram: discard it instead of handing QUIC garbage.
+                meta[i].len = 0;
+                continue;
+            }
+            if !salamander_deobfuscate(&self.psk, &mut buf[..len]) {
+                meta[i].len = 0;
+                continue;
+            }
+            // Drop the salt prefix by shifting the payload to the start of the buffer.
+            buf.copy_within(SALAMANDER_SALT_LEN..len, 0);
+            meta[i].len = len - SALAMANDER_SALT_LEN;
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +453,9 @@ pub struct Hysteria2Outbound {
     server_name: String,
     password: String,
     down_bytes_per_sec: u64,
+    /// Salamander obfuscation PSK (`Hysteria2 obfs = "..."`). Packets on the wire are prefixed
+    /// with an 8-byte random salt and XORed with BLAKE2b-256(PSK || salt).
+    obfs: Option<Vec<u8>>,
     port_ranges: Vec<(u16, u16)>,
     hop_interval: Duration,
     last_hop: Mutex<std::time::Instant>,
@@ -256,6 +515,7 @@ impl Hysteria2Outbound {
             server_name: server_name.into(),
             password,
             down_bytes_per_sec: u64::from(down_mbps) * BYTES_PER_MBPS,
+            obfs: None,
             port_ranges: Vec::new(),
             hop_interval: Duration::from_secs(30),
             last_hop: Mutex::new(std::time::Instant::now()),
@@ -274,6 +534,24 @@ impl Hysteria2Outbound {
     ) -> Self {
         self.resolver = resolver;
         self
+    }
+
+    /// Enables Salamander packet obfuscation. An empty `None`/empty PSK disables it; a PSK
+    /// shorter than 4 bytes is rejected (same lower bound as the reference implementation).
+    pub fn with_obfs(mut self, psk: Option<String>) -> Result<Self, String> {
+        match psk {
+            None => self.obfs = None,
+            Some(psk) if psk.is_empty() => {
+                return Err("hysteria2 obfs password must not be empty".to_string())
+            }
+            Some(psk) if psk.len() < SALAMANDER_MIN_PSK => {
+                return Err(format!(
+                    "hysteria2 obfs password must be at least {SALAMANDER_MIN_PSK} bytes"
+                ))
+            }
+            Some(psk) => self.obfs = Some(psk.into_bytes()),
+        }
+        Ok(self)
     }
 
     /// Configures Hysteria2 UDP port hopping over the given inclusive port ranges.
@@ -303,8 +581,32 @@ impl Hysteria2Outbound {
         let bind: SocketAddr = "0.0.0.0:0"
             .parse()
             .expect("literal wildcard address is valid");
-        let mut endpoint = Endpoint::client(bind)
-            .map_err(|e| OutboundError::Io(io::Error::other(format!("hysteria2 endpoint: {e}"))))?;
+        let std_socket = std::net::UdpSocket::bind(bind).map_err(|e| {
+            OutboundError::Io(io::Error::other(format!("hysteria2 bind {bind}: {e}")))
+        })?;
+        std_socket.set_nonblocking(true).map_err(|e| {
+            OutboundError::Io(io::Error::other(format!("hysteria2 nonblocking: {e}")))
+        })?;
+        let runtime = Arc::new(TokioRuntime);
+        let socket: Arc<dyn AsyncUdpSocket> = match &self.obfs {
+            Some(psk) => {
+                let inner = runtime.wrap_udp_socket(std_socket).map_err(|e| {
+                    OutboundError::Io(io::Error::other(format!("hysteria2 socket: {e}")))
+                })?;
+                Arc::new(SalamanderSocket {
+                    inner,
+                    psk: Arc::new(psk.clone()),
+                })
+            }
+            None => runtime.wrap_udp_socket(std_socket).map_err(|e| {
+                OutboundError::Io(io::Error::other(format!("hysteria2 socket: {e}")))
+            })?,
+        };
+        let mut endpoint =
+            Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, socket, runtime)
+                .map_err(|e| {
+                    OutboundError::Io(io::Error::other(format!("hysteria2 endpoint: {e}")))
+                })?;
         endpoint.set_default_client_config(self.client_config.clone());
         *guard = Some(endpoint.clone());
         Ok(endpoint)
@@ -404,6 +706,7 @@ impl Hysteria2Outbound {
             }
         };
         Ok(HysteriaSession {
+            udp_demux: HysteriaUdpDemux::start(raw.clone()),
             conn: raw,
             _sender: sender,
             udp,
@@ -558,10 +861,19 @@ impl Outbound for Hysteria2Outbound {
                 "hysteria2 server does not support UDP relay".into(),
             ));
         }
+        let demux = Arc::clone(&session.udp_demux);
+        let (tx, rx) = mpsc::channel(256);
+        let session_id = loop {
+            let candidate = rand::random::<u32>();
+            if demux.register(candidate, tx.clone()) {
+                break candidate;
+            }
+        };
         Ok(Box::new(Hysteria2UdpSession {
-            conn: session.conn.clone(),
-            session_id: rand::random::<u32>(),
+            demux,
+            session_id,
             packet_id: AtomicU16::new(0),
+            rx: Mutex::new(rx),
         }))
     }
 }
@@ -571,9 +883,16 @@ impl Outbound for Hysteria2Outbound {
 // ---------------------------------------------------------------------------
 
 struct Hysteria2UdpSession {
-    conn: Connection,
+    demux: Arc<HysteriaUdpDemux>,
     session_id: u32,
     packet_id: AtomicU16,
+    rx: Mutex<mpsc::Receiver<UdpDatagram>>,
+}
+
+impl Drop for Hysteria2UdpSession {
+    fn drop(&mut self) {
+        self.demux.unregister(self.session_id);
+    }
 }
 
 pub(crate) fn parse_udp_addr(s: &str) -> Result<SocksAddr, OutboundError> {
@@ -593,55 +912,58 @@ pub(crate) fn parse_udp_addr(s: &str) -> Result<SocksAddr, OutboundError> {
 impl OutboundUdp for Hysteria2UdpSession {
     async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
         let addr = format!("{}:{}", target.host_string(), target.port());
-        let mut datagram = Vec::with_capacity(16 + addr.len() + data.len());
-        datagram.put_u32(self.session_id);
-        datagram.put_u16(self.packet_id.fetch_add(1, Ordering::Relaxed));
-        datagram.put_u8(0); // fragment id
-        datagram.put_u8(1); // fragment count (no fragmentation)
-        put_varint(&mut datagram, addr.len() as u64);
-        datagram.extend_from_slice(addr.as_bytes());
-        datagram.extend_from_slice(data);
-        self.conn.send_datagram(Bytes::from(datagram)).map_err(|e| {
-            OutboundError::Io(io::Error::other(format!("hysteria2 send_datagram: {e}")))
-        })
+        let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
+        // Hysteria2 fragments UDP payloads to fit the QUIC datagram limit; every fragment keeps
+        // the same session/packet id and carries frag_id/frag_count.
+        let max = self.demux.conn.max_datagram_size().unwrap_or(1200);
+        // session(4)+packet(2)+frag(2)+varint addr len (<=8)+addr
+        let overhead = 8 + 8 + addr.len();
+        let chunk = max.saturating_sub(overhead).max(1);
+        let count = if data.is_empty() {
+            1
+        } else {
+            data.len().div_ceil(chunk)
+        };
+        if count > 255 {
+            return Err(OutboundError::Invalid(
+                "hysteria2 UDP payload too large to fragment".into(),
+            ));
+        }
+        for frag_id in 0..count {
+            let part: &[u8] = if data.is_empty() {
+                &[]
+            } else {
+                let start = frag_id * chunk;
+                let end = (start + chunk).min(data.len());
+                &data[start..end]
+            };
+            let mut datagram = Vec::with_capacity(16 + addr.len() + part.len());
+            datagram.put_u32(self.session_id);
+            datagram.put_u16(packet_id);
+            datagram.put_u8(frag_id as u8);
+            datagram.put_u8(count as u8);
+            put_varint(&mut datagram, addr.len() as u64);
+            datagram.extend_from_slice(addr.as_bytes());
+            datagram.extend_from_slice(part);
+            self.demux
+                .conn
+                .send_datagram(Bytes::from(datagram))
+                .map_err(|e| {
+                    OutboundError::Io(io::Error::other(format!("hysteria2 send_datagram: {e}")))
+                })?;
+        }
+        Ok(())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocksAddr), OutboundError> {
-        loop {
-            let datagram = self.conn.read_datagram().await.map_err(|e| {
-                OutboundError::Io(io::Error::other(format!("hysteria2 recv_datagram: {e}")))
-            })?;
-            let mut cursor = &datagram[..];
-            if cursor.len() < 8 {
-                continue;
-            }
-            let session_id = cursor.get_u32();
-            if session_id != self.session_id {
-                continue;
-            }
-            let _packet_id = cursor.get_u16();
-            let frag_id = cursor.get_u8();
-            let frag_count = cursor.get_u8();
-            if frag_count != 1 || frag_id != 0 {
-                // Fragment reassembly is not supported for the common single-fragment case.
-                continue;
-            }
-            let addr_len = take_varint(&mut cursor).map_err(|e| {
-                OutboundError::Io(io::Error::other(format!("hysteria2 UDP addr len: {e}")))
-            })?;
-            if addr_len > MAX_ADDR_LEN {
-                continue;
-            }
-            let addr_bytes = take_bytes(&mut cursor, addr_len as usize).map_err(|e| {
-                OutboundError::Io(io::Error::other(format!("hysteria2 UDP addr: {e}")))
-            })?;
-            let addr_str = std::str::from_utf8(addr_bytes)
-                .map_err(|_| OutboundError::Invalid("hysteria2 UDP address is not UTF-8".into()))?;
-            let source = parse_udp_addr(addr_str)?;
-            let n = cursor.len().min(buf.len());
-            buf[..n].copy_from_slice(&cursor[..n]);
-            return Ok((n, source));
-        }
+        let mut rx = self.rx.lock().await;
+        let (source, payload) = rx
+            .recv()
+            .await
+            .ok_or_else(|| OutboundError::Io(io::Error::other("hysteria2 UDP demux closed")))?;
+        let n = payload.len().min(buf.len());
+        buf[..n].copy_from_slice(&payload[..n]);
+        Ok((n, source))
     }
 }
 
@@ -673,6 +995,53 @@ mod tests {
         put_varint(&mut buf, 16384);
         // 4-byte form: 0x80000000 | 16384 = 0x80004000.
         assert_eq!(buf, vec![0x80, 0x00, 0x40, 0x00]);
+    }
+
+    #[test]
+    fn salamander_matches_reference_vector() {
+        // Reference generated with hashlib.blake2b(psk + salt, digest_size=32) and XOR.
+        let psk = b"test-psk";
+        let salt: Vec<u8> = (0u8..8).collect();
+        let wire = salamander_obfuscate_with_salt(psk, &salt, b"hello");
+        assert_eq!(
+            wire,
+            hex_bytes("000102030405060794f40315ff"),
+            "short-payload salamander vector"
+        );
+
+        let payload: Vec<u8> = (0u8..40).collect();
+        let wire = salamander_obfuscate_with_salt(psk, &salt, &payload);
+        assert_eq!(
+            wire,
+            hex_bytes(
+                "0001020304050607fc906d7a94896bc47d7604cffd042cb8baaff0ff9e77a295\
+                 153640cd6fdf1a75dcb04d5ab4a94be4"
+            ),
+            "key stream must repeat every 32 bytes"
+        );
+    }
+
+    #[test]
+    fn salamander_roundtrip_and_short_packet_rejection() {
+        let psk = b"test-psk";
+        let salt: Vec<u8> = (0u8..8).collect();
+        let payload: Vec<u8> = (0u8..200).collect();
+        let mut wire = salamander_obfuscate_with_salt(psk, &salt, &payload);
+        assert!(salamander_deobfuscate(psk, &mut wire));
+        assert_eq!(&wire[..SALAMANDER_SALT_LEN], &salt[..]);
+        assert_eq!(&wire[SALAMANDER_SALT_LEN..], &payload[..]);
+
+        let mut too_short = vec![0u8; SALAMANDER_SALT_LEN];
+        assert!(!salamander_deobfuscate(psk, &mut too_short));
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        cleaned
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 
     #[test]

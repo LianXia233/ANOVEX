@@ -217,9 +217,13 @@ impl Hysteria2Inbound {
             ));
         }
 
-        // Keep h3 control connection alive while TCP/UDP streams are served.
-        let h3_guard =
-            tokio::spawn(async move { while let Ok(Some(_)) = h3_conn.accept().await {} });
+        // The h3 accept loop and `conn.accept_bi()` compete for the same QUIC streams. Once
+        // authentication is done, stop accepting HTTP/3 requests, but keep the h3 connection
+        // object alive: dropping it can tear down the shared QUIC connection.
+        let h3_guard = tokio::spawn(async move {
+            let _keep_alive = h3_conn;
+            std::future::pending::<()>().await;
+        });
 
         let udp_conn = conn.clone();
         let udp_ctx = Arc::clone(&ctx);

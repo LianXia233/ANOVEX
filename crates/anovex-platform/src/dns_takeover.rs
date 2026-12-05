@@ -108,12 +108,28 @@ pub struct DnsTakeover {
 
 impl DnsTakeover {
     pub fn new(config: TakeoverConfig) -> Self {
+        // A previous process may have crashed after rewriting resolv.conf. Its in-memory backup
+        // is gone, so persist the original bytes next to resolv.conf and reload them here.
+        // Otherwise rollback would report NotActive while the marker still blocks re-apply.
+        let (backup, backend) = match load_persisted_backup(&config) {
+            Some((bytes, backend)) => {
+                let commands = plan_for_backend(&config, backend);
+                (
+                    Some(Backup {
+                        resolv_conf: bytes,
+                        commands,
+                    }),
+                    Some(backend),
+                )
+            }
+            None => (None, None),
+        };
         Self {
             config,
             state: Mutex::new(State {
-                backup: None,
+                backup,
                 applied_at: None,
-                backend: None,
+                backend,
             }),
         }
     }
@@ -130,71 +146,8 @@ impl DnsTakeover {
 
     /// Pure rule generation; also used by `simulate` and by tests.
     pub fn plan(&self, backend: FirewallBackend) -> Vec<FirewallCommand> {
-        let port = self.config.listen.port().to_string();
-        match backend {
-            FirewallBackend::Nftables => {
-                let mut script = String::from("table inet anovex_dns {\n  chain output {\n    type nat hook output priority -100; policy accept;\n");
-                if self.config.redirect_udp {
-                    script.push_str(&format!(
-                        "    meta l4proto udp th dport 53 redirect to :{port}\n"
-                    ));
-                }
-                if self.config.redirect_tcp {
-                    script.push_str(&format!(
-                        "    meta l4proto tcp th dport 53 redirect to :{port}\n"
-                    ));
-                }
-                script.push_str("  }\n}\n");
-                vec![FirewallCommand {
-                    program: "nft",
-                    args: vec!["-f".into(), "-".into(), script],
-                }]
-            }
-            FirewallBackend::Iptables => {
-                let mut commands = Vec::new();
-                if self.config.redirect_udp {
-                    commands.push(FirewallCommand {
-                        program: "iptables",
-                        args: vec![
-                            "-t".into(),
-                            "nat".into(),
-                            "-A".into(),
-                            "OUTPUT".into(),
-                            "-p".into(),
-                            "udp".into(),
-                            "--dport".into(),
-                            "53".into(),
-                            "-j".into(),
-                            "REDIRECT".into(),
-                            "--to-ports".into(),
-                            port.clone(),
-                        ],
-                    });
-                }
-                if self.config.redirect_tcp {
-                    commands.push(FirewallCommand {
-                        program: "iptables",
-                        args: vec![
-                            "-t".into(),
-                            "nat".into(),
-                            "-A".into(),
-                            "OUTPUT".into(),
-                            "-p".into(),
-                            "tcp".into(),
-                            "--dport".into(),
-                            "53".into(),
-                            "-j".into(),
-                            "REDIRECT".into(),
-                            "--to-ports".into(),
-                            port,
-                        ],
-                    });
-                }
-                commands
-            }
-        }
+        plan_for_backend(&self.config, backend)
     }
-
     pub fn detect_backend(&self) -> Option<FirewallBackend> {
         if Path::new("/usr/sbin/nft").exists() || Path::new("/usr/bin/nft").exists() {
             return Some(FirewallBackend::Nftables);
@@ -242,12 +195,13 @@ impl DnsTakeover {
         let backend = self.preflight()?;
         let commands = self.plan(backend);
 
-        // Backup before any mutation.
+        // Backup before any mutation (persisted so a crash cannot strand the host without DNS).
         let original =
             std::fs::read(&self.config.resolv_conf).map_err(|source| PlatformError::Io {
                 path: self.config.resolv_conf.display().to_string(),
                 source,
             })?;
+        persist_backup(&self.config, &original, backend)?;
         {
             let mut state = self.state.lock();
             state.backup = Some(Backup {
@@ -290,8 +244,11 @@ impl DnsTakeover {
         original: &[u8],
     ) -> Result<(), PlatformError> {
         let ip = self.config.listen.ip();
+        // Keep the original content (search domains, options, fallback nameservers) instead of
+        // replacing the file with a single line; rollback restores the exact original bytes.
         let content = format!(
-            "{MARKER}\nnameserver {ip}\n# original resolver content below is preserved in memory\n"
+            "{MARKER}\nnameserver {ip}\n{}",
+            String::from_utf8_lossy(original)
         );
         std::fs::write(&self.config.resolv_conf, content.as_bytes()).map_err(|source| {
             PlatformError::Io {
@@ -318,7 +275,6 @@ impl DnsTakeover {
         if !self.config.simulate {
             verify_firewall(backend, self.config.listen.port()).await?;
         }
-        let _ = original;
         Ok(())
     }
 
@@ -326,7 +282,19 @@ impl DnsTakeover {
     pub async fn rollback(&self) -> Result<(), PlatformError> {
         let backup = {
             let mut state = self.state.lock();
-            state.backup.take().ok_or(PlatformError::NotActive)?
+            match state.backup.take() {
+                Some(backup) => backup,
+                // Process restarted since `apply`: recover from the persisted backup.
+                None => {
+                    let (bytes, backend) =
+                        load_persisted_backup(&self.config).ok_or(PlatformError::NotActive)?;
+                    state.backend = Some(backend);
+                    Backup {
+                        resolv_conf: bytes,
+                        commands: plan_for_backend(&self.config, backend),
+                    }
+                }
+            }
         };
         if !self.config.simulate {
             let backend = self
@@ -347,9 +315,135 @@ impl DnsTakeover {
                 source,
             }
         })?;
+        remove_persisted_backup(&self.config);
         self.state.lock().applied_at = None;
         tracing::info!("DNS takeover rolled back, original resolver restored");
         Ok(())
+    }
+}
+
+fn backup_path(config: &TakeoverConfig) -> PathBuf {
+    config.resolv_conf.with_extension("anovex-bak")
+}
+
+fn meta_path(config: &TakeoverConfig) -> PathBuf {
+    config.resolv_conf.with_extension("anovex-meta")
+}
+
+/// Persists the original resolv.conf and backend before `apply` mutates anything. A crash after
+/// this point can still be rolled back by the next process (`DnsTakeover::new` reloads it).
+fn persist_backup(
+    config: &TakeoverConfig,
+    original: &[u8],
+    backend: FirewallBackend,
+) -> Result<(), PlatformError> {
+    let backup = backup_path(config);
+    let tmp = config.resolv_conf.with_extension("anovex-bak.tmp");
+    std::fs::write(&tmp, original).map_err(|source| PlatformError::Io {
+        path: tmp.display().to_string(),
+        source,
+    })?;
+    std::fs::rename(&tmp, &backup).map_err(|source| PlatformError::Io {
+        path: backup.display().to_string(),
+        source,
+    })?;
+    let meta = meta_path(config);
+    let value = match backend {
+        FirewallBackend::Nftables => "nftables",
+        FirewallBackend::Iptables => "iptables",
+    };
+    std::fs::write(&meta, value).map_err(|source| PlatformError::Io {
+        path: meta.display().to_string(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn load_persisted_backup(config: &TakeoverConfig) -> Option<(Vec<u8>, FirewallBackend)> {
+    let bytes = std::fs::read(backup_path(config)).ok()?;
+    let backend = match std::fs::read_to_string(meta_path(config)).ok()?.trim() {
+        "nftables" => FirewallBackend::Nftables,
+        "iptables" => FirewallBackend::Iptables,
+        _ => return None,
+    };
+    Some((bytes, backend))
+}
+
+fn remove_persisted_backup(config: &TakeoverConfig) {
+    let _ = std::fs::remove_file(backup_path(config));
+    let _ = std::fs::remove_file(meta_path(config));
+}
+
+/// Pure rule generation shared by the live instance and crash-recovery loading.
+fn plan_for_backend(config: &TakeoverConfig, backend: FirewallBackend) -> Vec<FirewallCommand> {
+    let port = config.listen.port().to_string();
+    match backend {
+        FirewallBackend::Nftables => {
+            let mut script = String::from("table inet anovex_dns {\n  chain output {\n    type nat hook output priority -100; policy accept;\n");
+            if config.redirect_udp {
+                script.push_str(&format!(
+                    "    meta l4proto udp th dport 53 redirect to :{port}\n"
+                ));
+            }
+            if config.redirect_tcp {
+                script.push_str(&format!(
+                    "    meta l4proto tcp th dport 53 redirect to :{port}\n"
+                ));
+            }
+            script.push_str("  }\n}\n");
+            vec![FirewallCommand {
+                program: "nft",
+                args: vec!["-f".into(), "-".into(), script],
+            }]
+        }
+        FirewallBackend::Iptables => {
+            let mut commands = Vec::new();
+            if config.redirect_udp {
+                commands.push(FirewallCommand {
+                    program: "iptables",
+                    args: vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-A".into(),
+                        "OUTPUT".into(),
+                        "-p".into(),
+                        "udp".into(),
+                        "--dport".into(),
+                        "53".into(),
+                        "-j".into(),
+                        "REDIRECT".into(),
+                        "--to-ports".into(),
+                        port.clone(),
+                    ],
+                });
+            }
+            if config.redirect_tcp {
+                commands.push(FirewallCommand {
+                    program: "iptables",
+                    args: vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-A".into(),
+                        "OUTPUT".into(),
+                        "-p".into(),
+                        "tcp".into(),
+                        "--dport".into(),
+                        "53".into(),
+                        "-j".into(),
+                        "REDIRECT".into(),
+                        "--to-ports".into(),
+                        port,
+                    ],
+                });
+            }
+            commands
+        }
     }
 }
 
@@ -380,15 +474,55 @@ fn delete_variant(backend: FirewallBackend, command: &FirewallCommand) -> Firewa
 }
 
 async fn run_command(command: &FirewallCommand) -> Result<(), PlatformError> {
+    use tokio::io::AsyncWriteExt;
+
+    // `nft -f -` reads the ruleset from stdin. The plan keeps the script as the third argv
+    // element for display/simulation, but it must never be passed as a real argument (doing so
+    // makes nft parse it as a file name or block on the inherited stdin).
+    let mut args = command.args.clone();
+    let stdin_script =
+        if command.program == "nft" && args.len() == 3 && args[0] == "-f" && args[1] == "-" {
+            args.pop()
+        } else {
+            None
+        };
     let mut process = tokio::process::Command::new(command.program);
     process
-        .args(&command.args)
+        .args(&args)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let output = process
-        .output()
-        .await
+        .stderr(Stdio::piped())
+        // Dropping the wait future after the timeout kills the child instead of leaking it.
+        .kill_on_drop(true);
+    if stdin_script.is_some() {
+        process.stdin(Stdio::piped());
+    }
+    let mut child = process
+        .spawn()
         .map_err(|e| PlatformError::Command(format!("{}: {e}", command.program)))?;
+    if let Some(script) = stdin_script {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(script.as_bytes())
+                .await
+                .map_err(|e| PlatformError::Command(format!("{} stdin: {e}", command.program)))?;
+            // Closing stdin signals EOF so nft starts applying the transaction.
+            drop(stdin);
+        }
+    }
+    let output =
+        match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+            .await
+        {
+            Ok(result) => {
+                result.map_err(|e| PlatformError::Command(format!("{}: {e}", command.program)))?
+            }
+            Err(_) => {
+                return Err(PlatformError::Command(format!(
+                    "{} {:?}: timed out after 15s",
+                    command.program, command.args
+                )));
+            }
+        };
     if !output.status.success() {
         return Err(PlatformError::Command(format!(
             "{} {:?}: {}",

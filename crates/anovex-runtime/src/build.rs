@@ -960,11 +960,20 @@ fn build_dns(
         match transport_type(server).as_str() {
             "hosts" => {
                 if let Some(predefined) = &server.predefined {
-                    for (domain, ips) in predefined {
-                        let parsed: Vec<std::net::IpAddr> =
-                            ips.iter().filter_map(|ip| ip.parse().ok()).collect();
-                        hosts.insert(domain, parsed);
-                    }
+                    let parsed = anovex_dns::hosts::Hosts::from_predefined(predefined)
+                        .map_err(|e| BuildError::Config(format!("dns hosts: {e}")))?;
+                    hosts.merge(parsed);
+                }
+                if let Some(path) = &server.path {
+                    let path = std::path::Path::new(path);
+                    let loaded = anovex_dns::hosts::Hosts::from_file(path).map_err(|e| {
+                        BuildError::Config(format!(
+                            "dns hosts `{}`: read {}: {e}",
+                            server.tag,
+                            path.display()
+                        ))
+                    })?;
+                    hosts.merge(loaded);
                 }
             }
             "fakeip" => {
@@ -1141,6 +1150,16 @@ fn transport_type(server: &DnsServerOption) -> String {
         .clone()
         .or_else(|| server.address.clone())
         .unwrap_or_default();
+    // sing-box accepts the bare transport names as an address (`address = "hosts"`, legacy
+    // `address = "fakeip"`). The validator already recognises them; the builder must too,
+    // otherwise they are dialed as hostnames over UDP.
+    let bare = address.trim().to_ascii_lowercase();
+    if matches!(
+        bare.as_str(),
+        "hosts" | "fakeip" | "local" | "dhcp" | "mdns"
+    ) {
+        return bare;
+    }
     if address.starts_with("https://") {
         "https".into()
     } else if address.starts_with("tls://") {
@@ -1258,6 +1277,15 @@ fn build_exchange_with_bootstrap(
         "udp" => {
             let (host, port) = server_addr(server, 53)?;
             let addr = parse_host_addr(&host, port);
+            // RFC 1035 §4.2.1: a truncated (TC=1) UDP response must be retried over TCP to the
+            // same upstream. Without this, any answer larger than the advertised EDNS buffer is
+            // lost. The fallback uses the same stream connector (direct/bootstrap/detour).
+            let fallback: Arc<dyn Exchange> = Arc::new(StreamTransport::tcp(
+                format!("{}-tcp", server.tag),
+                addr.clone(),
+                connector.clone(),
+                timeout,
+            ));
             if let Some(outbound) = &detour_outbound {
                 let udp_connector: Arc<dyn anovex_dns::client::udp::DatagramConnector> = Arc::new(
                     anovex_route::OutboundDatagramConnector::new(outbound.clone()),
@@ -1267,7 +1295,7 @@ fn build_exchange_with_bootstrap(
                     addr,
                     udp_connector,
                     timeout,
-                    None,
+                    Some(fallback),
                 )))
             } else {
                 Ok(Arc::new(UdpTransport::new(
@@ -1275,7 +1303,7 @@ fn build_exchange_with_bootstrap(
                     addr,
                     dialer,
                     timeout,
-                    None,
+                    Some(fallback),
                 )))
             }
         }
@@ -1290,7 +1318,58 @@ fn build_exchange_with_bootstrap(
         }
         "tls" => {
             let (host, port) = server_addr(server, 853)?;
-            let config = anovex_dns::tls_client::client_config(&Default::default())
+            let tls = server.tls.as_ref();
+            let insecure = tls
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let server_name = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&host)
+                .to_string();
+            let alpn = tls
+                .and_then(|t| t.get("alpn"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let min_version = tls
+                .and_then(|t| t.get("min_version"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let max_version = tls
+                .and_then(|t| t.get("max_version"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let extra_ca_pem = tls
+                .and_then(|t| t.get("certificate_path"))
+                .and_then(|v| v.as_str())
+                .map(|path| {
+                    std::fs::read_to_string(path).map_err(|e| {
+                        BuildError::Config(format!(
+                            "dns server `{}`: read certificate_path `{path}`: {e}",
+                            server.tag
+                        ))
+                    })
+                })
+                .transpose()?
+                .or_else(|| {
+                    tls.and_then(|t| t.get("certificate"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                });
+            let config =
+                anovex_dns::tls_client::client_config(&anovex_dns::tls_client::TlsClientOptions {
+                    alpn,
+                    insecure,
+                    extra_ca_pem,
+                    min_version,
+                    max_version,
+                })
                 .map_err(|e| BuildError::Dns(e.to_string()))?;
             Ok(Arc::new(StreamTransport::tls(
                 server.tag.clone(),
@@ -1298,7 +1377,7 @@ fn build_exchange_with_bootstrap(
                 connector,
                 timeout,
                 config,
-                host,
+                server_name,
             )))
         }
         "https" => {
@@ -1318,9 +1397,9 @@ fn build_exchange_with_bootstrap(
                     .or_else(|| extract_url_path(server))
                     .unwrap_or_else(|| "/dns-query".into());
                 let host_header = if port == 443 {
-                    host.clone()
+                    bracket_ipv6(&host)
                 } else {
-                    format!("{host}:{port}")
+                    authority(&host, port)
                 };
                 let options = anovex_dns::client::https_detour::HttpsDetourOptions {
                     path,
@@ -1466,6 +1545,22 @@ fn build_exchange_with_bootstrap(
     }
 }
 
+/// Formats an IPv6 literal for use in an HTTP `Host`/`:authority` value. `host_string()` returns
+/// bare addresses, but authorities require brackets (`[2001:db8::1]:443`).
+fn bracket_ipv6(host: &str) -> String {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => host.to_string(),
+    }
+}
+
+fn authority(host: &str, port: u16) -> String {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+        _ => format!("{host}:{port}"),
+    }
+}
+
 fn parse_host_addr(host: &str, port: u16) -> SocksAddr {
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => SocksAddr::new_ip(ip, port),
@@ -1480,7 +1575,7 @@ fn build_probe(config: &Config, counters: Arc<Counters>) -> Result<Arc<ProbeEngi
         timeout: testing.timeout.get(),
         samples: 1,
         sample_interval: Duration::from_millis(100),
-        history_capacity: 512,
+        history_capacity: testing.history_capacity.max(1),
         max_body_bytes: 64 * 1024,
         retries: 1,
     };
@@ -1816,6 +1911,8 @@ fn build_route(
                         Duration::from_secs(10),
                     )
                     .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
+                    .with_obfs(opts.obfs.clone())
+                    .map_err(|e| BuildError::Config(format!("outbound `{}`: {e}", outbound.tag)))?
                     .with_port_hopping(ranges, hop_interval)
                     .with_resolver(psn_resolver.clone()),
                 )
@@ -2045,11 +2142,21 @@ fn build_route(
         all.push(object);
     }
 
-    let default_outbound = config
-        .route
-        .final_outbound
-        .clone()
-        .or_else(|| tags.first().cloned());
+    let default_outbound = config.route.final_outbound.clone().or_else(|| {
+        // Never silently send unmatched traffic to the first proxy in the list. Prefer an
+        // explicit `direct` outbound, then fall back to the first tag with a warning.
+        if let Some(direct) = tags.iter().find(|tag| tag.as_str() == "direct") {
+            return Some(direct.clone());
+        }
+        let first = tags.first().cloned();
+        if let Some(tag) = &first {
+            tracing::warn!(
+                outbound = %tag,
+                "route.final is not set; falling back to the first outbound"
+            );
+        }
+        first
+    });
 
     // The geo database is loaded once in `build()` and shared with both the
     // route router and the DNS router, so `geosite:`/`geoip:` rules behave

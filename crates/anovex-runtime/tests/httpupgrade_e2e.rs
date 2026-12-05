@@ -14,6 +14,10 @@ use tokio::net::TcpListener;
 
 const UUID: &str = "9d1f6c1e-4a3b-4c2d-8e7f-1234567890ab";
 
+/// Both tests pick ephemeral ports with bind-then-release; running them concurrently in the
+/// same process can hand the same port to both. Serialize them.
+static HTTPUPGRADE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -179,6 +183,7 @@ fn socks_tunnel(socks_port: u16, origin_port: u16) -> Result<String, String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trojan_httpupgrade_tunnel() {
+    let _serial = HTTPUPGRADE_TEST_LOCK.lock().await;
     let (origin_port, origin_task) = origin().await;
     let in_port = free_port();
     let socks_port = free_port();
@@ -201,6 +206,7 @@ async fn trojan_httpupgrade_tunnel() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_httpupgrade_tunnel() {
+    let _serial = HTTPUPGRADE_TEST_LOCK.lock().await;
     let (origin_port, origin_task) = origin().await;
     let in_port = free_port();
     let socks_port = free_port();

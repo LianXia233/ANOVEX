@@ -92,6 +92,7 @@ impl NaiveOutbound {
 fn authority(target: &OutboundTarget) -> String {
     match (&target.domain, target.addr) {
         (Some(domain), _) => format!("{domain}:{}", target.port),
+        (None, Some(addr)) if addr.is_ipv6() => format!("[{}]:{}", addr.ip(), target.port),
         (None, Some(addr)) => format!("{}:{}", addr.ip(), target.port),
         (None, None) => format!("0.0.0.0:{}", target.port),
     }

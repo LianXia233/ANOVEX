@@ -942,8 +942,12 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                out.push(byte);
+            // Decode on the byte slice, never on `&str`: a `%` followed by a multi-byte UTF-8
+            // sequence would slice at a non-char boundary and panic the daemon (panic=abort).
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi as u8) * 16 + lo as u8);
                 i += 3;
                 continue;
             }
@@ -1052,5 +1056,15 @@ mod tests {
             "{}",
             converted.toml
         );
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_text_and_malformed_escapes() {
+        assert_eq!(super::percent_decode("a%20b"), "a b");
+        assert_eq!(super::percent_decode("%E4%B8%AD%E6%96%87"), "中文");
+        // `%` followed by a multi-byte character must stay literal instead of panicking.
+        assert_eq!(super::percent_decode("%中文"), "%中文");
+        assert_eq!(super::percent_decode("100%"), "100%");
+        assert_eq!(super::percent_decode("%zz"), "%zz");
     }
 }

@@ -464,8 +464,24 @@ fn handle_tcp(
     if !data.is_empty() {
         let data_len = data.len();
         stats.lock().unwrap().payload_bytes_in += data_len as u64;
-        let _ = flow.to_outbound.try_send(data);
-        flow.ack = TcpSeqNumber(flow.ack.0.wrapping_add(data_len as i32));
+        let seq = tcp.seq_number().0;
+        let expected = flow.ack.0;
+        let diff = seq.wrapping_sub(expected);
+        // Only in-order, not-yet-acknowledged payload is delivered. Retransmissions (diff < 0)
+        // and future segments (diff > 0) are acknowledged with the current ack so the peer
+        // retransmits instead of having duplicate/gap bytes written into the outbound stream.
+        let mut accepted = false;
+        if diff == 0 {
+            match flow.to_outbound.try_send(data) {
+                Ok(()) => accepted = true,
+                // Backpressure: do NOT advance ack, otherwise the bytes are lost forever.
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        if accepted {
+            flow.ack = TcpSeqNumber(expected.wrapping_add(data_len as i32));
+        }
         responses.push(build_tcp_ip(
             dst,
             src,

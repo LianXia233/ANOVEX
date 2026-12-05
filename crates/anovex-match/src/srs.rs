@@ -81,11 +81,20 @@ pub fn parse_srs(tag: &str, bytes: &[u8]) -> Result<CompiledRuleSet, RuleSetErro
     if version > 5 {
         return Err(invalid(tag, format!("unsupported SRS version {version}")));
     }
-    let mut decoder = ZlibDecoder::new(&bytes[4..]);
+    // Rule sets may come from an arbitrary remote URL. Cap the decompressed size so a small
+    // zlib bomb cannot exhaust memory (the process runs with panic=abort, so OOM is fatal).
+    const MAX_SRS_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+    let mut decoder = ZlibDecoder::new(&bytes[4..]).take(MAX_SRS_DECOMPRESSED + 1);
     let mut plain = Vec::new();
     decoder
         .read_to_end(&mut plain)
         .map_err(|e| invalid(tag, format!("SRS zlib decompress: {e}")))?;
+    if plain.len() as u64 > MAX_SRS_DECOMPRESSED {
+        return Err(invalid(
+            tag,
+            format!("SRS decompressed size exceeds {MAX_SRS_DECOMPRESSED} bytes"),
+        ));
+    }
     let mut reader = Reader::new(&plain, tag);
     let count = reader.uvarint()?;
     if count > 1_000_000 {
@@ -535,17 +544,17 @@ fn read_ip(r: &mut Reader<'_>) -> Result<IpAddr, RuleSetError> {
 fn range_to_cidrs(start: IpAddr, end: IpAddr) -> Vec<String> {
     match (start, end) {
         (IpAddr::V4(s), IpAddr::V4(e)) => {
-            let from = u32::from(s);
-            let to = u32::from(e);
-            range_cidrs_generic(from, to, 32)
+            let from = u64::from(u32::from(s));
+            let to = u64::from(u32::from(e));
+            range_cidrs_v4(from, to)
                 .into_iter()
-                .map(|(base, bits)| format!("{}/{}", Ipv4Addr::from(base), bits))
+                .map(|(base, bits)| format!("{}/{}", Ipv4Addr::from(base as u32), bits))
                 .collect()
         }
         (IpAddr::V6(s), IpAddr::V6(e)) => {
             let from = u128::from(s);
             let to = u128::from(e);
-            range_cidrs_generic(from, to, 128)
+            range_cidrs_v6(from, to)
                 .into_iter()
                 .map(|(base, bits)| format!("{}/{}", Ipv6Addr::from(base), bits))
                 .collect()
@@ -554,32 +563,99 @@ fn range_to_cidrs(start: IpAddr, end: IpAddr) -> Vec<String> {
     }
 }
 
-fn range_cidrs_generic<T>(start: T, end: T, width: u8) -> Vec<(T, u8)>
-where
-    T: Copy
-        + PartialOrd
-        + std::ops::Shl<usize, Output = T>
-        + std::ops::Add<Output = T>
-        + std::ops::Sub<Output = T>
-        + From<u8>,
-{
+/// Splits an IPv4 range into the largest aligned CIDR blocks covering it.
+///
+/// Works in `u64` so a `0.0.0.0–255.255.255.255` range cannot overflow/wrap into an infinite
+/// loop (the previous implementation incremented `u32` and always emitted `/32` blocks).
+fn range_cidrs_v4(start: u64, end: u64) -> Vec<(u64, u8)> {
     let mut result = Vec::new();
-    let one = T::from(1u8);
     let mut cur = start;
     while cur <= end {
-        // largest block starting at cur that stays <= end
-        let mut bits = width;
-        while bits > 0 {
-            let size = one << (width - bits) as usize;
-            let block_end = cur + size - one;
-            if block_end <= end {
+        // Largest aligned power-of-two block (bits is the prefix length; /0 is largest).
+        let mut bits = 0u8;
+        loop {
+            let size = 1u64 << (32 - bits);
+            if cur.is_multiple_of(size) && cur + size - 1 <= end {
                 break;
             }
-            bits -= 1;
+            bits += 1;
         }
-        let size = one << (width - bits) as usize;
+        let size = 1u64 << (32 - bits);
         result.push((cur, bits));
-        cur = cur + size;
+        cur += size;
     }
     result
+}
+
+/// IPv6 counterpart of [`range_cidrs_v4`]. A `/0` produces a single `(0, 0)` block.
+fn range_cidrs_v6(start: u128, end: u128) -> Vec<(u128, u8)> {
+    let mut result = Vec::new();
+    let mut cur = start;
+    while cur <= end {
+        if cur == 0 && end == u128::MAX {
+            result.push((0, 0));
+            break;
+        }
+        // /0 handled above; start at /1 (the largest representable shifted size).
+        let mut bits = 1u8;
+        loop {
+            let size = 1u128 << (128 - bits);
+            if cur.is_multiple_of(size) && cur + size - 1 <= end {
+                break;
+            }
+            bits += 1;
+        }
+        let size = 1u128 << (128 - bits);
+        result.push((cur, bits));
+        cur += size;
+    }
+    result
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn v4_aligned_range_becomes_one_cidr() {
+        assert_eq!(
+            range_cidrs_v4(0x0100_0000, 0x0100_00ff),
+            vec![(0x0100_0000, 24)]
+        );
+    }
+
+    #[test]
+    fn v4_full_range_terminates_with_slash_zero() {
+        assert_eq!(
+            range_cidrs_v4(0, u64::from(u32::MAX)),
+            vec![(0, 0)],
+            "full IPv4 range must not wrap into an infinite loop"
+        );
+    }
+
+    #[test]
+    fn v4_unaligned_range_is_covered_exactly() {
+        // 1.0.0.1 - 1.0.0.6 => /32, /31, /32, /32
+        let blocks = range_cidrs_v4(0x0100_0001, 0x0100_0006);
+        let mut covered = 0u64;
+        for (_base, bits) in &blocks {
+            covered += 1u64 << (32 - *bits as u64);
+        }
+        assert_eq!(covered, 6);
+        assert_eq!(blocks.first(), Some(&(0x0100_0001, 32)));
+        assert_eq!(blocks.last(), Some(&(0x0100_0006, 32)));
+    }
+
+    #[test]
+    fn v6_ranges_are_minimal_and_terminate() {
+        assert_eq!(range_cidrs_v6(0, u128::MAX), vec![(0, 0)]);
+        let blocks = range_cidrs_v6(
+            0x2001_0db8_0000_0000_0000_0000_0000_0000,
+            0x2001_0db8_0000_0000_0000_0000_0000_00ff,
+        );
+        assert_eq!(
+            blocks,
+            vec![(0x2001_0db8_0000_0000_0000_0000_0000_0000, 120)]
+        );
+    }
 }

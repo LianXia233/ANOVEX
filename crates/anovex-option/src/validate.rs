@@ -53,6 +53,20 @@ impl Config {
                 format!("`{}` is not one of {:?}", self.log.format, LOG_FORMATS),
             ));
         }
+        if self.log.output.is_some() {
+            return Err(ConfigError::unsupported(
+                "log.output",
+                "file logging is not implemented; redirect stdout/stderr instead",
+            ));
+        }
+        if let Some(api) = &self.experimental.clash_api {
+            if api.external_ui.as_deref().is_some_and(|v| !v.is_empty()) {
+                return Err(ConfigError::unsupported(
+                    "experimental.clash_api.external_ui",
+                    "an external UI directory is not supported; the built-in WebUI is embedded",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -94,11 +108,12 @@ impl Config {
                     )?;
                     if let Some(tls) = &o.tls {
                         if tls.enabled {
-                            require_inbound_certificate(
-                                tls.certificate_path.as_deref(),
-                                tls.key_path.as_deref(),
-                                &inbound.tag,
-                            )?;
+                            // The HTTP listener has no TLS acceptor; accepting the field would
+                            // silently serve plaintext HTTP while the operator expects HTTPS.
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "TLS is not implemented for the http inbound; use mixed/trojan or terminate TLS in front",
+                            ));
                         }
                     }
                     validate_users(&o.users, &inbound.tag)?;
@@ -114,11 +129,10 @@ impl Config {
                     )?;
                     if let Some(tls) = &o.tls {
                         if tls.enabled {
-                            require_inbound_certificate(
-                                tls.certificate_path.as_deref(),
-                                tls.key_path.as_deref(),
-                                &inbound.tag,
-                            )?;
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].tls", inbound.tag),
+                                "TLS is not implemented for the mixed inbound; use separate socks/http or terminate TLS in front",
+                            ));
                         }
                     }
                     validate_users(&o.users, &inbound.tag)?;
@@ -472,6 +486,14 @@ impl Config {
                         "tcp",
                         &inbound.tag,
                     )?;
+                    // Shadowsocks also binds UDP on the same address/port.
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "udp",
+                        &inbound.tag,
+                    )?;
                 }
                 InboundKind::Tun(o) => {
                     if o.interface_name.as_deref().unwrap_or("").is_empty() {
@@ -498,6 +520,36 @@ impl Config {
                         ("inet4_address", o.inet4_address.is_some()),
                         ("inet6_address", o.inet6_address.is_some()),
                         ("udp_timeout", o.udp_timeout.is_some()),
+                        (
+                            "include_interface",
+                            o.include_interface.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "exclude_interface",
+                            o.exclude_interface.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "include_uid",
+                            o.include_uid.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "exclude_uid",
+                            o.exclude_uid.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "route_address",
+                            o.route_address.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "exclude_route_address",
+                            o.exclude_route_address
+                                .as_ref()
+                                .is_some_and(|v| !v.is_empty()),
+                        ),
+                        (
+                            "platform",
+                            o.platform.as_ref().is_some_and(|v| !v.is_empty()),
+                        ),
                     ] {
                         if set {
                             return Err(ConfigError::unsupported(
@@ -602,6 +654,23 @@ impl Config {
                         ));
                     }
                     validate_tls(o.tls.as_ref(), &outbound.tag)?;
+                    if o.tls.as_ref().is_some_and(|t| t.enabled) {
+                        // The HTTP outbound only speaks plaintext CONNECT; sending credentials
+                        // in the clear while the config says TLS is a security bug, not a silent
+                        // downgrade.
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].tls", outbound.tag),
+                            "HTTPS CONNECT outbound is not implemented; use trojan/vless or put the plaintext http outbound behind an encrypted tunnel",
+                        ));
+                    }
+                    if o.path.as_deref().is_some_and(|p| !p.is_empty())
+                        || o.headers.as_ref().is_some_and(|h| !h.is_empty())
+                    {
+                        return Err(ConfigError::unsupported(
+                            format!("outbounds[{}].path/headers", outbound.tag),
+                            "path and custom headers are only implemented for WebSocket/HTTP transports",
+                        ));
+                    }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
                 OutboundKind::Shadowsocks(o) => {
@@ -704,6 +773,20 @@ impl Config {
                             format!("outbounds[{}]", outbound.tag),
                             "hysteria2 requires a non-empty password",
                         ));
+                    }
+                    if let Some(obfs) = &o.obfs {
+                        if obfs.is_empty() {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].obfs", outbound.tag),
+                                "hysteria2 obfs password must not be empty",
+                            ));
+                        }
+                        if obfs.len() < 4 {
+                            return Err(ConfigError::invalid(
+                                format!("outbounds[{}].obfs", outbound.tag),
+                                "hysteria2 obfs password must be at least 4 bytes (salamander)",
+                            ));
+                        }
                     }
                     let tls = o.tls.as_ref();
                     if !tls.map(|t| t.enabled).unwrap_or(false) {
@@ -935,20 +1018,16 @@ impl Config {
                     }
                     check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
                 }
-                OutboundKind::Reality(o) => {
-                    if o.private_key.trim().is_empty() || o.public_key.trim().is_empty() {
-                        return Err(ConfigError::invalid(
-                            format!("outbounds[{}]", outbound.tag),
-                            "reality requires `private_key` and `public_key`",
-                        ));
-                    }
-                    if o.server_name.trim().is_empty() || o.server.trim().is_empty() {
-                        return Err(ConfigError::invalid(
-                            format!("outbounds[{}]", outbound.tag),
-                            "reality requires `server_name` and `server`",
-                        ));
-                    }
-                    check_detour(&tags, o.detour.as_deref(), &outbound.tag)?;
+                OutboundKind::Reality(_) => {
+                    // There is no standalone REALITY outbound in any peer implementation: REALITY
+                    // is a TLS layer for an inner protocol. The previous non-Xray handshake only
+                    // worked against this project's own mock and ignored the requested target.
+                    // Use `vless.tls.reality` (the Xray-compatible path) instead of pretending.
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}]", outbound.tag),
+                        "standalone `type = \"reality\"` is not a real transport; \
+                         use `vless` with `tls.reality` (Xray-compatible) instead",
+                    ));
                 }
                 OutboundKind::Selector(o) | OutboundKind::Fallback(o) => {
                     validate_group(&o.outbounds, &outbound.tag, &tags)?;
@@ -986,6 +1065,18 @@ impl Config {
                         check_detour(&tags, Some(detour.as_str()), &outbound.tag)?;
                     }
                 }
+            }
+            if let Some(detour) = outbound_detour(outbound) {
+                // The runtime dialers return concrete `TcpStream`s, so an outbound detour cannot
+                // be honoured without a full stream-typed dialer refactor. Server-side chaining
+                // previously looked accepted but every outbound dialed directly.
+                return Err(ConfigError::unsupported(
+                    format!("outbounds[{}].detour", outbound.tag),
+                    format!(
+                        "outbound detour `{detour}` is not implemented in this build; \
+                         remove it or use a routing rule/selector instead"
+                    ),
+                ));
             }
             let ignored_list: &[&str] = if matches!(&outbound.kind, OutboundKind::Vless(_)) {
                 &[
@@ -1131,6 +1222,54 @@ impl Config {
             if let Some(strategy) = &server.strategy {
                 validate_strategy(strategy, &format!("dns.servers[{}].strategy", server.tag))?;
             }
+            // These upstream socket options are parsed for sing-box compatibility but the
+            // resolver does not apply them yet. Reject non-default values instead of silently
+            // ignoring them (a wrong source interface/bind address can leak traffic or break
+            // policy routing).
+            for (field, set) in [
+                (
+                    "bind_interface",
+                    server
+                        .bind_interface
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "inet4_bind_address",
+                    server
+                        .inet4_bind_address
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "inet6_bind_address",
+                    server
+                        .inet6_bind_address
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "interface",
+                    server.interface.as_deref().is_some_and(|v| !v.is_empty()),
+                ),
+                (
+                    "headers",
+                    server.headers.as_ref().is_some_and(|v| !v.is_empty()),
+                ),
+            ] {
+                if set {
+                    return Err(ConfigError::unsupported(
+                        format!("dns.servers[{}].{field}", server.tag),
+                        "this DNS upstream socket option is not implemented in this build",
+                    ));
+                }
+            }
+        }
+        if self.dns.independent_cache {
+            return Err(ConfigError::unsupported(
+                "dns.independent_cache",
+                "independent per-server cache is not implemented; the shared engine cache is used",
+            ));
         }
         for group in &self.dns.groups {
             if group.tag.is_empty() {
@@ -1726,8 +1865,54 @@ fn validate_tls_with_reality(
             ));
         }
     }
-    if tls.certificate_path.is_none() && tls.certificate.is_none() {
-        // system roots are used; nothing to verify here
+    // These materials are parsed/validated but no outbound TLS stack consumes them yet: every
+    // outbound builds its rustls config from `insecure`/`alpn` only. Silently ignoring a pinned
+    // CA or client certificate downgrades the operator's security model.
+    let unsupported_material = [
+        ("certificate", tls.certificate.is_some()),
+        (
+            "certificate_path",
+            tls.certificate_path
+                .as_deref()
+                .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "client_certificate",
+            tls.client_certificate.is_some()
+                || tls
+                    .client_certificate_path
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "client_key",
+            tls.client_key.is_some()
+                || tls
+                    .client_key_path
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "min_version",
+            tls.min_version.as_deref().is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "max_version",
+            tls.max_version.as_deref().is_some_and(|v| !v.is_empty()),
+        ),
+    ];
+    let reality_forces_tls13 = tls.reality.as_ref().is_some_and(|r| r.enabled);
+    for (field, set) in unsupported_material {
+        // REALITY always negotiates TLS 1.3, so version fields are harmless there.
+        if reality_forces_tls13 && matches!(field, "min_version" | "max_version") {
+            continue;
+        }
+        if set {
+            return Err(ConfigError::unsupported(
+                format!("outbounds[{tag}].tls.{field}"),
+                "custom trust anchors, client certificates and TLS version pinning are not plumbed to the outbound TLS stack",
+            ));
+        }
     }
     Ok(())
 }
@@ -2344,5 +2529,174 @@ tag = "direct"
 type = "direct"
 "#;
         assert_eq!(unsupported_context(toml), "inbounds[tun-in].stack");
+    }
+}
+
+#[cfg(test)]
+mod honesty_tests {
+    use super::*;
+
+    fn unsupported_context(toml: &str) -> String {
+        match Config::parse_str(toml) {
+            Err(ConfigError::Unsupported { context, .. }) => context,
+            Err(other) => panic!("expected Unsupported, got {other:?}"),
+            Ok(_) => panic!("expected Unsupported, config was accepted:\n{toml}"),
+        }
+    }
+
+    #[test]
+    fn dns_upstream_socket_options_are_rejected() {
+        let toml = r#"
+[dns]
+[[dns.servers]]
+tag = "ns"
+address = "1.1.1.1"
+inet4_bind_address = "192.0.2.10"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(
+            unsupported_context(toml),
+            "dns.servers[ns].inet4_bind_address"
+        );
+    }
+
+    #[test]
+    fn dns_independent_cache_is_rejected() {
+        let toml = r#"
+[dns]
+independent_cache = true
+
+[[dns.servers]]
+tag = "ns"
+address = "1.1.1.1"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "dns.independent_cache");
+    }
+
+    #[test]
+    fn log_output_and_external_ui_are_rejected() {
+        let toml = r#"
+[log]
+output = "/tmp/anovex.log"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "log.output");
+
+        let toml = r#"
+[experimental.clash_api]
+external_ui = "/srv/ui"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(
+            unsupported_context(toml),
+            "experimental.clash_api.external_ui"
+        );
+    }
+
+    #[test]
+    fn hysteria2_obfs_password_is_validated() {
+        let toml = r#"
+[[outbounds]]
+tag = "hy2"
+type = "hysteria2"
+server = "example.com"
+password = "auth"
+obfs = "abc"
+[outbounds.tls]
+enabled = true
+
+[route]
+final = "hy2"
+"#;
+        match Config::parse_str(toml) {
+            Err(ConfigError::Invalid { context, .. }) => {
+                assert_eq!(context, "outbounds[hy2].obfs")
+            }
+            Err(other) => panic!("expected Invalid, got {other:?}"),
+            Ok(_) => panic!("short obfs password must be rejected"),
+        }
+    }
+    #[test]
+    fn http_and_mixed_inbound_tls_are_rejected() {
+        let http = r#"
+[[inbounds]]
+tag = "http-in"
+type = "http"
+listen_port = 18082
+tls.enabled = true
+tls.certificate_path = "tests/data/cert.pem"
+tls.key_path = "tests/data/key.pem"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(http), "inbounds[http-in].tls");
+
+        let mixed = r#"
+[[inbounds]]
+tag = "mixed-in"
+type = "mixed"
+listen_port = 18083
+tls.enabled = true
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(mixed), "inbounds[mixed-in].tls");
+    }
+
+    #[test]
+    fn outbound_detour_is_rejected() {
+        let toml = r#"
+[[outbounds]]
+tag = "proxy"
+type = "trojan"
+server = "127.0.0.1"
+server_port = 443
+password = "pw"
+tls.enabled = true
+detour = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "outbounds[proxy].detour");
     }
 }

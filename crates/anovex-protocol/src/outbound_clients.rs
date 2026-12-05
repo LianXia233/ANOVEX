@@ -254,14 +254,23 @@ impl Outbound for HttpOutbound {
             .dial_tcp(&self.server)
             .await
             .map_err(OutboundError::Io)?;
-        let host = target
-            .domain
-            .clone()
-            .ok_or_else(|| OutboundError::Invalid("http CONNECT requires a host".into()))?;
-        let mut request = format!(
-            "CONNECT {host}:{} HTTP/1.1\r\nHost: {host}:{}\r\n",
-            target.port, target.port
-        );
+        // Real-IP DNS / TUN targets arrive as IPs, not domains. Requiring a domain made the
+        // HTTP CONNECT outbound unusable outside domain-based routing.
+        let host = match (&target.domain, target.addr) {
+            (Some(domain), _) => domain.clone(),
+            (None, Some(addr)) => addr.ip().to_string(),
+            (None, None) => {
+                return Err(OutboundError::Invalid(
+                    "http CONNECT requires a host or address".into(),
+                ))
+            }
+        };
+        let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]:{}", target.port)
+        } else {
+            format!("{host}:{}", target.port)
+        };
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(user) = &self.username {
             use base64::Engine;
             let pass = self.password.clone().unwrap_or_default();

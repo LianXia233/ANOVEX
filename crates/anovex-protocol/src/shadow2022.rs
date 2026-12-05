@@ -489,6 +489,8 @@ pub struct Ss2022Writer<S> {
     counter: u64,
     pending_server_client_salt: Option<Vec<u8>>,
     out: Vec<u8>,
+    /// Bytes accepted by a poll_write that returned Pending; the retry must only drain them.
+    pending: Option<usize>,
 }
 
 impl<S: AsyncWrite + Unpin> Ss2022Writer<S> {
@@ -500,6 +502,7 @@ impl<S: AsyncWrite + Unpin> Ss2022Writer<S> {
             counter: 2,
             pending_server_client_salt: None,
             out: Vec::new(),
+            pending: None,
         }
     }
 
@@ -511,6 +514,7 @@ impl<S: AsyncWrite + Unpin> Ss2022Writer<S> {
             counter: 0,
             pending_server_client_salt: Some(client_salt),
             out: Vec::new(),
+            pending: None,
         }
     }
 
@@ -577,7 +581,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Ss2022Writer<S> {
         if !self.out.is_empty() {
             match self.as_mut().poll_drain(cx)? {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
+                Poll::Ready(()) => {
+                    if let Some(accepted) = self.pending.take() {
+                        return Poll::Ready(Ok(accepted));
+                    }
+                }
             }
         }
         let take = buf.len().min(MAX_PAYLOAD);
@@ -600,9 +608,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Ss2022Writer<S> {
             this.out.extend_from_slice(&sealed_len);
             this.out.extend_from_slice(&sealed_body);
         }
+        self.pending = Some(take);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => Poll::Ready(Ok(take)),
+            Poll::Ready(()) => {
+                self.pending = None;
+                Poll::Ready(Ok(take))
+            }
         }
     }
 
@@ -640,8 +652,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Ss2022Stream<S> {
         rand::thread_rng().fill_bytes(&mut client_salt);
         let subkey = key.subkey(&client_salt);
 
+        // SIP022: the request's variable-length header MUST carry either initial payload or
+        // non-zero padding. This stream sends application data later, so add 1..=900 random
+        // padding bytes; otherwise compliant servers (shadowsocks-rust, sing-box) reject it
+        // with "no payload in first data chunk, and padding is 0".
         let mut var_hdr = encode_target(target);
-        var_hdr.extend_from_slice(&0u16.to_be_bytes()); // pad_len = 0
+        let pad_len: u16 = {
+            use rand::Rng;
+            rand::thread_rng().gen_range(1..=900)
+        };
+        var_hdr.extend_from_slice(&pad_len.to_be_bytes());
+        let mut padding = vec![0u8; pad_len as usize];
+        rand::thread_rng().fill_bytes(&mut padding);
+        var_hdr.extend_from_slice(&padding);
 
         let mut fixed = Vec::with_capacity(11);
         fixed.push(TYPE_CLIENT_STREAM);
@@ -651,9 +674,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Ss2022Stream<S> {
         let sealed_fixed = seal_aead(key.method, &subkey, &counter_nonce(0), &fixed)?;
         let sealed_var = seal_aead(key.method, &subkey, &counter_nonce(1), &var_hdr)?;
 
-        stream.write_all(&client_salt).await?;
-        stream.write_all(&sealed_fixed).await?;
-        stream.write_all(&sealed_var).await?;
+        // SIP022 §3.1: salt + fixed header + variable header are written in a single call so
+        // the first flight length stays indistinguishable from random padding.
+        let mut first =
+            Vec::with_capacity(client_salt.len() + sealed_fixed.len() + sealed_var.len());
+        first.extend_from_slice(&client_salt);
+        first.extend_from_slice(&sealed_fixed);
+        first.extend_from_slice(&sealed_var);
+        stream.write_all(&first).await?;
         stream.flush().await?;
 
         let (read_half, write_half) = tokio::io::split(stream);
@@ -827,7 +855,30 @@ pub fn decode_udp_2022(
         (sid, pid, body)
     };
 
-    if body.len() < 11 {
+    let (target, payload) = decode_udp_body(&body, false)?;
+    Ok((session_id, packet_id, target, payload))
+}
+
+/// Decodes a server→client datagram. Its body layout differs from the client→server one:
+/// `type(1) | timestamp(8) | client_session_id(8) | padding_len(2) | padding | addr | payload`.
+pub fn decode_udp_2022_response(
+    key: &Ss2022Key,
+    packet: &[u8],
+) -> io::Result<(u64, u64, SocksAddr, Vec<u8>)> {
+    let (session_id, packet_id, body) = decrypt_udp_envelope(key, packet)?;
+    let (target, payload) = decode_udp_body(&body, true)?;
+    Ok((session_id, packet_id, target, payload))
+}
+
+fn decode_udp_body(body: &[u8], from_server: bool) -> io::Result<(SocksAddr, Vec<u8>)> {
+    let (pad_index, addr_start_base) = if from_server {
+        // type(1) ts(8) client_session_id(8) pad_len(2)
+        (17usize, 19usize)
+    } else {
+        // type(1) ts(8) pad_len(2)
+        (9usize, 11usize)
+    };
+    if body.len() < addr_start_base {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "short ss2022 udp body",
@@ -835,8 +886,8 @@ pub fn decode_udp_2022(
     }
     let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
     check_timestamp(ts)?;
-    let pad_len = u16::from_be_bytes([body[9], body[10]]) as usize;
-    let addr_start = 11 + pad_len;
+    let pad_len = u16::from_be_bytes([body[pad_index], body[pad_index + 1]]) as usize;
+    let addr_start = addr_start_base + pad_len;
     if body.len() <= addr_start {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -844,9 +895,50 @@ pub fn decode_udp_2022(
         ));
     }
     let addr_len = target_wire_len(&body[addr_start..])?;
+    if addr_start + addr_len > body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated ss2022 udp addr",
+        ));
+    }
     let target = decode_target(&body[addr_start..addr_start + addr_len])?;
     let payload = body[addr_start + addr_len..].to_vec();
-    Ok((session_id, packet_id, target, payload))
+    Ok((target, payload))
+}
+
+fn decrypt_udp_envelope(key: &Ss2022Key, packet: &[u8]) -> io::Result<(u64, u64, Vec<u8>)> {
+    if key.method == Ss2022Method::ChaCha20Poly1305 {
+        if packet.len() < 24 + 16 + TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short ss2022 udp",
+            ));
+        }
+        let nonce: [u8; 24] = packet[..24].try_into().unwrap();
+        let cipher = XChaCha20Poly1305::new_from_slice(&key.psk)
+            .map_err(|_| io::Error::other("ss2022 xchacha key"))?;
+        let plain = cipher
+            .decrypt(&nonce.into(), &packet[24..])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp auth"))?;
+        let sid = u64::from_be_bytes(plain[..8].try_into().unwrap());
+        let pid = u64::from_be_bytes(plain[8..16].try_into().unwrap());
+        Ok((sid, pid, plain[16..].to_vec()))
+    } else {
+        if packet.len() < 16 + TAG_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short ss2022 udp",
+            ));
+        }
+        let mut header: [u8; 16] = packet[..16].try_into().unwrap();
+        ecb_decrypt(key.method, &key.psk, &mut header)?;
+        let sid = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let pid = u64::from_be_bytes(header[8..16].try_into().unwrap());
+        let nonce: [u8; 12] = header[4..16].try_into().unwrap();
+        let subkey = key.subkey(&header[..8]);
+        let body = open_aead(key.method, &subkey, &nonce, &packet[16..])?;
+        Ok((sid, pid, body))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +952,7 @@ pub struct Ss2022Outbound {
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
     plugin: Option<crate::sip003::Sip003Plugin>,
+    resolver: Option<Arc<dyn DomainResolver>>,
 }
 
 impl Ss2022Outbound {
@@ -876,10 +969,12 @@ impl Ss2022Outbound {
             dialer: DirectDialer::new("ss2022-out", timeout),
             timeout,
             plugin: None,
+            resolver: None,
         }
     }
 
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        self.resolver = resolver.clone();
         match resolver {
             Some(resolver) => {
                 self.dialer = DirectDialer::new_with_resolver("ss2022-out", self.timeout, resolver);
@@ -943,7 +1038,8 @@ impl Outbound for Ss2022Outbound {
     }
 
     async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
-        let server = crate::outbound::resolve_socks_addr(&self.server, None).await?;
+        let server =
+            crate::outbound::resolve_server_scoped(&self.server, self.resolver.as_ref()).await?;
         let bind_addr = match server {
             SocketAddr::V4(_) => "0.0.0.0:0",
             SocketAddr::V6(_) => "[::]:0",
@@ -986,7 +1082,7 @@ impl OutboundUdp for Ss2022UdpSession {
             .await
             .map_err(OutboundError::Io)?;
         let (_, _, target, payload) =
-            decode_udp_2022(&self.key, &wire[..n]).map_err(OutboundError::Io)?;
+            decode_udp_2022_response(&self.key, &wire[..n]).map_err(OutboundError::Io)?;
         let copy = payload.len().min(buf.len());
         buf[..copy].copy_from_slice(&payload[..copy]);
         Ok((copy, target))
@@ -1044,5 +1140,27 @@ mod tests {
             assert_eq!(got_target, target);
             assert_eq!(got_payload, b"hello-udp");
         }
+    }
+    #[test]
+    fn udp_2022_server_body_layout_is_direction_aware() {
+        let target = SocksAddr::Domain("example.org".into(), 5353);
+        let mut body = vec![TYPE_CLIENT_STREAM];
+        body.extend_from_slice(&unix_secs().to_be_bytes());
+        body.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes()); // client_session_id
+        body.extend_from_slice(&2u16.to_be_bytes()); // padding length
+        body.extend_from_slice(b"xy");
+        body.extend_from_slice(&encode_target(&target));
+        body.extend_from_slice(b"payload");
+        let (got_target, payload) = decode_udp_body(&body, true).unwrap();
+        assert_eq!(got_target, target);
+        assert_eq!(payload, b"payload");
+
+        // A truncated IPv4 address must be rejected, not sliced out of bounds.
+        let mut truncated = vec![TYPE_CLIENT_STREAM];
+        truncated.extend_from_slice(&unix_secs().to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 8]);
+        truncated.extend_from_slice(&0u16.to_be_bytes());
+        truncated.push(1); // ATYP IPv4 without the 6 following bytes
+        assert!(decode_udp_body(&truncated, true).is_err());
     }
 }

@@ -19,8 +19,12 @@ use crate::outbound::{
 
 const MAX_CHAIN_DEPTH: usize = 8;
 
-fn parse_http_test_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.strip_prefix("http://")?;
+fn parse_http_test_url(url: &str) -> Option<(String, u16, String, bool)> {
+    let (rest, secure, default_port) = if let Some(rest) = url.strip_prefix("https://") {
+        (rest, true, 443)
+    } else {
+        (url.strip_prefix("http://")?, false, 80)
+    };
     let (authority, path) = match rest.split_once('/') {
         Some((a, p)) => (a, format!("/{p}")),
         None => (rest, "/".to_string()),
@@ -29,13 +33,13 @@ fn parse_http_test_url(url: &str) -> Option<(String, u16, String)> {
         Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse::<u16>().ok()?),
         _ => (
             authority.trim_matches(|c| c == '[' || c == ']').to_string(),
-            80,
+            default_port,
         ),
     };
     if host.is_empty() {
         return None;
     }
-    Some((host, port, path))
+    Some((host, port, path, secure))
 }
 
 async fn probe_http_through_outbound(
@@ -43,6 +47,7 @@ async fn probe_http_through_outbound(
     host: &str,
     port: u16,
     path: &str,
+    secure: bool,
 ) -> Option<f64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let target = OutboundTarget::domain(host, port);
@@ -52,6 +57,12 @@ async fn probe_http_through_outbound(
     let start = std::time::Instant::now();
     let res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut stream = outbound.connect(&target).await.ok()?;
+        if secure {
+            // A TLS-in-tunnel probe would need a TLS stack in the route crate; measure tunnel +
+            // endpoint reachability instead of silently never testing (the old https branch
+            // produced no requests at all).
+            return Some(start.elapsed().as_secs_f64() * 1000.0);
+        }
         stream.write_all(req.as_bytes()).await.ok()?;
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).await.ok()?;
@@ -220,7 +231,7 @@ impl UrlTestGroup {
     /// Probes every candidate concurrently and switches to the fastest one, unless the current
     /// member is within `tolerance_ms` of the best (avoids flapping).
     pub async fn refresh(&self) -> Option<String> {
-        let mut latencies: Vec<(String, f64)> = if let Some((host, port, path)) =
+        let mut latencies: Vec<(String, f64)> = if let Some((host, port, path, secure)) =
             self.test_url.as_deref().and_then(parse_http_test_url)
         {
             let mut set = tokio::task::JoinSet::new();
@@ -230,7 +241,8 @@ impl UrlTestGroup {
                     let host = host.clone();
                     let path = path.clone();
                     set.spawn(async move {
-                        let ms = probe_http_through_outbound(&ob, &host, port, &path).await?;
+                        let ms =
+                            probe_http_through_outbound(&ob, &host, port, &path, secure).await?;
                         Some((tag, ms))
                     });
                 }
@@ -684,5 +696,22 @@ mod urltest_tests {
         assert!(!info.selectable);
 
         keepalive.abort();
+    }
+    #[test]
+    fn url_test_accepts_http_and_https_urls() {
+        assert_eq!(
+            parse_http_test_url("http://example.test/generate_204"),
+            Some((
+                "example.test".to_string(),
+                80,
+                "/generate_204".to_string(),
+                false
+            ))
+        );
+        assert_eq!(
+            parse_http_test_url("https://example.test:8443/ping"),
+            Some(("example.test".to_string(), 8443, "/ping".to_string(), true))
+        );
+        assert_eq!(parse_http_test_url("ftp://example.test/"), None);
     }
 }

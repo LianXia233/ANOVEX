@@ -2,7 +2,7 @@
 //! router, so anovex can act as a Shadowsocks server without any external core.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,10 +66,9 @@ impl Inbound for ShadowsocksInbound {
                 addr: addr.to_string(),
                 source,
             })?;
-        let udp_bind = match addr.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), addr.port()),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port()),
-        };
+        // Bind UDP on the same address the operator configured. Expanding a loopback-only
+        // listener to 0.0.0.0/:: would silently expose an unauthenticated UDP relay.
+        let udp_bind = SocketAddr::new(addr.ip(), addr.port());
         let udp = UdpSocket::bind(udp_bind)
             .await
             .map_err(|source| InboundError::Bind {

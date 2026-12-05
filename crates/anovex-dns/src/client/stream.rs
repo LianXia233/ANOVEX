@@ -257,7 +257,7 @@ where
         let mut len_buf = [0u8; 2];
         stream.read_exact(&mut len_buf).await?;
         let len = u16::from_be_bytes(len_buf) as usize;
-        if !(12..=8192).contains(&len) {
+        if len < 12 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid DNS response length",

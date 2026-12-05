@@ -193,7 +193,8 @@ impl ClientHelloBuilder {
                 }
                 ExtKind::PskModes => vec![0x01, 0x01],
                 ExtKind::SupportedVersions => ext_supported_versions(self.fingerprint, self.grease),
-                ExtKind::CompressCertificate => vec![0x01, 0x00, 0x02],
+                // RFC 8879: u16 algorithms length followed by u16 algorithm ids (brotli, zlib).
+                ExtKind::CompressCertificate => vec![0x00, 0x04, 0x00, 0x01, 0x00, 0x02],
                 ExtKind::RecordSizeLimit => vec![0x40, 0x00],
                 ExtKind::KeyShare => {
                     ext_key_share(self.fingerprint, self.grease, public.as_bytes())

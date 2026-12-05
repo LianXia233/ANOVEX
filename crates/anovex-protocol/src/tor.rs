@@ -39,9 +39,16 @@ impl TorOutbound {
             .connect_timeout
             .map(|d| d.get())
             .unwrap_or_else(|| Duration::from_secs(10));
+        // The SocksPort is normally configured as an IP literal (`127.0.0.1`). Keep it an IP so
+        // the strict node-domain resolver is never asked to resolve it; only genuine hostnames
+        // go through the profile's proxy-server nameserver.
+        let socks = match server.parse::<std::net::IpAddr>() {
+            Ok(ip) => SocksAddr::new_ip(ip, port),
+            Err(_) => SocksAddr::new_domain(server, port),
+        };
         Self {
             tag: tag.into(),
-            socks: SocksAddr::new_domain(server, port),
+            socks,
             dialer: anovex_common::dial::DirectDialer::new("tor-out", timeout),
             timeout,
         }
@@ -159,5 +166,37 @@ impl Outbound for TorOutbound {
         Err(OutboundError::NotSupported(
             "tor outbound does not support UDP (Tor SocksPort is TCP-only)".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_literal_socks_port_is_not_treated_as_a_domain() {
+        let opts = TorOutboundOptions {
+            server: Some("127.0.0.1".to_string()),
+            server_port: Some(9050),
+            ..Default::default()
+        };
+        let outbound = TorOutbound::new("tor-out", &opts);
+        assert!(outbound.socks.is_ip());
+        assert_eq!(
+            outbound.socks.as_socket_addr().unwrap().to_string(),
+            "127.0.0.1:9050"
+        );
+    }
+
+    #[test]
+    fn hostname_socks_port_stays_a_domain() {
+        let opts = TorOutboundOptions {
+            server: Some("tor.internal".to_string()),
+            server_port: None,
+            ..Default::default()
+        };
+        let outbound = TorOutbound::new("tor-out", &opts);
+        assert!(outbound.socks.is_domain());
+        assert_eq!(outbound.socks.port(), 9050);
     }
 }

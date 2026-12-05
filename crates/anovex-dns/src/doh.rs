@@ -60,7 +60,7 @@ async fn get_query(State(state): State<Arc<DohState>>, Query(params): Query<DohG
 }
 
 async fn post_query(State(state): State<Arc<DohState>>, body: Bytes) -> Response {
-    if body.len() > 4096 {
+    if body.len() > 65535 {
         return (StatusCode::PAYLOAD_TOO_LARGE, "dns message too large").into_response();
     }
     answer(&state, &body).await

@@ -185,7 +185,7 @@ fn build_client_hello(password: &str, server_name: &str) -> Result<Vec<u8>, Shad
     );
     // key_share (0x0033): x25519 with 32 random bytes (shape only; decoy discusses real TLS)
     let mut key_share = Vec::new();
-    key_share.extend_from_slice(&[0x00, 0x26]); // client_shares length
+    key_share.extend_from_slice(&[0x00, 0x24]); // client_shares length: group(2)+len(2)+key(32)
     key_share.extend_from_slice(&[0x00, 0x1d]); // x25519
     key_share.extend_from_slice(&[0x00, 0x20]); // key length 32
     let mut pubkey = [0u8; 32];
@@ -194,7 +194,7 @@ fn build_client_hello(password: &str, server_name: &str) -> Result<Vec<u8>, Shad
     push_extension(&mut extensions, 0x0033, &key_share);
     // ALPN http/1.1 to look like normal browser traffic
     let mut alpn = Vec::new();
-    alpn.extend_from_slice(&[0x00, 0x08]);
+    alpn.extend_from_slice(&[0x00, 0x09]); // protocol_name_list length: 1-byte len + "http/1.1"
     alpn.push(8);
     alpn.extend_from_slice(b"http/1.1");
     push_extension(&mut extensions, 0x0010, &alpn);
@@ -731,6 +731,50 @@ mod tests {
         assert_eq!(hello[SESSION_ID_LEN_INDEX], SESSION_ID_SIZE as u8);
         let record_len = u16::from_be_bytes([hello[3], hello[4]]) as usize;
         assert_eq!(hello.len(), TLS_HEADER + record_len);
+    }
+
+    #[test]
+    fn client_hello_extension_lengths_are_self_consistent() {
+        // A real decoy TLS stack parses these length fields strictly (Go crypto/tls rejects a
+        // mismatched list length outright), so assert the inner bodies are well-formed.
+        let hello = build_client_hello("password", "example.com").unwrap();
+        let mut cursor = TLS_HEADER + 4; // record header + handshake header
+        cursor += 2 + 32; // legacy_version + random
+        let sid_len = hello[cursor] as usize;
+        cursor += 1 + sid_len;
+        let cipher_len = u16::from_be_bytes([hello[cursor], hello[cursor + 1]]) as usize;
+        cursor += 2 + cipher_len;
+        let comp_len = hello[cursor] as usize;
+        cursor += 1 + comp_len;
+        let ext_total = u16::from_be_bytes([hello[cursor], hello[cursor + 1]]) as usize;
+        cursor += 2;
+        assert_eq!(cursor + ext_total, hello.len());
+
+        let mut saw_key_share = false;
+        let mut saw_alpn = false;
+        while cursor < hello.len() {
+            let ext_type = u16::from_be_bytes([hello[cursor], hello[cursor + 1]]);
+            let ext_len = u16::from_be_bytes([hello[cursor + 2], hello[cursor + 3]]) as usize;
+            let body = &hello[cursor + 4..cursor + 4 + ext_len];
+            match ext_type {
+                0x0033 => {
+                    let list_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    assert_eq!(list_len, body.len() - 2, "key_share list length");
+                    let key_len = u16::from_be_bytes([body[4], body[5]]) as usize;
+                    assert_eq!(key_len, 32);
+                    saw_key_share = true;
+                }
+                0x0010 => {
+                    let list_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    assert_eq!(list_len, body.len() - 2, "ALPN protocol list length");
+                    assert_eq!(body[2] as usize, body.len() - 3);
+                    saw_alpn = true;
+                }
+                _ => {}
+            }
+            cursor += 4 + ext_len;
+        }
+        assert!(saw_key_share && saw_alpn);
     }
 
     #[test]

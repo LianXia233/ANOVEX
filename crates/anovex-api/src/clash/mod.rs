@@ -713,10 +713,7 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         if addr.is_empty() {
             continue;
         }
-        if tag.starts_with("direct")
-            || tag.starts_with("fb")
-            || tag.contains("fallback")
-        {
+        if tag.starts_with("direct") || tag.starts_with("fb") || tag.contains("fallback") {
             continue;
         }
         if !nameserver_list.iter().any(|a| a == addr) {

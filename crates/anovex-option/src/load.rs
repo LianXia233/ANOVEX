@@ -231,11 +231,20 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
         &nested_tables(old.raw.get("route"), "rule_set"),
         &nested_tables(new.raw.get("route"), "rule_set"),
     );
+    // The runtime has no component-level reconfiguration: route rules, DNS upstreams/rules,
+    // testing/recovery settings and even an updated outbound's server/password/TLS cannot be
+    // swapped into the live objects. Reporting "hot applied" for these would be false, so any
+    // real change requires a restart.
     diff.requires_restart = !diff.inbounds.is_empty()
-        || diff
-            .outbounds
-            .iter()
-            .any(|c| c.change != ChangeKind::Updated);
+        || !diff.outbounds.is_empty()
+        || !diff.dns_servers.is_empty()
+        || !diff.rule_sets.is_empty()
+        || diff.log
+        || diff.dns
+        || diff.route
+        || diff.experimental
+        || diff.testing
+        || diff.recovery;
     diff
 }
 

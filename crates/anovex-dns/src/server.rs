@@ -288,7 +288,7 @@ impl DnsServer {
                 Err(_) => return Ok(()),
             }
             let len = u16::from_be_bytes(len_buf) as usize;
-            if !(12..=4096).contains(&len) {
+            if len < 12 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid DNS message length",

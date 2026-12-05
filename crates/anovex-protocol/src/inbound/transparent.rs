@@ -334,6 +334,29 @@ fn enable_orig_dst(socket: &Socket, ipv4: bool) {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn enable_orig_dst(_socket: &Socket, _ipv4: bool) {}
 
+/// Decodes the cmsg payload produced by `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`.
+///
+/// The kernel emits a complete `sockaddr_in` / `sockaddr_in6`, not an address+port pair:
+/// IPv4 = family(2) port(2) addr(4); IPv6 = family(2) port(2) flowinfo(4) addr(16). Reading
+/// the payload as `[port][addr]` (the previous bug) decoded the family bytes as the port and
+/// shifted the address by two, so every transparent UDP flow dialed a garbage destination.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_original_dst_payload(level: libc::c_int, payload: &[u8]) -> Option<SocketAddr> {
+    if level == libc::SOL_IP && payload.len() >= 8 {
+        let port = u16::from_be_bytes([payload[2], payload[3]]);
+        let ip = std::net::Ipv4Addr::new(payload[4], payload[5], payload[6], payload[7]);
+        return Some(SocketAddr::from((ip, port)));
+    }
+    if level == libc::SOL_IPV6 && payload.len() >= 24 {
+        let port = u16::from_be_bytes([payload[2], payload[3]]);
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&payload[8..24]);
+        let ip = std::net::Ipv6Addr::from(octets);
+        return Some(SocketAddr::from((ip, port)));
+    }
+    None
+}
+
 /// Receives one UDP datagram together with the kernel-provided original destination from
 /// `IP_RECVORIGDSTADDR` (IPv4 cmsg level SOL_IP type 20) or `IPV6_RECVORIGDSTADDR` (level
 /// SOL_IPV6 type 74). Returns `None` when no original-destination cmsg is present (e.g. an
@@ -395,29 +418,13 @@ fn recv_from_orig_dst(
         // before reading. Using cmsg_len directly could read past this cmsg's payload.
         let payload_len =
             (c.cmsg_len as usize).saturating_sub(std::mem::size_of::<libc::cmsghdr>());
-        if c.cmsg_level == libc::SOL_IP && c.cmsg_type == 20 {
-            // struct in_addr + sin_port laid out as sockaddr_in without family.
-            // SAFETY: payload_len >= 6 guarantees data[0..6] is inside this cmsg's
-            // kernel-written payload; `octets` is a live 4-byte destination and the
-            // source range is non-overlapping with it.
-            if payload_len >= std::mem::size_of::<libc::in_addr>() + 2 {
-                let port = u16::from_be_bytes(unsafe { [*(data), *(data.add(1))] });
-                let mut octets = [0u8; 4];
-                unsafe { std::ptr::copy_nonoverlapping(data.add(2), octets.as_mut_ptr(), 4) };
-                let ip = std::net::Ipv4Addr::from(octets);
-                original = Some(SocketAddr::from((ip, port)));
-            }
-        } else if c.cmsg_level == libc::SOL_IPV6
-            && c.cmsg_type == 74
-            && payload_len >= std::mem::size_of::<libc::in6_addr>() + 2
+        if (c.cmsg_level == libc::SOL_IP && c.cmsg_type == 20)
+            || (c.cmsg_level == libc::SOL_IPV6 && c.cmsg_type == 74)
         {
-            // SAFETY: payload_len >= 18 guarantees data[0..18] is inside this cmsg's
-            // kernel-written payload; `octets` is a live, non-overlapping 16-byte dest.
-            let port = u16::from_be_bytes(unsafe { [*(data), *(data.add(1))] });
-            let mut octets = [0u8; 16];
-            unsafe { std::ptr::copy_nonoverlapping(data.add(2), octets.as_mut_ptr(), 16) };
-            let ip = std::net::Ipv6Addr::from(octets);
-            original = Some(SocketAddr::from((ip, port)));
+            // SAFETY: `data` points at this cmsg's payload inside `control`, and `payload_len`
+            // was derived from `cmsg_len`, so the slice stays within the kernel-written cmsg.
+            let payload = unsafe { std::slice::from_raw_parts(data, payload_len) };
+            original = parse_original_dst_payload(c.cmsg_level, payload);
         }
         // SAFETY: cmsg is a valid header returned by CMSG_FIRSTHDR/NXTHDR for `msg`;
         // NXTHDR advances within the same control buffer or returns null.
@@ -574,6 +581,35 @@ fn companion_ipv6_addr(addr: SocketAddr) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn original_dst_payload_uses_full_sockaddr_layout() {
+        // struct sockaddr_in { family, port, addr }
+        let mut v4 = vec![0u8; 16];
+        v4[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+        v4[2..4].copy_from_slice(&5353u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            parse_original_dst_payload(libc::SOL_IP, &v4),
+            Some("1.2.3.4:5353".parse().unwrap())
+        );
+
+        // struct sockaddr_in6 { family, port, flowinfo, addr, scope_id }
+        let mut v6 = vec![0u8; 28];
+        v6[..2].copy_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+        v6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        let addr: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        v6[8..24].copy_from_slice(&addr.octets());
+        assert_eq!(
+            parse_original_dst_payload(libc::SOL_IPV6, &v6),
+            Some("[2001:db8::1]:443".parse().unwrap())
+        );
+
+        // A truncated payload must be rejected instead of reading past it.
+        assert_eq!(parse_original_dst_payload(libc::SOL_IP, &v4[..6]), None);
+        assert_eq!(parse_original_dst_payload(libc::SOL_IPV6, &v6[..18]), None);
+    }
 
     #[test]
     fn companion_ipv6_only_for_ipv4_wildcard() {

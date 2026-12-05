@@ -63,7 +63,9 @@ peer_endpoint = "127.0.0.1:51820"
 }
 
 #[test]
-fn reality_config_parses_and_validates() {
+fn standalone_reality_outbound_is_rejected_honestly() {
+    // REALITY is a TLS layer, not a standalone outbound. The old private handshake only worked
+    // against this project's own mock and ignored the target; users must use vless.tls.reality.
     let cfg_text = format!(
         r#"
 [[outbounds]]
@@ -74,21 +76,18 @@ public_key = "{KEY_B}"
 server_name = "www.microsoft.com"
 server = "127.0.0.1"
 server_port = 443
-fingerprint = "chrome"
-alpn = ["h2", "http/1.1"]
 
 [route]
 final = "reality"
 "#
     );
-    let cfg = Config::parse_str(&cfg_text).expect("reality config parses");
-    cfg.validate().expect("reality config validates");
-    let ob = cfg
-        .outbounds
-        .iter()
-        .find(|o| o.tag == "reality")
-        .expect("reality outbound");
-    assert_eq!(ob.outbound_type(), "reality");
+    match Config::parse_str(&cfg_text) {
+        Err(anovex_option::ConfigError::Unsupported { context, .. }) => {
+            assert_eq!(context, "outbounds[reality]")
+        }
+        Err(other) => panic!("expected Unsupported, got {other:?}"),
+        Ok(_) => panic!("standalone reality outbound must be rejected"),
+    }
 }
 
 #[test]
@@ -116,7 +115,7 @@ final = "direct"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn wireguard_and_reality_outbounds_build_into_runtime() {
+async fn wireguard_outbound_builds_into_runtime() {
     let socks_port = free_port();
     let cfg_text = format!(
         r#"
@@ -135,15 +134,6 @@ peer_endpoint = "127.0.0.1:51820"
 local_address = ["10.0.0.2/32"]
 
 [[outbounds]]
-tag = "reality"
-type = "reality"
-private_key = "{KEY_A}"
-public_key = "{KEY_B}"
-server_name = "www.microsoft.com"
-server = "127.0.0.1"
-server_port = 443
-
-[[outbounds]]
 tag = "direct"
 type = "direct"
 
@@ -153,10 +143,10 @@ final = "direct"
     );
     let cfg = Config::parse_str(&cfg_text).expect("config parses");
     cfg.validate().expect("config validates");
-    // Building constructs both outbounds (key parsing, endpoint parsing) but does not dial them.
+    // Building constructs the outbound (key parsing, endpoint parsing) but does not dial it.
     let runtime = anovex_runtime::Runtime::start(&cfg)
         .await
-        .expect("runtime starts with wireguard + reality outbounds assembled");
+        .expect("runtime starts with the wireguard outbound assembled");
     runtime.shutdown();
     runtime.wait().await;
 }

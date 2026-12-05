@@ -16,12 +16,23 @@ use tokio::net::UdpSocket;
 pub struct DirectUdpSession {
     socket: UdpSocket,
     resolver: Option<Arc<DnsEngine>>,
+    /// Direct-outbound `override_address`/`override_port`. The UDP session must apply the same
+    /// rewrite as TCP; otherwise a TUN/transparent setup can send the rewritten target's reply
+    /// straight back into the tunnel (routing loop + fd exhaustion).
+    override_address: Option<IpAddr>,
+    override_port: Option<u16>,
 }
 
 #[async_trait]
 impl OutboundUdp for DirectUdpSession {
     async fn send_to(&self, data: &[u8], target: &SocksAddr) -> Result<(), OutboundError> {
-        let addr = resolve_socks_addr(target, self.resolver.as_ref()).await?;
+        let mut addr = resolve_socks_addr(target, self.resolver.as_ref()).await?;
+        if let Some(ip) = self.override_address {
+            addr.set_ip(ip);
+        }
+        if let Some(port) = self.override_port {
+            addr.set_port(port);
+        }
         self.socket.send_to(data, addr).await?;
         Ok(())
     }
@@ -30,6 +41,35 @@ impl OutboundUdp for DirectUdpSession {
         let (n, from) = self.socket.recv_from(buf).await?;
         Ok((n, SocksAddr::Ip(from.ip(), from.port())))
     }
+}
+
+/// Resolves an outbound server address using only the profile's proxy-server nameserver.
+/// Literal IPs bypass resolution; a domain with no configured resolver fails closed instead of
+/// falling back to the system resolver (which would leak the node domain / risk a proxy loop).
+pub(crate) async fn resolve_server_scoped(
+    target: &SocksAddr,
+    resolver: Option<&Arc<dyn anovex_common::dial::DomainResolver>>,
+) -> Result<SocketAddr, OutboundError> {
+    if let Some(addr) = target.as_socket_addr() {
+        return Ok(addr);
+    }
+    let host = target.host_string();
+    let port = target.port();
+    let Some(resolver) = resolver else {
+        return Err(OutboundError::Resolve(format!(
+            "refusing to resolve `{host}` through the system resolver: this profile has no \
+             proxy-server nameserver"
+        )));
+    };
+    let addrs = resolver
+        .resolve(&host, port)
+        .await
+        .map_err(|e| OutboundError::Resolve(format!("resolve `{host}`: {e}")))?;
+    addrs.into_iter().next().ok_or_else(|| {
+        OutboundError::Resolve(format!(
+            "proxy-server nameserver returned no address for `{host}`"
+        ))
+    })
 }
 
 /// Resolves a SocksAddr to a concrete socket address using the attached DNS engine when present.
@@ -133,6 +173,11 @@ impl Outbound for DirectOutbound {
         Ok(Box::new(DirectUdpSession {
             socket,
             resolver: self.dns.clone(),
+            override_address: self
+                .override_address
+                .as_deref()
+                .and_then(|raw| raw.parse::<IpAddr>().ok()),
+            override_port: self.override_port,
         }))
     }
 }
@@ -167,5 +212,36 @@ impl Outbound for BlockOutbound {
 
     async fn connect_udp(&self, _target: &OutboundTarget) -> Result<UdpSocket, OutboundError> {
         Err(OutboundError::Blocked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_udp_session_applies_override() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let session = DirectUdpSession {
+            socket,
+            resolver: None,
+            override_address: Some(target.ip()),
+            override_port: Some(target.port()),
+        };
+        session
+            .send_to(
+                b"override",
+                &SocksAddr::new_ip("192.0.2.1".parse().unwrap(), 9),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buf))
+            .await
+            .expect("override datagram must arrive")
+            .unwrap();
+        assert_eq!(&buf[..n], b"override");
     }
 }

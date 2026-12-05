@@ -1735,7 +1735,12 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                 }
             }
         }
-        if !applied && patch.get("tun").and_then(|v| v.as_bool()).unwrap_or_else(|| super::has_tun(state)) {
+        if !applied
+            && patch
+                .get("tun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| super::has_tun(state))
+        {
             warnings.push(format!("TUN 未启用，协议栈 `{stack}` 将在启用 TUN 时生效"));
         }
     }
@@ -2025,12 +2030,18 @@ const EDITABLE_SECTIONS: [(&str, &str); 7] = [
     ("route", "route"),
 ];
 
-pub(crate) async fn config_sections_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn config_sections_get(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+) -> Response {
     if !s.authorized_rest(&headers) {
         return deny();
     }
     let cfg = super::config_json(&s);
-    let experimental = cfg.get("experimental").cloned().unwrap_or_else(|| json!({}));
+    let experimental = cfg
+        .get("experimental")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     Json(json!({
         "log": cfg.get("log").cloned().unwrap_or_else(|| json!({})),
         "testing": cfg.get("testing").cloned().unwrap_or_else(|| json!({})),
@@ -2067,7 +2078,10 @@ pub(crate) async fn config_sections_put(
     }
 }
 
-fn merge_toml_table(target: &mut toml::Table, patch: &serde_json::Map<String, Value>) -> Result<(), String> {
+fn merge_toml_table(
+    target: &mut toml::Table,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
     for (key, value) in patch {
         match value {
             Value::Null => {
@@ -2136,8 +2150,7 @@ pub(crate) fn apply_config_sections(state: &ClashState, body: &Value) -> Result<
         return Ok(json!({"ok": true, "restartRequired": false}));
     }
     let merged = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
-    let config =
-        anovex_option::Config::parse_str(&merged).map_err(|e| format!("配置无效: {e}"))?;
+    let config = anovex_option::Config::parse_str(&merged).map_err(|e| format!("配置无效: {e}"))?;
     config
         .validate()
         .map_err(|e| format!("配置校验失败: {e}"))?;
@@ -3239,8 +3252,8 @@ fn apply_mixin_overlay(state: &ClashState, text: &str) -> Result<String, String>
     };
     let merged_text =
         toml::to_string_pretty(&merged_table).map_err(|e| format!("序列化失败: {e}"))?;
-    let config =
-        anovex_option::Config::parse_str(&merged_text).map_err(|e| format!("混入后配置无效: {e}"))?;
+    let config = anovex_option::Config::parse_str(&merged_text)
+        .map_err(|e| format!("混入后配置无效: {e}"))?;
     config
         .validate()
         .map_err(|e| format!("混入后配置校验失败: {e}"))?;
@@ -3897,9 +3910,9 @@ mod probe_target_tests {
     }
 
     #[test]
-    fn dns_json_to_toml_skips_empty_collections_and_rejects_null() {
+    fn dns_json_to_toml_skips_empty_collections_and_nested_nulls() {
         let v: Value = serde_json::from_str(
-            r#"{"servers":[],"groups":{},"rules":[{"tag":"x"}],"final":"ns-0"}"#,
+            r#"{"servers":[],"groups":{},"rules":[{"tag":"x"}],"final":"ns-0","timeout":null}"#,
         )
         .unwrap();
         let t = super::dns_json_to_toml(&v)
@@ -3909,11 +3922,14 @@ mod probe_target_tests {
             .clone();
         assert!(!t.contains_key("servers"), "empty arrays must be skipped");
         assert!(!t.contains_key("groups"), "empty objects must be skipped");
+        assert!(
+            !t.contains_key("timeout"),
+            "untouched optional fields arrive as null and must be skipped"
+        );
         assert!(t.contains_key("rules"));
         assert_eq!(t.get("final").unwrap().as_str(), Some("ns-0"));
+        // TOML has no null value at all, so a top-level null is still an error.
         assert!(super::dns_json_to_toml(&Value::Null).is_err());
-        let with_null: Value = serde_json::from_str(r#"{"a":null}"#).unwrap();
-        assert!(super::dns_json_to_toml(&with_null).is_err());
     }
 
     const MIN_CONFIG: &str = r#"

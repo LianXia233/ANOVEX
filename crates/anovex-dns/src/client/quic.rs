@@ -30,7 +30,7 @@ pub struct QuicTransport {
     timeout: Duration,
     client_config: ClientConfig,
     connector: Option<Arc<dyn DatagramConnector>>,
-    endpoint: Mutex<Option<Endpoint>>,
+    endpoint: Mutex<Option<(Endpoint, bool)>>,
     connection: Mutex<Option<Connection>>,
 }
 
@@ -122,26 +122,38 @@ impl QuicTransport {
         }
         let host = self.server.host_string();
         let port = self.server.port();
-        let mut addrs = tokio::net::lookup_host((host.clone(), port))
+        let addrs = tokio::net::lookup_host((host.clone(), port))
             .await
             .map_err(|e| DnsError::Io(format!("resolve DoQ server `{host}`: {e}")))?;
-        addrs
-            .next()
+        let all: Vec<_> = addrs.collect();
+        // Prefer IPv4 unless the upstream is IPv6-only: the endpoint is bound to the matching
+        // family (a v4-bound QUIC endpoint rejects v6 destinations with EINVAL).
+        all.iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| all.first())
+            .copied()
             .ok_or_else(|| DnsError::Io(format!("DoQ server `{host}` resolved to no address")))
     }
 
-    async fn endpoint(&self) -> Result<Endpoint, DnsError> {
+    async fn endpoint(&self, target: std::net::SocketAddr) -> Result<Endpoint, DnsError> {
+        let want_v4 = target.is_ipv4();
         let mut guard = self.endpoint.lock().await;
-        if let Some(endpoint) = guard.as_ref() {
-            return Ok(endpoint.clone());
+        if let Some((endpoint, is_v4)) = guard.as_ref() {
+            if *is_v4 == want_v4 {
+                return Ok(endpoint.clone());
+            }
         }
-        let bind: std::net::SocketAddr = "0.0.0.0:0"
-            .parse()
-            .expect("literal wildcard address is valid");
+        let bind: std::net::SocketAddr = if want_v4 {
+            "0.0.0.0:0"
+                .parse()
+                .expect("literal wildcard address is valid")
+        } else {
+            "[::]:0".parse().expect("literal wildcard address is valid")
+        };
         let mut endpoint = Endpoint::client(bind)
             .map_err(|e| DnsError::Io(format!("create DoQ endpoint: {e}")))?;
         endpoint.set_default_client_config(self.client_config.clone());
-        *guard = Some(endpoint.clone());
+        *guard = Some((endpoint.clone(), want_v4));
         Ok(endpoint)
     }
 
@@ -157,7 +169,8 @@ impl QuicTransport {
         let (endpoint, addr) = if let Some(connector) = &self.connector {
             detour_quic_endpoint(connector, &self.server, self.client_config.clone()).await?
         } else {
-            (self.endpoint().await?, self.resolve_server().await?)
+            let addr = self.resolve_server().await?;
+            (self.endpoint(addr).await?, addr)
         };
         let connecting = endpoint
             .connect(addr, &self.server_name)
@@ -176,7 +189,13 @@ impl QuicTransport {
     }
 
     async fn exchange_once(&self, conn: &Connection, query: &Message) -> Result<Message, DnsError> {
-        let bytes = query.to_bytes();
+        // RFC 9250 §4.2.1: DoQ messages carry Message ID 0 (the stream already identifies the
+        // query). Sending the engine's random ID makes compliant servers reply with 0 and the
+        // ID check then rejects every response.
+        let original_id = query.header.id;
+        let mut wire_query = query.clone();
+        wire_query.header.id = 0;
+        let bytes = wire_query.to_bytes();
         let io_fut = async {
             let (mut send, mut recv) = conn
                 .open_bi()
@@ -193,7 +212,7 @@ impl QuicTransport {
                 .await
                 .map_err(|e| io::Error::other(format!("read DoQ response length: {e}")))?;
             let len = u16::from_be_bytes(len_buf) as usize;
-            if !(12..=8192).contains(&len) {
+            if len < 12 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid DoQ response length {len}"),
@@ -210,8 +229,9 @@ impl QuicTransport {
             Ok(Err(e)) => return Err(DnsError::Io(e.to_string())),
             Err(_) => return Err(DnsError::Timeout),
         };
-        let response = Message::parse(&body).map_err(|e| DnsError::Protocol(e.to_string()))?;
-        verify_response(query, &response)?;
+        let mut response = Message::parse(&body).map_err(|e| DnsError::Protocol(e.to_string()))?;
+        verify_response(&wire_query, &response)?;
+        response.header.id = original_id;
         Ok(response)
     }
 }

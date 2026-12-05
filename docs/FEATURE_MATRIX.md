@@ -9,14 +9,14 @@
 |---|---|---|---|---|---|---|
 | 配置解析/校验 | option/*, common/json | crates/anovex-option/src/config.rs, validate.rs | IMPLEMENTED | TESTED | 部分 | TOML 为主格式，JSON 仅用于规则集/转换 |
 | 环境变量覆盖 | 无（sing-box 用 -c） | config.rs (`ANOVEX_SECTION__FIELD`) | IMPLEMENTED | TESTED | N/A | 自研扩展 |
-| 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff + recovery reload) | 部分 | ReloadConfig 恢复动作真实读取/校验/差异/软应用；需重启的变更诚实报错 |
+| 配置热加载 | experimental/cache_file? 实际需重启 | load.rs（diff）+ runtime/recovery.rs | IMPLEMENTED | TESTED(diff) | 部分 | 运行时没有组件级重建：任何真实变更（inbound/outbound/DNS/route/testing/recovery）都标记为 `requires_restart` 并明确报错；仅无变更时 ReloadConfig 成功。不再宣称“软应用成功” |
 | 跨平台构建 | — | `cfg(any(target_os = "linux", target_os = "android"))` 隔离（进程/ICMP）/`cfg(target_os = "linux")`（TUN/接管） | IMPLEMENTED | TESTED（Linux CI + Windows 原生 clippy + CI `cross-compile` 矩阵：x86_64-pc-windows-gnu / aarch64-linux-android `cargo check --workspace`） | Linux/Android/Windows 全量编译验证；Android 上 TUN/DNS 接管为显式 Unsupported（需 VpnService/特权），进程与 ICMP 可用；非 Linux 运行时返回明确 `Unsupported`，不静默降级 |
 | 规则集 inline/local/remote | option/rule_set + rule/rule_set | anovex-match/ruleset.rs | IMPLEMENTED | TESTED(local/inline/remote 缓存) | 完整 | 启动时经 RuleSetLoader 装配进 RuleSetTable |
 | 规则集 binary(SRS) | rule/rule_set/binary format | anovex-match/srs.rs | IMPLEMENTED | TESTED（真 SRS 字节 + 路由 e2e） | 完整 | sing-box SRS：magic+zlib+varbin；domain succinct trie/IPSet/port/string items。sing-box 权威源码（`constant/rule.go`）仅定义 source/binary，无 MRS 格式（早期文档误记已撤销） |
 | mihomo/Clash YAML 转换 | MetaCubeX/mihomo | anovex-option/mihomo.rs + CLI `convert --format mihomo` | IMPLEMENTED | TESTED（单测：ss/vmess/vless/trojan/hysteria2/tuic、分组、规则、rule-providers、AND/OR/NOT、DNS、fake-ip、TUN、merge key、订阅 geo 分流替换；e2e：YAML→TOML→运行→隧道打通） | 监听端口、代理、分组、`rule-providers`（`http`/`file`/`inline`，`yaml`/`text`/`srs`）、`RULE-SET`、`AND`/`OR`/`NOT`（含嵌套）、DOMAIN*/IP-CIDR/PROCESS-NAME/MATCH 规则、nameserver/proxy-server-nameserver/nameserver-policy/fake-ip、TUN 基础字段；订阅 `GEOIP`/`GEOSITE`（含嵌套逻辑规则）国内外分流默认忽略并告警，固定注入 anovex 本地 `GeoIP.dat`/`GeoSite.dat` 内核分流规则；ssr/snell/hysteria v1/.mrs 明确告警跳过 |
 | 订阅导入 | 自研 | CLI `anovex import <url\|file>` | IMPLEMENTED | TESTED（转换 + 生成配置校验；base64 订阅自动解码） | 支持 http(s) 订阅与本地文件；输出前强制 `Config::validate`，不写无效配置 |
 | 配置字段诚实边界 | sing-box option 全字段 | anovex-option/validate.rs `reject_ignored_fields` | IMPLEMENTED | TESTED（单测覆盖未知/未实现字段拒绝） | `domain_strategy`/`packet_encoding`/`bind_interface`/`udp_over_tcp`/`tcp_fast_open`/`route.auto_detect_interface`/`default_interface`/`default_mark` 等已解析但未实现的字段在校验期显式报错，不静默忽略；TUN `auto_route`/`route_table`/`route_mark`/`route_rule_priority` 已实现并默认开启策略路由自编程；入站 `sniff`/`sniff_override_destination` 已实现并接受（TUN 数据面除外，仍显式拒绝） |
-| 入站 sniff（TLS SNI / HTTP Host） | option/inbound sniff | anovex-protocol/inbound/sniff.rs + open_tcp_sniffed | IMPLEMENTED | TESTED（9 单测 + 2 runtime e2e：real-IP 目标 + SNI → domain_suffix 规则命中；sniff=false 对照） | 明文/透明入站（socks/mixed/direct/redirect/tproxy）默认开启 sniff；peek 首包解析 TLS ClientHello SNI 与 HTTP Host/CONNECT，恢复的域名用于路由匹配；默认仍拨原 real-IP（`sniff_override_destination=true` 时拨 sniff 域名）；未收到应用数据时 30ms 快速回退，不影响握手后发数据的代理客户端；TUN userspace 栈暂不 peek（显式不支持） |
+| 入站 sniff（TLS SNI / HTTP Host） | option/inbound sniff | anovex-protocol/inbound/sniff.rs + open_tcp_sniffed | IMPLEMENTED | TESTED（9 单测 + 2 runtime e2e：real-IP 目标 + SNI → domain_suffix 规则命中；sniff=false 对照） | 明文/透明入站（socks/mixed/direct/redirect/tproxy）默认开启 sniff；peek 首包解析 TLS ClientHello SNI 与 HTTP Host/CONNECT；默认仍拨原 real-IP（`sniff_override_destination=true` 时拨 sniff 域名）；未收到应用数据时 **250ms** 回退（不是 30ms）；HTTP 入站自身仍走 `open_tcp`（其 `sniff` 字段无效），TUN userspace 栈暂不 peek（显式不支持） |
 
 ## DNS 默认策略
 
@@ -74,7 +74,7 @@
 | shadowsocks（AEAD + 2022 + SIP003） | protocol/shadow.rs, shadow2022.rs, sip003.rs | anovex-protocol | IMPLEMENTED | TESTED（经典 AEAD 0-RTT + SS-2022 TCP/UDP + SIP003 单测/e2e） |
 | trojan（TLS） | protocol/trojan.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP/WS/httpupgrade/grpc/http e2e） |
 | vless（TLS / REALITY / Vision / XUDP） | protocol/vless.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + Vision/XUDP/REALITY+uTLS） |
-| vmess（AEAD：`aes-128-gcm`/`chacha20-poly1305`/`none`，`alter_id=0`） | protocol/vmess.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e + sing-vmess 官方服务端对拍） | 请求头指令布局/ATYP `1/2/3`、嵌套 HMAC KDF、chunk 长度含 tag、响应头惰性读取与持久化 pending 状态 |
+| vmess（AEAD：`aes-128-gcm`/`chacha20-poly1305`/`none`，`alter_id=0`） | protocol/vmess.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e + UDP e2e + sing-vmess 官方服务端对拍） | 请求头指令布局/ATYP `1/2/3`、嵌套 HMAC KDF、chunk 长度含 tag、响应头惰性读取与持久化 pending 状态。**入站仅接受 `option=0x01`（plain chunk）；Xray/v2ray 默认的 chunk masking/global padding 会被显式拒绝**（TD-024） |
 | 传输：WebSocket(RFC6455) | transport/v2raywebsocket | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP Upgrade | transport/v2rayhttpupgrade | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
 | 传输：HTTP/1.1 streaming | transport/v2rayhttp | transport.rs | IMPLEMENTED | TESTED（VLESS/Trojan e2e） |
@@ -91,7 +91,7 @@
 | tor（出站） | outbound/tor | anovex-protocol/tor.rs | IMPLEMENTED | TESTED（mock Tor SocksPort：.onion 域名逐字透传 + TCP 桥接 + UDP 显式拒绝） | sing-box outbound/tor 语义：SOCKS5 到 Tor SocksPort（默认 9050），域名不在本地解析、交 Tor 端到端处理；executable_path/torrc 等字段配置对齐，进程监管交外部 supervisor |
 | wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（含独立实现生成的字节级握手向量：initiation/response/chain key/transport keys 全匹配；另有完整握手回环与 runtime 装配 e2e） | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）与 MAC2/cookie reply 消费、零 psk2 语义；纯 Rust X25519 + ChaCha20-Poly1305 传输；与原生 peer 不互通的限制已消除；UDP 出站语义仍为单流隧道（sing-box 已移除 wireguard outbound） |
 | warp（出站） | outbound/warp | anovex-protocol/warp.rs + wireguard.rs | IMPLEMENTED | TESTED（密钥生成、注册响应解析、账号 0600 往返、端点候选、TOML 脱敏、API 默认值） | Cloudflare WARP 设备注册/密钥轮换 + 端点候选 + 复用标准 WireGuard 数据面；WebUI 工具页接线 `/anovex/api/warp/*`；不支持 AmneziaWG/MASQUE 与注册失败的 relay/tunnel 回退 |
-| REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | IMPLEMENTED | TESTED（utls 5 + reality 6 单测 + runtime 装配 e2e） | 手写 TLS1.3 ClientHello（Chrome/Firefox/Safari 三套指纹 + GREASE + SNI/ALPN/padding，真实 x25519 key_share）；支持 `vless.tls.reality`（Xray 兼容 `session_id` AES-128-GCM 封装与 Ed25519 临时证书 HMAC-SHA512 校验）及独立 `type = "reality"` 出站 |
+| REALITY + uTLS（出站） | transport/reality | anovex-protocol/{reality,utls}.rs | 部分实现 | 单测（utls/reality 向量）；无真实 Xray 互通 e2e | 手写 TLS1.3 ClientHello 与 x25519 key_share；已修正 TLS1.3 记录 AAD 长度/应用密钥 transcript 顺序与 uTLS `compress_certificate` 编码；`vless.tls.reality` 保留 Xray 临时证书 HMAC 校验；独立 `type = "reality"` 校验期显式拒绝；`firefox/safari` 指纹为近似构造（含 GREASE 差异），未按真实抓包固化 |
 
 ## 路由/代理组
 
@@ -102,7 +102,7 @@
 | GeoIP/GeoSite (legacy .dat) | route/geoip,geosite | anovex-match/geo.rs | IMPLEMENTED | TESTED（真 protobuf .dat + 路由 e2e） | v2ray protobuf wire 解析 → IpMatcher/DomainMatcher；本地 path（相对路径按配置目录解析）+ 内核缺库自动下载；geoip/geosite/source_geoip 规则字段 |
 | 路由引擎（rule→outbound + 默认出站） | route/router | anovex-route/router.rs | IMPLEMENTED | TESTED（e2e） |
 | selector（手动切换） | outbound/selector | anovex-route/group.rs | IMPLEMENTED | TESTED（单测：切换生效、非法成员拒绝、group_info、UDP session 委托） |
-| urltest（延迟选路） | outbound/urltest | anovex-route/group.rs | IMPLEMENTED（按端点延迟） | TESTED（单测：健康成员被选中、失败成员被跳过、group_info、UDP session 委托；through-tunnel 延迟已接线） |
+| urltest（延迟选路） | outbound/urltest | anovex-route/group.rs | IMPLEMENTED（按端点延迟） | TESTED（单测：健康成员被选中、失败成员被跳过、group_info、UDP session 委托；through-tunnel 延迟已接线） | `http://` 发 HEAD 并校验 HTTP 状态行；`https://` 目前测量经隧道的 TCP 可达性（不校验 TLS/204），不再静默空转 |
 | loadbalance（轮询） | outbound/loadbalance | anovex-route/group.rs | IMPLEMENTED | TESTED（单测：成员按序轮询、UDP round-robin 委托） |
 | fallback | outbound/fallback | anovex-route/group.rs（复用 selector） | IMPLEMENTED（仅手动） | — |
 
@@ -113,8 +113,8 @@
 | 原生异步网络测试引擎 | test/（URLTest、ICMP 等） | IMPLEMENTED（DNS/TCP/TLS/HTTP/ICMP + 并发/限流/优先级/合并/历史） | TESTED（6 项真实 socket 集成测试） |
 | Recovery Engine | 自研（sing-box 无统一恢复） | IMPLEMENTED（失败分类/指数退避/熔断/冷却/执行+验证/事件历史） | TESTED（5 项） |
 | 恢复动作真实接线 | 自研 | SwitchOutbound/SwitchDnsServer/RestartDnsServer/ResetConnectionPool/FlushDnsCache/ReloadConfig 真实执行+验证 | TESTED（7 项 e2e） | 平台动作（ReapplyRoutes/Firewall/RecreateInterface）需内核路由/TUN 写权限，特权环境可用 |
-| TUN 数据面（tun2socks） | inbound/tun | anovex-platform/{tun,netlink}.rs + anovex-protocol/tun.rs + inbound/tun.rs | IMPLEMENTED | TESTED（MemoryTunDevice 真 IPv4/IPv6 TCP SYN→SYN-ACK→ACK→payload 握手 + IPv4/IPv6 UDP 数据报往返 + 出站桥接 e2e + checksum 单测；真内核 TUN 端到端实机验证） | LinuxTunDevice（/dev/net/tun + TUNSETIFF，需 CAP_NET_ADMIN）+ MemoryTunDevice（内存，可测）；gVisor-lite userspace 终止器：TCP 本地握手、UDP 按本地 socket 建 OutboundUdp session（每包带绝对目标）、回包封装为合法 IPv4/IPv6 TCP/UDP（smoltcp wire 校验和）；非阻塞读 + 每帧一次写 + TCP 1460B/UDP 1472B 上界；进程内 rtnetlink 安装地址/策略路由/`rp_filter`，`auto_route` 默认开启并自愈；非 Linux 编译为显式 Unsupported；真内核 TUN 需特权环境 |
-| 透明代理入站（redirect/tproxy） | inbound/redirect + inbound/tproxy | anovex-platform/transparent.rs + anovex-protocol/inbound/transparent.rs | IMPLEMENTED | TESTED（redirect TCP 真 iptables REDIRECT netns 端到端；两入站 bind/route e2e；netfilter 规则规划 5 单测） | REDIRECT TCP 用 SO_ORIGINAL_DST 恢复目标；TPROXY 用 IP_TRANSPARENT + IP_RECVORIGDSTADDR（TCP 用本地地址、UDP 用 cmsg）。规则由 `plan_rules` 生成 iptables/nft 命令（外部安装，不自动改防火墙）。边界：TPROXY 需内核 xt_TPROXY 模块；REDIRECT UDP 在部分 nftables 内核下目标恢复不可用，显式报错不静默降级 |
+| TUN 数据面（tun2socks） | inbound/tun | anovex-platform/{tun,netlink}.rs + anovex-protocol/tun.rs + inbound/tun.rs | IMPLEMENTED | TESTED（MemoryTunDevice 单测 + **aarch64 实机 netns 真内核 TUN：TCP 请求/回显与 UDP 数据报往返**） | LinuxTunDevice（/dev/net/tun + TUNSETIFF，需 CAP_NET_ADMIN）+ MemoryTunDevice（内存，可测）；gVisor-lite userspace 终止器：TCP 本地握手、UDP 按本地 socket 建 OutboundUdp session（每包带绝对目标）、回包封装为合法 IPv4/IPv6 TCP/UDP（smoltcp wire 校验和）；非阻塞读 + 每帧一次写 + TCP 1460B/UDP 1472B 上界；进程内 rtnetlink 安装地址/策略路由/`rp_filter`，`auto_route` 默认开启并自愈；非 Linux 编译为显式 Unsupported；真内核 TUN 需特权环境 |
+| 透明代理入站（redirect/tproxy） | inbound/redirect + inbound/tproxy | anovex-platform/transparent.rs + anovex-protocol/inbound/transparent.rs | IMPLEMENTED | TESTED（**aarch64 实机 netns nft REDIRECT：TCP 与 UDP 原始目标恢复/转发均通过**；TPROXY 绑定验证；netfilter 规则规划单测） | REDIRECT TCP 用 SO_ORIGINAL_DST 恢复目标；TPROXY 用 IP_TRANSPARENT + IP_RECVORIGDSTADDR（TCP 用本地地址、UDP 用 cmsg）。规则由 `plan_rules` 生成 iptables/nft 命令（外部安装，不自动改防火墙）。边界：TPROXY 需内核 xt_TPROXY 模块；REDIRECT UDP 在部分 nftables 内核下目标恢复不可用，显式报错不静默降级 |
 | DNS 接管 CLI | 自研 | `anovex takeover --simulate/--rollback` | TESTED（simulate 实跑输出 iptables 规则） |
 | nftables/iptables DNS 接管 | 自研 | IMPLEMENTED（事务式：preflight→备份→应用→验证→提交/回滚，nft+iptables 规则生成，模拟模式） | TESTED（5 项，非 root 环境验证回滚与权限路径） |
 | REST API（status/dns resolve/purge/audit） | anovex-api | anovex-api | IMPLEMENTED | TESTED（1 项集成） |
@@ -122,3 +122,14 @@
 | 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
 | v2ray StatsService gRPC API | experimental/v2ray_api | anovex-api/v2ray + anovex-common/stats_registry | IMPLEMENTED | TESTED（gRPC client e2e：GetStats/QueryStats/ListStats/reset + 真实流量喂数） | 标准 StatsService（GetStats/QueryStats/ListStats），手写 protobuf over h2（无 tonic/prost/protoc）；按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`；reset/regex 语义 |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/import/probe/takeover） |
+
+## 2026-12-05 审计后的诚实边界（新增/变更）
+
+- `http` / `mixed` 入站的 `tls` 字段被校验接受但数据面没有 TLS acceptor，已改为校验期显式 `Unsupported`；`http` 出站 `tls/path/headers` 同样改为拒绝。
+- 出站 `detour`（除 DNS 自己的 `dns.servers[].detour`）在运行时没有 Dialer 支持，已改为校验期拒绝；依赖它的 `shadowtls`/`reality` 内层链因此不可用。
+- 独立 `type = "reality"` 出站已拒绝；`vless.tls.reality` 的 TLS1.3 记录层 AAD/transcript 已修正，但仍无真实 Xray 服务端互通 e2e，uTLS 指纹为近似。
+- WireGuard/WARP 握手与注册为真实实现，但数据面是私有应用字节流隧道，不封装 IP，不能与 wg-quick / Cloudflare 边缘互通（TD-022）。
+- 出站 TLS 的 `certificate/certificate_path/client_certificate*/client_key*/min_version/max_version` 未接入协议栈，已改为显式拒绝（REALITY 强制 1.3 时版本字段除外）。
+- DNS 上游 `bind_interface/inet4_bind_address/inet6_bind_address/interface/headers`、全局 `independent_cache`、`log.output`、`experimental.clash_api.external_ui` 均显式拒绝。
+- `[testing]` 仍只有 `parallelism/timeout/history_capacity` 生效；`test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 未接线（TD-028）。
+- 配置热加载没有组件级重建：任何真实变更都要求重启，ReloadConfig 不再对“软应用”报告成功。

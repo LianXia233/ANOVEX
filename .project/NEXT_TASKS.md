@@ -106,3 +106,18 @@
 - [ ] `PROTO-011` 入站 `shadowtls` v3（镜像出站 v3 状态机并 E2E）
 - [ ] `PROTO-012` 入站 `ssh`（`russh` server `direct-tcpip`/session）
 - [ ] `MATCH-004` 接口名 / 网络类型（Wi-Fi / Cellular）路由匹配数据源
+
+
+## 2026-12-06 审计后剩余任务
+
+- [ ] `TD-022` WireGuard/WARP：实现 smoltcp IP 封装数据面，或永久保持“仅自有对端实验”定位并在文档/校验中禁止标准 WG 预期。
+- [ ] `TD-023` ShadowTLS v3：实现 decoy `hmacIgnore` 链与内层 `detour`，否则保持“不可生产使用”标注。
+- [ ] `TD-024` VMess 入站：实现 SHAKE128 chunk masking + global padding；当前非 `0x01` option 显式拒绝。
+- [ ] `TD-025` DNS Unknown RDATA：对含压缩指针类型去压缩或丢弃。
+- [ ] `TD-026` DoH 服务端接入 `ConnectInfo` 记录 client IP，使 `source_ip_cidr` 对 DoH 生效。
+- [ ] `TD-027` DNS 接管排除 anovex 自身明文 UDP/53 上游（fwmark/uid/cgroup）。
+- [ ] `TD-028` 接通 `[testing]` 其余旋钮；解决 `experimental.api` 与 `clash_api` 默认端口冲突。
+- [ ] `TD-029` Hysteria2/TUIC 入站会话超时与任务上限；AnyTLS 会话复用/padding；Naive padding。
+- [ ] `TD-030` TUN IPv6 平台地址/路由与按 mtu 计算 MSS/UDP 上限。
+- [ ] `TD-031` 出站 `detour` 的流式 Dialer 重构（当前显式拒绝）。
+- [ ] `TD-032` DoH/H3 detour 连接复用、DoT/TCP keep-alive。

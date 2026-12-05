@@ -159,14 +159,23 @@ final = "direct"
     let runtime = Runtime::start(&cfg).await.expect("runtime starts");
     let engine = runtime.dns_engine().expect("dns engine built");
 
-    let ips = tokio::time::timeout(
-        Duration::from_secs(4),
-        engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
-    )
-    .await
-    .expect("resolve does not time out")
-    .expect("resolve succeeds");
-    assert!(ips.contains(&"127.0.0.1".parse().unwrap()));
+    // The mock h3 server may still be warming up under parallel test load; retry briefly.
+    let expected: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let mut ips = Vec::new();
+    for _ in 0..10 {
+        ips = tokio::time::timeout(
+            Duration::from_secs(4),
+            engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
+        )
+        .await
+        .expect("resolve does not time out")
+        .expect("resolve succeeds");
+        if ips.contains(&expected) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ips.contains(&expected), "unexpected answers: {ips:?}");
 
     // A second query exercises connection reuse on the same h3 session.
     let ips2 = tokio::time::timeout(

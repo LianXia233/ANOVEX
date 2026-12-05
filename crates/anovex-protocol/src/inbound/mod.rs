@@ -376,11 +376,13 @@ pub async fn open_udp_session(
     )))
 }
 
-/// Reads an HTTP header block, returning the raw bytes including the terminating CRLFCRLF.
+/// Reads an HTTP header block. Returns `(header_bytes, remainder)`, where `remainder` is any
+/// bytes that arrived in the same read after `\r\n\r\n` (request body / pipelined TLS hello).
+/// Dropping the remainder truncates absolute-form requests and CONNECT early data.
 pub(crate) async fn read_headers(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
-) -> Result<Vec<u8>, InboundError> {
+) -> Result<(Vec<u8>, Vec<u8>), InboundError> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -392,8 +394,9 @@ pub(crate) async fn read_headers(
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(buf);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let body = buf.split_off(pos + 4);
+            return Ok((buf, body));
         }
         if buf.len() > limit {
             return Err(InboundError::Protocol("header block too large".into()));
@@ -478,5 +481,17 @@ mod tests {
             upstream.is_none(),
             "framed outbound must fall back to copy_bidirectional"
         );
+    }
+    #[tokio::test]
+    async fn read_headers_returns_bytes_after_the_header_block() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: example.test\r\n\r\nhello-body")
+            .await
+            .unwrap();
+        let (head, remainder) = read_headers(&mut server, 64 * 1024).await.unwrap();
+        assert!(head.ends_with(b"\r\n\r\n"));
+        assert_eq!(remainder, b"hello-body");
     }
 }

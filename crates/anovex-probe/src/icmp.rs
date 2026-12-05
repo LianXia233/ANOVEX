@@ -85,7 +85,7 @@ pub async fn ping(
         match received {
             Ok(Ok(n)) if n > 0 => {
                 let rtt = started.elapsed();
-                if is_echo_reply(&buf[..n], target) {
+                if is_echo_reply(&buf[..n], target, seq) {
                     return Ok(IcmpOutcome {
                         rtt,
                         ttl: ttl_from(&buf[..n], target),
@@ -126,20 +126,26 @@ fn echo_request(seq: u16) -> Vec<u8> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn is_echo_reply(packet: &[u8], target: IpAddr) -> bool {
-    match target {
-        IpAddr::V4(_) => packet.len() >= 20 && packet[0] == 0 && packet[9] == 1,
-        IpAddr::V6(_) => packet.len() >= 40 && packet[0] == 129,
+/// A Linux ICMP ping socket (`SOCK_DGRAM`) delivers the ICMP message without the IP header:
+/// type(1) code(1) checksum(2) identifier(2) sequence(2) payload. The previous check required
+/// 20/40 bytes and read an IP-header byte, so a real reply could never match.
+fn is_echo_reply(packet: &[u8], target: IpAddr, seq: u16) -> bool {
+    if packet.len() < 8 {
+        return false;
     }
+    let expected_type = match target {
+        IpAddr::V4(_) => 0,   // echo reply
+        IpAddr::V6(_) => 129, // echo reply
+    };
+    packet[0] == expected_type && u16::from_be_bytes([packet[6], packet[7]]) == seq
 }
 
+/// TTL/hop-limit is not exposed by a plain `recv()` on a ping socket; it requires
+/// `IP_RECVTTL`/`IPV6_RECVHOPLIMIT` ancillary data. Report "unknown" rather than reading a
+/// payload byte as if it were the TTL.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn ttl_from(packet: &[u8], target: IpAddr) -> Option<u8> {
-    match target {
-        IpAddr::V4(_) if packet.len() >= 20 => Some(packet[8]),
-        IpAddr::V6(_) if packet.len() >= 8 => Some(packet[7]),
-        _ => None,
-    }
+fn ttl_from(_packet: &[u8], _target: IpAddr) -> Option<u8> {
+    None
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

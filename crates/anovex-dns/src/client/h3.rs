@@ -44,7 +44,7 @@ pub struct H3Transport {
     timeout: Duration,
     client_config: ClientConfig,
     connector: Option<Arc<dyn DatagramConnector>>,
-    endpoint: Mutex<Option<Endpoint>>,
+    endpoint: Mutex<Option<(Endpoint, bool)>>,
     session: Mutex<Option<H3Session>>,
 }
 
@@ -127,7 +127,11 @@ impl H3Transport {
             .map_err(|e| DnsError::Tls(format!("DoH3 QUIC crypto setup: {e}")))?;
         let client_config = ClientConfig::new(Arc::new(crypto));
         let server_name = server_name.into();
-        let host = server.host_string();
+        let mut host = server.host_string();
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            // URI authorities require brackets around IPv6 literals.
+            host = format!("[{host}]");
+        }
         let port = server.port();
         let path = path.filter(|p| !p.is_empty()).unwrap_or("/dns-query");
         let url = format!("https://{host}:{port}{path}");
@@ -150,26 +154,36 @@ impl H3Transport {
         }
         let host = self.server.host_string();
         let port = self.server.port();
-        let mut addrs = tokio::net::lookup_host((host.clone(), port))
+        let addrs = tokio::net::lookup_host((host.clone(), port))
             .await
             .map_err(|e| DnsError::Io(format!("resolve DoH3 server `{host}`: {e}")))?;
-        addrs
-            .next()
+        let all: Vec<_> = addrs.collect();
+        all.iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| all.first())
+            .copied()
             .ok_or_else(|| DnsError::Io(format!("DoH3 server `{host}` resolved to no address")))
     }
 
-    async fn endpoint(&self) -> Result<Endpoint, DnsError> {
+    async fn endpoint(&self, target: SocketAddr) -> Result<Endpoint, DnsError> {
+        let want_v4 = target.is_ipv4();
         let mut guard = self.endpoint.lock().await;
-        if let Some(endpoint) = guard.as_ref() {
-            return Ok(endpoint.clone());
+        if let Some((endpoint, is_v4)) = guard.as_ref() {
+            if *is_v4 == want_v4 {
+                return Ok(endpoint.clone());
+            }
         }
-        let bind: SocketAddr = "0.0.0.0:0"
-            .parse()
-            .expect("literal wildcard address is valid");
+        let bind: SocketAddr = if want_v4 {
+            "0.0.0.0:0"
+                .parse()
+                .expect("literal wildcard address is valid")
+        } else {
+            "[::]:0".parse().expect("literal wildcard address is valid")
+        };
         let mut endpoint = Endpoint::client(bind)
             .map_err(|e| DnsError::Io(format!("create DoH3 endpoint: {e}")))?;
         endpoint.set_default_client_config(self.client_config.clone());
-        *guard = Some(endpoint.clone());
+        *guard = Some((endpoint.clone(), want_v4));
         Ok(endpoint)
     }
 
@@ -184,7 +198,8 @@ impl H3Transport {
         let (endpoint, addr) = if let Some(connector) = &self.connector {
             detour_quic_endpoint(connector, &self.server, self.client_config.clone()).await?
         } else {
-            (self.endpoint().await?, self.resolve_server().await?)
+            let addr = self.resolve_server().await?;
+            (self.endpoint(addr).await?, addr)
         };
         let connecting = endpoint
             .connect(addr, &self.server_name)
@@ -256,7 +271,7 @@ impl H3Transport {
                 body.extend_from_slice(chunk.chunk());
                 chunk.advance(chunk.remaining());
             }
-            if !(12..=8192).contains(&body.len()) {
+            if body.len() < 12 || body.len() > 65535 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid DoH3 response length {}", body.len()),

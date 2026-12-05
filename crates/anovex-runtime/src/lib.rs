@@ -507,6 +507,9 @@ fn init_logging(config: &Config) {
         }
     }
 
+    if config.log.disabled {
+        return;
+    }
     let level = config
         .log
         .level
@@ -520,9 +523,19 @@ fn init_logging(config: &Config) {
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer as _;
     let fmt_layer = if format == "json" {
-        tracing_subscriber::fmt::layer().json().boxed()
+        let layer = tracing_subscriber::fmt::layer().json();
+        if config.log.timestamp {
+            layer.boxed()
+        } else {
+            layer.without_time().boxed()
+        }
     } else {
-        tracing_subscriber::fmt::layer().boxed()
+        let layer = tracing_subscriber::fmt::layer();
+        if config.log.timestamp {
+            layer.boxed()
+        } else {
+            layer.without_time().boxed()
+        }
     };
     let _ = tracing_subscriber::registry()
         .with(filter)

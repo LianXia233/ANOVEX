@@ -144,6 +144,16 @@ impl VmessInbound {
                 header.command
             )));
         }
+        // Chunk masking (0x04) and global padding (0x08) change the length framing. Xray/v2ray
+        // clients enable them by default for AEAD; silently parsing those streams as plain
+        // length-prefixed chunks would corrupt every request, so reject them explicitly.
+        if header.option != crate::vmess::OPT_STANDARD {
+            return Err(InboundError::Unsupported(format!(
+                "vmess option 0x{:02x} is not implemented (only 0x01 plain chunk framing); \
+                 disable chunk masking/global padding on the client",
+                header.option
+            )));
+        }
         let cipher = crate::vmess::VmessCipher::from_wire(header.security).ok_or_else(|| {
             InboundError::Unsupported(format!(
                 "vmess security {} is not implemented",

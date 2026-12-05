@@ -781,6 +781,8 @@ pub struct ChunkWriter {
     cipher: VmessCipher,
     counter: u16,
     out: Vec<u8>,
+    /// Bytes accepted by a poll_write that returned Pending; the retry only drains them.
+    pending: Option<usize>,
 }
 
 impl ChunkWriter {
@@ -801,6 +803,7 @@ impl ChunkWriter {
             cipher,
             counter: 0,
             out: Vec::new(),
+            pending: None,
         }
     }
 
@@ -856,14 +859,22 @@ impl AsyncWrite for ChunkWriter {
         if !self.as_ref().get_ref().out.is_empty() {
             match self.as_mut().poll_drain(cx)? {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
+                Poll::Ready(()) => {
+                    if let Some(accepted) = self.pending.take() {
+                        return Poll::Ready(Ok(accepted));
+                    }
+                }
             }
         }
         let take = buf.len().min(MAX_CHUNK_PLAIN);
         self.encode(&buf[..take])?;
+        self.pending = Some(take);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => Poll::Ready(Ok(take)),
+            Poll::Ready(()) => {
+                self.pending = None;
+                Poll::Ready(Ok(take))
+            }
         }
     }
 
@@ -1500,6 +1511,8 @@ pub struct SplitChunkWriter<W> {
     cipher: VmessCipher,
     counter: u16,
     out: Vec<u8>,
+    /// Bytes accepted by a poll_write that returned Pending; the retry only drains them.
+    pending: Option<usize>,
 }
 
 impl<W> SplitChunkWriter<W> {
@@ -1515,6 +1528,7 @@ impl<W> SplitChunkWriter<W> {
             cipher,
             counter: 0,
             out: Vec::new(),
+            pending: None,
         }
     }
 }
@@ -1649,7 +1663,11 @@ where
         if !self.as_ref().get_ref().out.is_empty() {
             match self.as_mut().poll_drain(cx)? {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
+                Poll::Ready(()) => {
+                    if let Some(accepted) = self.pending.take() {
+                        return Poll::Ready(Ok(accepted));
+                    }
+                }
             }
         }
         let take = buf.len().min(MAX_CHUNK_PLAIN);
@@ -1663,9 +1681,13 @@ where
         this.out
             .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
         this.out.extend_from_slice(&sealed);
+        this.pending = Some(take);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => Poll::Ready(Ok(take)),
+            Poll::Ready(()) => {
+                self.as_mut().get_mut().pending = None;
+                Poll::Ready(Ok(take))
+            }
         }
     }
 

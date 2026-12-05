@@ -134,7 +134,10 @@ impl Name {
         let mut cursor = *pos;
         let mut jumped = false;
         let mut jumps = 0usize;
-        let start = buf.len();
+        // Running wire length (each label costs `len + 1`, plus the terminating root byte).
+        // Checked while decoding so a compression chain can never allocate an unbounded number
+        // of labels before the 253-byte limit is enforced.
+        let mut wire_len = 1usize;
 
         loop {
             let len = *buf.get(cursor).ok_or(NameError::UnexpectedEof)? as usize;
@@ -146,6 +149,13 @@ impl Name {
                             *pos = cursor;
                         }
                         break;
+                    }
+                    if len > 63 || labels.len() >= 128 {
+                        return Err(NameError::NameTooLong);
+                    }
+                    wire_len += len + 1;
+                    if wire_len > 253 {
+                        return Err(NameError::NameTooLong);
                     }
                     let end = cursor + len;
                     let slice = buf.get(cursor..end).ok_or(NameError::UnexpectedEof)?;
@@ -161,7 +171,11 @@ impl Name {
                 0xC0 => {
                     let ptr_byte = *buf.get(cursor + 1).ok_or(NameError::UnexpectedEof)? as usize;
                     let target = ((len & 0x3F) << 8) | ptr_byte;
-                    if target >= start {
+                    // RFC 1035 §4.1.4: a pointer must point strictly backwards. Allowing a
+                    // forward pointer creates self-sustaining chains that re-read the same
+                    // labels until the jump counter trips, amplifying a tiny packet into a
+                    // huge allocation (remote OOM).
+                    if target >= cursor {
                         return Err(NameError::Truncated);
                     }
                     if !jumped {
@@ -178,9 +192,6 @@ impl Name {
             }
         }
 
-        if labels.iter().map(|l| l.len() + 1).sum::<usize>() + 1 > 253 {
-            return Err(NameError::NameTooLong);
-        }
         Ok(Name { labels })
     }
 }
@@ -292,5 +303,32 @@ mod tests {
         let buf = vec![0xC0, 0x00];
         let mut pos = 0;
         assert!(Name::decode(&buf, &mut pos).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn forward_compression_pointer_is_rejected() {
+        // Pointer at offset 0 pointing to offset 3 (itself + 3): forward references are invalid
+        // and previously enabled small-packet allocation amplification.
+        let buf = vec![0xC0, 0x03, 0x00, 0xC0, 0x00];
+        let mut pos = 0;
+        assert!(Name::decode(&buf, &mut pos).is_err());
+    }
+
+    #[test]
+    fn overlong_label_chain_is_rejected_early() {
+        let mut buf = Vec::new();
+        // 200 one-byte labels: wire length > 253, must fail before building 200 Strings.
+        for _ in 0..200 {
+            buf.push(1);
+            buf.push(b'a');
+        }
+        buf.push(0);
+        let mut pos = 0;
+        assert_eq!(Name::decode(&buf, &mut pos), Err(NameError::NameTooLong));
     }
 }

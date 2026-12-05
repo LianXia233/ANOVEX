@@ -523,6 +523,8 @@ fn decrypt_inner(
     ciphertext: &[u8],
 ) -> Result<(u8, Vec<u8>), RealityError> {
     let plain = key.open(iv, seq, header, ciphertext)?;
+    // RFC 8446 §5.2: TLSInnerPlaintext = content || ContentType || zeros. Strip the zero
+    // padding first, then the last non-zero byte is the inner content type.
     let mut end = plain.len();
     while end > 0 && plain[end - 1] == 0 {
         end -= 1;
@@ -530,7 +532,8 @@ fn decrypt_inner(
     if end == 0 {
         return Err(RealityError::Tls("empty TLS 1.3 inner plaintext".into()));
     }
-    Ok((plain[0], plain[1..end].to_vec()))
+    let content_type = plain[end - 1];
+    Ok((content_type, plain[..end - 1].to_vec()))
 }
 
 /// Completes the TLS 1.3 handshake after the authenticated ServerHello and returns the
@@ -563,6 +566,7 @@ async fn complete_tls13_handshake(
     let mut read_seq = 0u64;
     let mut handshake_buf = Vec::new();
     let mut server_finished = false;
+    let mut cert_verified = false;
     while !server_finished {
         let (header, payload) = read_record(stream).await?;
         let (content_type, content) =
@@ -577,7 +581,6 @@ async fn complete_tls13_handshake(
                 "unexpected inner content type {content_type} during handshake"
             )));
         }
-        let mut cert_verified = false;
         while handshake_buf.len() >= 4 {
             let msg_len = ((handshake_buf[1] as usize) << 16)
                 | ((handshake_buf[2] as usize) << 8)
@@ -618,20 +621,29 @@ async fn complete_tls13_handshake(
     let verify_data = mac.finalize().into_bytes();
     let mut finished = vec![HANDSHAKE_FINISHED, 0, 0, 32];
     finished.extend_from_slice(&verify_data);
-    transcript.extend_from_slice(&finished);
 
-    let mut record_header = [RECORD_APP_DATA, 0x03, 0x03, 0, 0];
-    let encrypted = client_key.seal(&client_iv, 0, &record_header, &finished)?;
-    record_header[3] = (encrypted.len() >> 8) as u8;
-    record_header[4] = encrypted.len() as u8;
-    stream.write_all(&record_header).await?;
-    stream.write_all(&encrypted).await?;
-
+    // RFC 8446 §7.1: `*_ap_traffic` is derived from ClientHello..server Finished. The client
+    // Finished below is not part of that transcript (it only feeds the resumption secret).
     let derived2 = expand_from(&handshake_hkdf, b"derived", &[], 32)?;
     let master = Hkdf::<Sha256>::new(Some(&derived2), &[0u8; 32]);
     let app_hash = transcript_hash(transcript);
     let c_ap = expand_from(&master, b"c ap traffic", &app_hash, 32)?;
     let s_ap = expand_from(&master, b"s ap traffic", &app_hash, 32)?;
+    transcript.extend_from_slice(&finished);
+
+    // TLSInnerPlaintext = Finished handshake message || content_type(22). The record header is
+    // part of the AEAD additional data and must contain the *ciphertext* length.
+    let mut inner = finished.clone();
+    inner.push(22u8);
+    let ciphertext_len = inner.len() + 16; // AEAD tag
+    let mut record_header = [RECORD_APP_DATA, 0x03, 0x03, 0, 0];
+    record_header[3] = (ciphertext_len >> 8) as u8;
+    record_header[4] = ciphertext_len as u8;
+    let encrypted = client_key.seal(&client_iv, 0, &record_header, &inner)?;
+    debug_assert_eq!(encrypted.len(), ciphertext_len);
+    stream.write_all(&record_header).await?;
+    stream.write_all(&encrypted).await?;
+
     let (read_key, read_iv) = AeadKey::from_traffic_secret(&s_ap, hello.cipher)?;
     let (write_key, write_iv) = AeadKey::from_traffic_secret(&c_ap, hello.cipher)?;
     Ok((read_key, read_iv, write_key, write_iv, s_ap))
@@ -769,12 +781,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityStream<S> {
 impl<S: AsyncWrite + Unpin> RealityStream<S> {
     fn queue_records(&mut self, payload: &[u8]) -> Result<(), RealityError> {
         for chunk in payload.chunks(16_384) {
+            // content || content_type(23), and the AAD length is the ciphertext length.
+            let mut inner = Vec::with_capacity(chunk.len() + 1);
+            inner.extend_from_slice(chunk);
+            inner.push(23u8);
+            let ciphertext_len = inner.len() + 16;
             let mut header = [RECORD_APP_DATA, 0x03, 0x03, 0, 0];
+            header[3] = (ciphertext_len >> 8) as u8;
+            header[4] = ciphertext_len as u8;
             let encrypted = self
                 .write_key
-                .seal(&self.write_iv, self.write_seq, &header, chunk)?;
-            header[3] = (encrypted.len() >> 8) as u8;
-            header[4] = encrypted.len() as u8;
+                .seal(&self.write_iv, self.write_seq, &header, &inner)?;
+            debug_assert_eq!(encrypted.len(), ciphertext_len);
             self.write_seq += 1;
             let mut record = Vec::with_capacity(TLS_HEADER + encrypted.len());
             record.extend_from_slice(&header);

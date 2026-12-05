@@ -308,6 +308,9 @@ pub struct FrameWriter<W = OwnedWriteHalf> {
     subkey: Option<Vec<u8>>,
     nonce: [u8; 12],
     out: Vec<u8>,
+    /// Bytes accepted into `out` by a poll_write that returned Pending. The next call must only
+    /// drain and report them, never seal the same plaintext again.
+    pending: Option<usize>,
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
@@ -318,6 +321,7 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             subkey: None,
             nonce: [0u8; 12],
             out: Vec::new(),
+            pending: None,
         }
     }
 
@@ -376,16 +380,24 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FrameWriter<W> {
         if !self.as_ref().get_ref().out.is_empty() {
             match self.as_mut().poll_drain(cx)? {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => {}
+                Poll::Ready(()) => {
+                    // The previous call already sealed these bytes; report them instead of
+                    // falling through and sealing `buf` a second time.
+                    if let Some(accepted) = self.pending.take() {
+                        return Poll::Ready(Ok(accepted));
+                    }
+                }
             }
         }
-        // A frame is sealed once and then drained; a Pending drain keeps the ciphertext queued so
-        // a retried poll_write never seals the same bytes twice.
         let take = buf.len().min(MAX_PAYLOAD);
         self.encode(&buf[..take])?;
+        self.pending = Some(take);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(()) => Poll::Ready(Ok(take)),
+            Poll::Ready(()) => {
+                self.pending = None;
+                Poll::Ready(Ok(take))
+            }
         }
     }
 
@@ -682,6 +694,7 @@ pub struct ShadowsocksOutbound {
     dialer: Arc<dyn Dialer>,
     timeout: Duration,
     plugin: Option<crate::sip003::Sip003Plugin>,
+    resolver: Option<Arc<dyn DomainResolver>>,
 }
 
 impl ShadowsocksOutbound {
@@ -698,11 +711,13 @@ impl ShadowsocksOutbound {
             dialer: DirectDialer::new("ss-out", Duration::from_secs(10)),
             timeout: Duration::from_secs(10),
             plugin: None,
+            resolver: None,
         }
     }
 
     /// Scopes this outbound's own server-domain resolution to the proxy-server nameserver.
     pub fn with_resolver(mut self, resolver: Option<Arc<dyn DomainResolver>>) -> Self {
+        self.resolver = resolver.clone();
         match resolver {
             Some(resolver) => {
                 self.dialer = DirectDialer::new_with_resolver("ss-out", self.timeout, resolver);
@@ -769,7 +784,8 @@ impl Outbound for ShadowsocksOutbound {
     }
 
     async fn connect_udp_session(&self) -> Result<Box<dyn OutboundUdp>, OutboundError> {
-        let server = crate::outbound::resolve_socks_addr(&self.server, None).await?;
+        let server =
+            crate::outbound::resolve_server_scoped(&self.server, self.resolver.as_ref()).await?;
         let session = SsUdpSession::connect(server, self.key.clone())
             .await
             .map_err(OutboundError::Io)?;
