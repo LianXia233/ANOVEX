@@ -30,7 +30,7 @@
   - **WebUI 完整 DNS 支持**：内嵌 WebUI 新增「DNS 原生配置」页（`GET/PUT /dns/raw`），覆盖内核 `DnsOptions` 全部字段——解析策略/超时/独立缓存、缓存开关与容量、反向映射/EDNS 子网、内置公共 DNS 与节点域名解析开关、`optimistic`/`prewarm`、`servers`/`groups`/`rules`/`final`、内置 UDP/TCP/DoT/DoH 服务端监听等；表单与 JSON 双模式，保存经真实内核解析器 `parse + validate` 校验后再写盘并自动重载，非法配置明确拒绝且不落盘。原「DNS 进阶」页的 mihomo 投影保持不变，两页数据互通。
 - **完整代理协议与传输栈（`anovex-protocol`）**
   - 入站与出站全覆盖主流 TCP/UDP 与 QUIC 协议（详见下方[协议矩阵](#协议支持矩阵)）。
-  - 支持 `tcp` / `tls` / `ws`（RFC 6455）/ `httpupgrade` / `http`（HTTP/1.1 streaming）/ `http2`（CONNECT）/ `grpc`（Hunk over h2）/ `quic`（v2rayquic）/ `reality` + `utls`。
+  - 支持 `tcp` / `tls` / `ws`（RFC 6455）/ `httpupgrade` / `http`（HTTP/1.1 streaming）/ `http2`（CONNECT）/ `grpc`（Hunk over h2）/ `quic`（v2rayquic）/ `vless.tls.reality` + `utls`。
   - 内置 **TUN userspace 协议栈**（基于 `smoltcp`，支持 IPv4/IPv6 TCP 终止与 IPv4/IPv6 UDP 会话转发）：非阻塞收包、每帧一次写入、按 MSS 分段与 MTU 约束；进程内通过 rtnetlink 自配地址、`fwmark` 策略路由与 `rp_filter`，TUN 重建/进程重启后自愈。
 - **路由与匹配引擎（`anovex-match`、`anovex-route`）**
   - 域名（exact / suffix / keyword / regex）、IP CIDR、端口、网络、入站、Linux `/proc` 进程与 UID（`process_name` / `process_path` / `user_id`）匹配。
@@ -59,28 +59,28 @@
 
 | 协议 / 传输 | 入站（Inbound） | 出站（Outbound） | 备注 |
 |---|:---:|:---:|---|
-| **SOCKS5** | ✅ | ✅ | TCP + UDP Associate |
+| **SOCKS5** | ✅ | ✅ | 入站 TCP + UDP Associate；出站仅 TCP（UDP ASSOCIATE 未实现） |
 | **HTTP / Mixed** | ✅ | ✅ | HTTP CONNECT / absolute-form；Mixed 首字节分流 |
 | **Direct / Block** | ✅（direct） | ✅ | 固定目标转发 / 规则拒绝 |
 | **Shadowsocks** | ✅ | ✅ | 经典 AEAD（`aes-128/256-gcm`、`chacha20-ietf-poly1305`）+ **SS-2022**（`2022-blake3-*`）+ **SIP003**（`v2ray-plugin` / `obfs-local`），TCP + UDP |
 | **Trojan** | ✅ | ✅ | TLS + SHA-224，TCP + UoT + 多传输层 |
-| **VLESS** | ✅ | ✅ | TLS + UUID，支持 **`xtls-rprx-vision`**、**XUDP（`CMD_MUX`）**、**`tls.reality`（Xray 互通）+ `tls.utls`** 与多传输层 |
+| **VLESS** | ✅ | ✅ | TLS + UUID，支持 **`xtls-rprx-vision`**、**XUDP（`CMD_MUX`）**、**`tls.reality`（Xray 兼容实现，未实机互通验证）+ `tls.utls`** 与多传输层 |
 | **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`），TCP + UDP；请求头/KDF/分块长度对齐 V2Fly 规范，并与 sing-vmess 官方服务端对拍 |
 | **Naive** | ✅ | ✅ | HTTP/2 CONNECT over TLS + Basic 鉴权 |
-| **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证 + 多流会话 |
+| **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证；入站单会话多流，出站每连接单流（未复用会话） |
 | **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram + **端口跳跃（`server_ports` / `hop_interval`）** |
 | **TUIC v5** | ✅ | ✅ | QUIC + TLS exporter 认证 + TCP + native/UoT/`udp_over_stream` + **`zero_rtt_handshake`（0-RTT）** |
-| **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层；入站为 `PLANNED` |
+| **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层，可经 `detour` 作 VLESS/Trojan 内层传输；decoy `hmacIgnore` 未实现；入站为 `PLANNED` |
 | **SSH** | ⏳ | ✅ | 出站支持 `direct-tcpip`（密码/私钥/host key 固定）；入站为 `PLANNED` |
-| **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 线格式 + ChaCha20-Poly1305 |
-| **Cloudflare WARP** | — | ✅ | 设备注册/密钥轮换 + 端点候选 + 复用 WireGuard 数据面；WebUI 可生成配置 |
+| **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 握手 + ChaCha20-Poly1305；**数据面应用字节流隧道，不封装 IP，不能与 wg-quick/Cloudflare 边缘互通** |
+| **Cloudflare WARP** | — | ✅ | 设备注册/密钥轮换 + 端点候选 + 复用上述 WireGuard 数据面；WebUI 可生成配置 |
 | **Tor** | — | ✅ | SOCKS5 → Tor SocksPort + `.onion` 域名透传 |
 | **TUN** | ✅ | — | `tun2socks` userspace 栈（IPv4/IPv6 TCP + UDP）；非 Linux 返回 `Unsupported` |
-| **REALITY / uTLS** | — | ✅ | `chrome` / `firefox` / `safari` 3 套指纹 + TLS 1.3；支持 Xray 临时证书 HMAC 验证（`vless.tls.reality`） |
+| **REALITY / uTLS** | — | ⚠️ | 仅 `vless.tls.reality`；`chrome` / `firefox` / `safari` 3 套近似指纹 + TLS 1.3；独立 `type = "reality"` 拒绝，未与 Xray 实机互通验证 |
 
 ### Cloudflare WARP
 
-WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warpscout-account.json`）、轮换密钥、刷新边缘端点并生成 `[[outbounds]]` 配置片段；后端 API 位于 `/anovex/api/warp/*`。WARP 使用标准 WireGuard 数据面，注册直连 `api.devices.cloudflare.com`（受限网络可在请求中传 `proxy`）；AmneziaWG / MASQUE 传输暂不支持。
+WebUI「工具 → Cloudflare WARP」可注册新设备（或加载已有 `warpscout-account.json`）、轮换密钥、刷新边缘端点并生成 `[[outbounds]]` 配置片段；后端 API 位于 `/anovex/api/warp/*`。WARP 复用本项目 WireGuard 数据面；该数据面只实现了标准握手/加密报文，载荷不封装 IP，**不能与 Cloudflare WARP 边缘真实互通**（TD-022），仅可作自有对端实验。注册直连 `api.devices.cloudflare.com`（受限网络可在请求中传 `proxy`）；AmneziaWG / MASQUE 传输暂不支持。
 
 ---
 
@@ -190,7 +190,9 @@ anovex takeover --simulate
 - **跨平台范围**：工作区支持在 **Linux 与 Windows** 上完整编译与测试（CI 包含 `windows-portability` 任务）；Linux 专属能力（真内核 TUN、`redirect` / `tproxy` netfilter、`/etc/resolv.conf` 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 平台会显式返回 `Unsupported`，不静默降级。
 - **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
 - **透明代理入站**：`redirect` / `tproxy` 已实现（TCP 走 `SO_ORIGINAL_DST` / TPROXY 本地地址恢复目标，UDP 走 `IP_RECVORIGDSTADDR`），但**内核转发规则需另行安装**（`anovex_platform::transparent::plan_rules` 生成 iptables/nft 命令）；TPROXY 需要内核 `xt_TPROXY` 模块，部分 nftables 环境下 REDIRECT UDP 无法恢复原始目标。非 Linux 平台显式返回 `Unsupported`。
-- **REALITY 兼容性**：`REALITY` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通。
+- **REALITY 兼容性**：`vless.tls.reality` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通，且尚无真实 Xray 服务端 e2e；独立 `type = "reality"` 出站校验期拒绝。
+- **出站 UDP 缺口**：SOCKS5 出站 UDP ASSOCIATE 未实现（仅入站可用）；HTTP/Naive/AnyTLS/ShadowTLS/SSH 出站无 UDP。
+- **出站 detour**：本地 TCP bridge，支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP；UDP 仅 VLESS/Trojan/VMess；单跳，组/QUIC/UDP-原生协议校验期拒绝。
 - **Geo 分流数据库由内核托管**：`[route.geoip]` / `[route.geosite]` 可只写 `path`（相对路径按配置文件目录解析），内核在文件缺失时自动下载：先尝试 `download_url` / `download_urls`（可配置稳定加速源），再按内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 顺序回退；响应经 protobuf 解析校验后原子替换，失败逐源告警但不阻断启动。默认每 24h 刷新磁盘文件（`update_interval` 可改，配置重载后生效）；下载走直连，不经系统代理或 `download_detour`。仍缺库时规则不命中并落入 `final`，启动告警 `geo rules are configured but no GeoIP/GeoSite database is loaded`。
 - **Fake-IP 已退役**：引擎只返回真实 IP；导入配置中的 legacy `fakeip` 服务器/规则会被跳过并告警，不再参与分流。
 

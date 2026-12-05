@@ -23,4 +23,4 @@
 
 ## 当前阶段
 
-基准闭环已完成：配置/匹配/DNS/路由/代理组/协议与传输/TUN 数据面/API/WebUI 已按代码可用；运行时链路（VMess 互通、DNS profile 隔离、TUN 非阻塞与策略路由、Geo 缺库告警与多源自动下载）已收敛。矩阵剩余入站 `shadowtls` / `ssh` 与接口/网络类型匹配数据源。详见 `.project/CURRENT_PHASE.md`。
+基准闭环已完成：配置/匹配/DNS/路由/代理组/协议与传输/TUN 数据面/API/WebUI 已按代码可用；运行时链路（VMess 互通、DNS profile 隔离、TUN 非阻塞与策略路由、Geo 缺库告警与多源自动下载）已收敛。剩余 PLANNED/部分实现：入站 `shadowtls` / `ssh`、接口/网络类型匹配数据源、WireGuard/WARP IP 封装、ShadowTLS `hmacIgnore`、AnyTLS 会话复用/padding、SOCKS5 出站 UDP、TUN IPv6 实机复测。详见 `.project/CURRENT_PHASE.md` 与 `.project/DEBT.md`。

@@ -87,7 +87,7 @@
 - [x] `PROTO-007` SS 0-RTT `accept` 修复 + VMess `chacha20-poly1305`/`none`/`zero` + `UrlTestGroup` 真实隧道 HTTP 测速
 - [x] `PROTO-008` TUIC `0-RTT`（`into_0rtt`）与 `udp_over_stream` + Hysteria2 端口跳跃（`server_ports`、`hop_interval`、`?mport=`）
 - [x] `PROTO-009` Shadowsocks-2022（`2022-blake3-*` TCP+UDP）+ SIP003 插件（`v2ray-plugin`、`obfs-local`）
-- [x] `PROTO-010` VLESS `xtls-rprx-vision` + XUDP（`CMD_MUX`）+ Xray 原生兼容 `vless.tls.reality`（Ed25519 + HMAC-SHA512）+ `tls.utls` 指纹
+- [x] `PROTO-010` VLESS `xtls-rprx-vision` + XUDP（`CMD_MUX`）+ `vless.tls.reality` 兼容实现（Ed25519 + HMAC-SHA512，未实机互通）+ `tls.utls` 指纹
 - [x] `CFG-005` Mihomo 转换补齐 `rule-providers`（`http`/`file`/`inline`，支持 `yaml`/`text`/`srs` + `anovex-match` 加载器）与逻辑规则（`AND`/`OR`/`NOT` 含嵌套）
 - [x] `DOCS-001` 全仓文档美化排版与真实状态同步（`README.md`、`CHANGELOG.md`、`ROADMAP.md`、`docs/*`、`HANDOFF.md`、`.project/*`）
 
@@ -111,13 +111,14 @@
 ## 2026-12-06 审计后剩余任务
 
 - [ ] `TD-022` WireGuard/WARP：实现 smoltcp IP 封装数据面，或永久保持“仅自有对端实验”定位并在文档/校验中禁止标准 WG 预期。
-- [ ] `TD-023` ShadowTLS v3：实现 decoy `hmacIgnore` 链与内层 `detour`，否则保持“不可生产使用”标注。
-- [ ] `TD-024` VMess 入站：实现 SHAKE128 chunk masking + global padding；当前非 `0x01` option 显式拒绝。
-- [ ] `TD-025` DNS Unknown RDATA：对含压缩指针类型去压缩或丢弃。
-- [ ] `TD-026` DoH 服务端接入 `ConnectInfo` 记录 client IP，使 `source_ip_cidr` 对 DoH 生效。
-- [ ] `TD-027` DNS 接管排除 anovex 自身明文 UDP/53 上游（fwmark/uid/cgroup）。
-- [ ] `TD-028` 接通 `[testing]` 其余旋钮；解决 `experimental.api` 与 `clash_api` 默认端口冲突。
-- [ ] `TD-029` Hysteria2/TUIC 入站会话超时与任务上限；AnyTLS 会话复用/padding；Naive padding。
-- [ ] `TD-030` TUN IPv6 平台地址/路由与按 mtu 计算 MSS/UDP 上限。
+- [ ] `TD-023` ShadowTLS v3：decoy `hmacIgnore` 链仍未实现（内层 `detour` 已由本地 TCP bridge 打通）；保持“不可生产使用”标注。
+- [x] `TD-024` VMess 入站 SHAKE128 chunk masking + global padding 已实现（参考向量单测）。
+- [x] `TD-025` DNS Unknown RDATA 已覆盖 DNAME/KX/RP/AFSDB/RT/PX/NAPTR 去压缩与重编码。
+- [x] `TD-026` DoH 服务端已接入 `ConnectInfo`，`source_ip_cidr` 对 DoH 生效。
+- [x] `TD-027` DNS 接管已用 `SO_MARK=0x1a2b` + nft/iptables mark ACCEPT 排除自身上游。
+- [x] `TD-028` `[testing] enabled/interval/test_url` 已消费，其余旋钮校验期拒绝；API 端口冲突已校验。
+- [ ] `TD-029`（部分）Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS 会话复用/padding、Naive padding 仍未实现。
+- [x] `TD-030` TUN IPv6 地址/路由与按 MTU 计算 MSS/UDP 上限已实现（MemoryTunDevice IPv6 e2e；实机 IPv6 未复测）。
 - [x] `TD-031` 出站 `detour` 已用本地 TCP bridge 实现（单跳，TCP 承载协议），见 `anovex-runtime/src/detour.rs` 与 `detour_e2e`。
-- [ ] `TD-032` DoH/H3 detour 连接复用、DoT/TCP keep-alive。
+- [x] `TD-032` DoH detour 已复用 TLS+h2，DoQ/DoH3 endpoint 按地址族创建；DoT/TCP keep-alive 仍未暴露。
+- [ ] `TD-011` SOCKS5 出站 UDP ASSOCIATE 仍未实现（仅入站 UDP 可用）。

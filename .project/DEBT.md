@@ -8,7 +8,7 @@
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
 - TD-009 ~~代理链无环检测缺失~~ 已解决：`validate.rs::check_detour_cycles` 对出站 detour/group 边做三色 DFS，配置期拒绝环；`outbound_detour` 覆盖全部 21 种出站类型
 - TD-010 ~~urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟~~ 已解决：`UrlTestGroup` 配置 `url` 后经各成员出站隧道真实发起 HTTP 探测并计算端到端 RTT
-- TD-011 ~~socks 出站 UDP associate 未实现~~ 已解决：OutboundUdp 抽象 + SOCKS/SS UDP 关联 + UoT 全链路 e2e；HTTP 出站仍无 UDP
+- TD-011（部分解决）：OutboundUdp 抽象、Shadowsocks TCP/UDP、VLESS/Trojan/VMess 的 UDP-over-TCP（UoT/XUDP）均已实现并有 e2e；**SOCKS5 出站 UDP ASSOCIATE 仍未实现**（`Socks5Outbound::connect_udp` 返回 `NotSupported`，只有 SOCKS 入站 UDP 可用），HTTP 出站无 UDP。
 - TD-012 ~~字节统计（bytes_up/down）未接入 relay~~ 已复核关闭：`inbound/mod.rs::dial_via_router` 统一用 `TrackedStream` 包裹 TCP 数据流，`poll_read/poll_write` 经 `add_down/add_up` 计入连接与全局 Counters
 - TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
@@ -16,7 +16,7 @@
 - TD-013 WireGuard 仅消费对端 cookie reply，本端不主动生成 cookie reply（抗 DoS 的 cookie 机制未实现）；普通握手与互操作不受影响。
 - TD-014 入站 shadowtls / ssh 未实现（PROTOCOL_MATRIX 标为 PLANNED）；入站 hysteria2 / tuic v5 与出站方向均已实现并 e2e。
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
-- TD-016 DoH 服务端未记录客户端 IP（axum ConnectInfo 接入），DoH 入站查询暂不参与按客户端分流；UDP/TCP/DoT 已支持。
+- TD-016（已解决，见 TD-026）DoH 服务端已通过 axum `ConnectInfo` 填充客户端 IP，`source_ip_cidr` 对 DoH 入站生效；UDP/TCP/DoT 同样支持。
 - TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（DoQ/DoH3/DoH(reqwest) 已复用）。
 - `TD-018` Mihomo 转换未覆盖：`SSR`/`snell`/`hysteria` v1/`.mrs` 二进制 rule-provider/`vless REALITY` 参数 —— 转换时逐条 warning 跳过，不生成无效配置（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 逻辑规则已补齐）。
 - TD-019 已解析但未实现的配置字段（domain_strategy/bind_interface/udp_over_tcp 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff（明文/透明入站）、VLESS `packet_encoding = "xudp"` / `xtls-rprx-vision` / `tls.reality` + `tls.utls`、Shadowsocks-2022 + SIP003、VMess `chacha20-poly1305` / `none` / `zero`、Hysteria2 端口跳跃、TUIC `udp_over_stream` / `zero_rtt_handshake`、TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 均已实现并解除拒绝；TUN 数据面 sniff 仍未实现，保持显式拒绝。
@@ -79,6 +79,6 @@
 - TD-027（已解决）DNS 接管自环：核心出站 socket 统一 `SO_MARK=0x1a2b`，nft `meta mark 0x1a2b accept` 与 iptables mark ACCEPT 规则排除自身上游；测试断言 3 条规则。
 - TD-028（已解决）`[testing]` 未消费旋钮与 API 端口冲突：`enabled/interval/test_url` 作为 urltest 默认值消费；其余 `test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 在配置校验期显式拒绝；`experimental.api` 与 `clash_api` 端口冲突校验并测试。
 - TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS 客户端仍未实现会话复用/padding scheme，Naive padding 仍未实现。
-- TD-030（已解决）TUN IPv6/MTU：平台层安装 `fd00:99::1/126` 地址与 v4/v6 策略路由（`AF_UNSPEC` fwmark），TUN 桥按配置 MTU 推导 TCP MSS/UDP 上限；单测 + aarch64 实机（真内核 TCP/UDP）验证。
-- TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH（这些协议的 UDP 均走 TCP 流，因此 UDP 也可用）；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
+- TD-030（已解决）TUN IPv6/MTU：平台层安装 `fd00:99::1/126` 地址与 v4/v6 策略路由（`AF_UNSPEC` fwmark），TUN 桥按配置 MTU 推导 TCP MSS/UDP 上限；MemoryTunDevice IPv6 TCP/UDP e2e + aarch64 实机 IPv4 真内核 TCP/UDP 已验证；**IPv6 平台接线已有代码与单测，但尚未在实机复测**。
+- TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP 拨号；UDP 仅 VLESS/Trojan/VMess 可用（其 UDP 封装在到服务器的 TCP 隧道内），Socks/HTTP 出站本身无 UDP，Naive/AnyTLS/ShadowTLS/SSH 无 UDP。Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
 - TD-032（已解决）DoH detour 连接复用：`HttpsDetourTransport` 复用 TLS+h2 连接（失效重建、响应体 65535 上限）；DoQ/DoH3 endpoint 按目标地址族创建；DoT/TCP keep-alive 配置仍未暴露（不构成功能缺失）。

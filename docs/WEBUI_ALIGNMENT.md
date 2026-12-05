@@ -49,7 +49,7 @@
 
 无 UI 的已实现配置段（只能改订阅原文/配置文件）：
 
-- `testing.*`：自动测速周期、超时、并发、各项探测开关、历史容量、降级阈值（`build.rs:1477` 真实消费）。
+- `testing.*`：`enabled/interval/test_url` 作为 urltest 默认值真实消费；`test_dns/test_tcp/...`、`degraded_rtt_ms`、`unhealthy_loss_ratio` 无实现，校验期显式拒绝；`parallelism/timeout/history_capacity` 由探针消费。
 - `recovery.*`：重试次数、退避、熔断阈值、恢复项（`build.rs:134`）。
 - `experimental.cache_file.*`：DNS 缓存持久化、`cache_id`、flush 间隔（`runtime/lib.rs:53`）。
 - `experimental.v2ray_api.*`：StatsService gRPC（`runtime/lib.rs:292`）。

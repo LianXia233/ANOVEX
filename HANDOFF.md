@@ -44,7 +44,7 @@
 
 ### 3.3 协议与传输栈
 - **入站**：`socks`（TCP + UDP associate，15s 握手超时）、`http`（CONNECT + absolute-form，15s 握手超时）、`mixed`、`direct`、`shadowsocks`（经典 AEAD + 0-RTT 首包粘包保留 + UDP）、`trojan`、`vless`、`vmess`（AEAD：`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，与 sing-vmess 对拍）、`naive`、`anytls`、`hysteria2`、`tuic` v5、`tun`（Linux `smoltcp` IPv4/IPv6 TCP + UDP，非阻塞读/逐帧写/MSS 分段，进程内 rtnetlink 策略路由自愈）、`redirect` / `tproxy`（Linux）。
-- **出站**：`direct`、`block`、`socks5`、`http`、`shadowsocks`（经典 AEAD + **Shadowsocks-2022 `2022-blake3-*` TCP/UDP** + 原生 **SIP003 `v2ray-plugin` / `obfs-local`**）、`trojan`、`vless`（**`xtls-rprx-vision`** + **XUDP `CMD_MUX`** + **`tls.reality` Xray 互通** + **`tls.utls`**）、`vmess`（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`）、`naive`、`anytls`、`hysteria2`（含 **`server_ports` / `hop_interval` 端口跳跃**）、`tuic` v5（native / UoT / **`udp_over_stream`** / **`zero_rtt_handshake`**）、`shadowtls` v3、`ssh`、`tor`、`wireguard`（标准 BLAKE2s/MAC1/cookie）、`warp`（Cloudflare WARP 设备注册与 WireGuard 数据面）、`reality`。
+- **出站**：`direct`、`block`、`socks5`（仅 TCP，UDP ASSOCIATE 未实现）、`http`、`shadowsocks`（经典 AEAD + **Shadowsocks-2022 `2022-blake3-*` TCP/UDP** + 原生 **SIP003 `v2ray-plugin` / `obfs-local`**）、`trojan`、`vless`（**`xtls-rprx-vision`** + **XUDP `CMD_MUX`** + **`tls.reality` 兼容实现（未实机互通）** + **`tls.utls`**）、`vmess`（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`）、`naive`、`anytls`（每连接单流，未复用会话）、`hysteria2`（含 **`server_ports` / `hop_interval` 端口跳跃**）、`tuic` v5（native / UoT / **`udp_over_stream`** / **`zero_rtt_handshake`**）、`shadowtls` v3、`ssh`、`tor`、`wireguard`（标准 BLAKE2s/MAC1/cookie 握手；数据面不封装 IP）、`warp`（设备注册 + 复用上述数据面）；独立 `reality` 出站校验期拒绝。出站 `detour` 由本地 TCP bridge 实现（Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH，单跳）。
 - **传输层**：`tcp`、`tls`、`ws`（RFC 6455）、`httpupgrade`、`http`（HTTP/1.1 streaming）、`grpc`、`http2`（CONNECT）、`quic`（v2rayquic）、`reality` + `utls`（`chrome` / `firefox` / `safari`）。
 
 ### 3.4 API、WebUI 与自愈
@@ -67,7 +67,9 @@
 | DNS | legacy `fakeip` | 引擎已退役假 IP；配置中的 fakeip 服务器/规则仅兼容识别，运行时跳过并告警 |
 | 匹配数据源 | 网络接口 / 网络类型匹配器 | 缺平台数据源，仍为 `PLANNED` |
 | Mihomo 转换 | `SSR` / `snell` / `hysteria` v1 / `.mrs` | 逐条 warning 跳过，不静默丢弃（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 已支持） |
-| WireGuard | Cookie reply 主动签发 | 仅消费对端 cookie reply，普通握手与互操作不受影响 |
+| WireGuard | IP 封装数据面 | 仅握手/加密报文为标准实现，应用字节流直接作为 transport payload；不能与 wg-quick/Cloudflare 边缘互通（TD-022） |
+| WireGuard | Cookie reply 主动签发 | 仅消费对端 cookie reply，普通握手不受影响 |
+| SOCKS5 出站 | UDP ASSOCIATE | 未实现（`NotSupported`）；Shadowsocks/VLESS/Trojan/VMess 的 UDP 与 Hysteria2/TUIC native UDP 可用 |
 
 ---
 

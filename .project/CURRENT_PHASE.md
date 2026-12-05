@@ -23,7 +23,7 @@
   - 配置诚实边界校验 `reject_ignored_fields`（未接线字段显式拒绝；TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 已实现并接受，TUN `sniff` 仍拒绝）
 - **全协议与扩展特性**
   - **入站**：`socks` / `http` / `mixed` / `direct` / `tun`（双栈 IPv4/IPv6 TCP+UDP）/ `shadowsocks`（含 SS-2022 + 0-RTT）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + REALITY）/ `vmess` / `naive` / `anytls` / `hysteria2` / `tuic` v5
-  - **出站**：`direct` / `block` / `socks` / `http` / `shadowsocks`（含 `2022-blake3-*` + SIP003 `v2ray-plugin`/`obfs-local`）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + Xray 原生兼容 `vless.tls.reality` + `tls.utls`）/ `vmess`（含 `chacha20-poly1305` / `none` / `zero`）/ `naive` / `anytls` / `hysteria2`（含端口跳跃 `server_ports` / `hop_interval`）/ `tuic` v5（含 `0-RTT` + `udp_over_stream`）/ `shadowtls` v3 / `ssh` / `tor` / `wireguard`
+  - **出站**：`direct` / `block` / `socks`（仅 TCP，UDP ASSOCIATE 未实现）/ `http` / `shadowsocks`（含 `2022-blake3-*` + SIP003 `v2ray-plugin`/`obfs-local`）/ `trojan` / `vless`（含 `xtls-rprx-vision` + XUDP + `vless.tls.reality` 兼容实现 + `tls.utls`）/ `vmess`（含 `chacha20-poly1305` / `none` / `zero`）/ `naive` / `anytls`（每连接单流）/ `hysteria2`（含端口跳跃 `server_ports` / `hop_interval`）/ `tuic` v5（含 `0-RTT` + `udp_over_stream`）/ `shadowtls` v3 / `ssh` / `tor` / `wireguard`（握手标准，数据面不封装 IP）；出站 `detour` 经本地 TCP bridge 支持 TCP 承载协议
   - **传输层**：`tcp` / `ws` / `httpupgrade` / `http` / `grpc` / `http2` / `quic`
   - **运行时链路修复**：VMess 请求头/KDF/分块长度对齐 V2Fly 与 sing-vmess；TUN 非阻塞读、逐帧写、TCP MSS/UDP MTU 上界与进程内 rtnetlink 策略路由自愈；代理组 UDP session 委托；Geo 规则缺库告警 + 内核多源自动下载与 24h 刷新
 - **DNS、路由与代理组**
@@ -44,4 +44,4 @@
 ## 2026-12-06 审计收口
 
 - 已完成：全量代码/协议审查、P0 修复批次、未实现能力显式拒绝、文档矩阵同步、本地门禁全绿、aarch64 实机端到端验证与清理。
-- 剩余 PLANNED：入站 `shadowtls`/`ssh`；接口/网络类型匹配数据源；WireGuard IP 封装数据面；ShadowTLS ignore 链/detour；VMess 入站 chunk masking；DNS Unknown RDATA 去压缩；DoH 服务端 client IP；TUN IPv6 平台接线（见 `.project/DEBT.md` TD-022..032）。
+- 剩余 PLANNED / 部分实现：入站 `shadowtls`/`ssh`；接口/网络类型匹配数据源；WireGuard/WARP IP 封装数据面（TD-022）；ShadowTLS decoy `hmacIgnore` 链（TD-023，detour 已可用）；AnyTLS 客户端会话复用/padding scheme 与 Naive padding（TD-029）；SOCKS5 出站 UDP ASSOCIATE（TD-011）。TUN IPv6 平台接线代码与 MemoryTunDevice e2e 已有，但未做 aarch64 实机 IPv6 复测。

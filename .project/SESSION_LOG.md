@@ -5,7 +5,7 @@
 ## 2026-12-06 outbound detour 落地（本地 TCP bridge）
 - 背景：`outbound.detour` 此前在校验期被整体拒绝，导致 ShadowTLS 只能单独使用、无法作为 VLESS/Trojan 的内层传输（TD-031）。
 - 实现：新增 `crates/anovex-runtime/src/detour.rs`，为每个带 detour 的出站绑定 `127.0.0.1:0` 监听；协议拨号器把 configured server 替换为该桥地址，桥用 detour 出站 `connect(target)` 后 `copy_bidirectional`。构建分三阶段：先建无 detour 的普通出站 → 再建 detour 出站（目标已存在）→ 最后建组；`Runtime::shutdown` 通过 `CancellationToken` 关闭桥。
-- 能力边界：支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH（这些协议的 UDP 走 TCP 流，故 UDP 同样可用）；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输继续显式拒绝；只允许单跳，嵌套 detour 拒绝。
+- 能力边界：Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP 可经 bridge；UDP 仅 VLESS/Trojan/VMess（UoT/XUDP 封装在 TCP 流内）可用，Socks/HTTP 出站本无 UDP，Naive/AnyTLS/ShadowTLS/SSH 无 UDP；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输继续显式拒绝；只允许单跳，嵌套 detour 拒绝。
 - 测试：新增 `detour_e2e`（SOCKS 出站经 bridge 连本地上游 SOCKS 再回显 14 字节）与 5 项校验用例（允许/SS 拒绝/组拒绝/嵌套拒绝/QUIC 拒绝）；`anovex-option` 47 项全绿。
 - 文档：`.project/DEBT.md` 关闭 TD-024..028/030/031/032，TD-023 改为部分解决（detour 可用，decoy `hmacIgnore` 仍缺），TD-029 保留部分项；矩阵同步。
 

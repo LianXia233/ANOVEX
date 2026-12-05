@@ -1,6 +1,6 @@
 # AtomDNS 参考分析（DNS 基准）
 
-> **2026-12-04 对齐进度更新**：下表多数差距已关闭——多实例缓存（`[[dns.groups]]` 独立缓存）、缓存落盘/恢复（`experimental.cache_file`）、requery 预热（`[dns.prewarm]` 接线 runtime）、乐观窗口配置化（`[dns.optimistic] interval`）、审计/上游统计/热门域名排名接入 API 与内置 WebUI「DNS 引擎」视图、DoQ/DoH3、ECS、按客户端分流（DNS 规则 `source_ip_cidr` + 服务端填充 client IP，e2e）、组级 strategy、节点域名专用解析器与 DNS profile 隔离。DNS 固定 Real-IP，fake-IP 已退役，legacy 配置仅兼容识别并跳过告警。剩余：路由学习（TD-017）、DoT/TCP keep-alive 池（TD-017）、DoH 服务端 client IP（TD-016）、AdGuard/DDNS/重定向插件语义（按需逐项评估）。
+> **2026-12-04 对齐进度更新**：下表多数差距已关闭——多实例缓存（`[[dns.groups]]` 独立缓存）、缓存落盘/恢复（`experimental.cache_file`）、requery 预热（`[dns.prewarm]` 接线 runtime）、乐观窗口配置化（`[dns.optimistic] interval`）、审计/上游统计/热门域名排名接入 API 与内置 WebUI「DNS 引擎」视图、DoQ/DoH3、ECS、按客户端分流（DNS 规则 `source_ip_cidr` + 服务端填充 client IP，e2e）、组级 strategy、节点域名专用解析器与 DNS profile 隔离。DNS 固定 Real-IP，fake-IP 已退役，legacy 配置仅兼容识别并跳过告警。剩余：路由学习（TD-017）、DoT/TCP keep-alive 池（TD-017）、AdGuard/DDNS/重定向插件语义（按需逐项评估）。DoH 服务端 client IP 已补齐（TD-016/026 关闭）。
 
 ## 1. 基本信息
 
@@ -41,7 +41,7 @@
 | UDP/TCP/DoT/DoH 上游 + 连接复用 | UDP/TCP/DoT/DoH 已实现；DoQ/DoH3/DoH(reqwest) 已连接复用 | DoT/TCP keep-alive 池仍未实现（TD-017） |
 | DoQ / DoH3（QUIC） | **已实现**（`quinn` / `h3`，RFC 9250） | 已关闭 |
 | ECS（EDNS Client Subnet） | **已实现** `dns.client_subnet`，真 UDP 上游 E2E | 已关闭 |
-| 按客户端分流 | **已实现** DNS 规则 `source_ip_cidr` + UDP/TCP/DoT 服务端填充 client IP | DoH 服务端 client IP 仍未补齐（TD-016） |
+| 按客户端分流 | **已实现** DNS 规则 `source_ip_cidr` + UDP/TCP/DoT/DoH 服务端填充 client IP | DoH 已通过 `ConnectInfo` 补齐（TD-016/026 关闭）；审计环仍不记录客户端 IP |
 | 专属分流组（组绑定上游+独立缓存） | **已实现** `[[dns.groups]]` 并发择优 + 独立缓存 | 已关闭 |
 | 规则订阅多格式（SRS / geosite dat / Clash YAML） | **已实现** SRS 二进制 + legacy geosite/geoip dat + source JSON 文本规则集；Mihomo YAML 转换支持 rule-providers | MRS 非 sing-box 格式，不列入 |
 | 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL） | 无 | TD-017：`anovex-dns` 学习表 + 查询前置判断 |
@@ -58,7 +58,7 @@
 ## 5. 后续实现顺序（DNS 方向）
 
 1. TD-017：路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）与 DoT/TCP keep-alive 池。
-2. TD-016：DoH 服务端记录客户端 IP，使 DoH 查询参与按客户端分流。
+2. TD-016/026 已完成：DoH 服务端记录客户端 IP，使 DoH 查询参与按客户端分流。
 3. AdGuard / DDNS / 重定向插件语义按需逐项评估。
 4. fake-IP 兼容字段在下游配置清理完成后移除（TD-021）。
 

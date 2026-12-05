@@ -77,7 +77,7 @@
 - **背景**：早期实现缺少标准 BLAKE2s KDF 与 MAC1/cookie，无法与原生 WireGuard 互通。
 - **方案**：严格按 `wireguard-go` 实现 BLAKE2s KDF、148B/92B 报文、MAC1/MAC2；用独立参考向量回归；本端消费 cookie reply。
 - **原因**：协议价值在于互通。
-- **影响**：与标准 WireGuard 对端可互通。
+- **影响**：握手/密钥调度与标准 WireGuard 对端一致；但数据面未实现 IP 封装，不能实际与 wg-quick/Cloudflare 边缘承载流量（TD-022）。
 - **允许变更**：是，若需完整 cookie 生成可补齐。
 
 ## D-0009 提交身份固定为 `LianXia233`（2026-12-03）
@@ -96,7 +96,7 @@
 ## D-0011 协议全特性对齐策略（2026-12-04）
 - **背景**：核心代理协议需达到与 sing-box / Xray / Mihomo 生产生态一致的高级特性互通。
 - **方案**：
-  - `VLESS` 补齐 `xtls-rprx-vision`、XUDP（`CMD_MUX`）与 Xray 原生 `vless.tls.reality`（Ed25519 + HMAC-SHA512）+ `tls.utls` 指纹；
+  - `VLESS` 补齐 `xtls-rprx-vision`、XUDP（`CMD_MUX`）与 `vless.tls.reality`（Xray 兼容实现：Ed25519 + HMAC-SHA512，未实机互通）+ `tls.utls` 指纹；
   - `Shadowsocks` 补齐 `2022-blake3-*`（TCP+UDP）、0-RTT `accept` 修复及 SIP003 插件进程管理（`v2ray-plugin`/`obfs-local`）；
   - `VMess` 补齐 `chacha20-poly1305` / `none` / `zero`；
   - `Hysteria2` 补齐端口跳跃（`server_ports` / `hop_interval` / `?mport=`）；
@@ -119,7 +119,7 @@
 
 ## D-0014 TUN 非阻塞/逐帧写与进程内策略路由（2026-12-04）
 - **背景**：真内核 TUN 实测出现阻塞读导致回包不发、多响应拼接成畸形帧、出站分段超过 MTU 且带 DF，以及依赖外部脚本安装策略路由导致 respawn 后断网。
-- **方案**：`/dev/net/tun` 使用 `O_NONBLOCK`，EAGAIN 正常返回；写侧 `poll(POLLOUT)` 有界重试且每帧一次 `write()`；TCP SYN 仅设 1460B MSS 并按 MSS 分段，UDP 超过 MTU 直接丢弃；最小 rtnetlink 在进程内安装地址、UP、`rp_filter=0` 与 `fwmark` 策略路由（`auto_route` 默认开启，table 105 / mark `0x163` / priority 105 可覆盖）。
+- **方案**：`/dev/net/tun` 使用 `O_NONBLOCK`，EAGAIN 正常返回；写侧 `poll(POLLOUT)` 有界重试且每帧一次 `write()`；TCP MSS 与 UDP 载荷上限由配置 MTU 推导（IPv4 扣 40/28、IPv6 扣 60/48），UDP 超限直接丢弃；最小 rtnetlink 在进程内安装 IPv4/IPv6 地址、UP、`rp_filter=0` 与 `fwmark` 策略路由（`auto_route` 默认开启，table 105 / mark `0x163` / priority 105 可覆盖）。
 - **影响**：TUN 重建与进程重启后数据路径自愈；外部脚本接管路由时可显式关闭 `auto_route`。
 - **允许变更**：是。
 

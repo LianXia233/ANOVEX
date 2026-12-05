@@ -113,26 +113,41 @@ sequenceDiagram
     U-->>E: DNS 响应 → 校验 → 缓存/reverse_mapping
 ```
 
-## 4. 出站协议矩阵（已实现并 e2e）
+## 4. 出站协议矩阵（实现状态与互操作边界）
 
 | 类别 | 已实现 |
 | --- | --- |
-| 基础 | direct / block / socks / http / mixed |
+| 基础 | direct / block / socks / http |
 | 加密协议 | shadowsocks / vmess / vless / trojan / naive / anytls |
 | QUIC 系 | hysteria2 / tuic v5（native datagram + UoT 单向流） |
-| TLS 混淆 | shadowtls v3 / REALITY + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证） |
-| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 + ChaCha20-Poly1305 userspace 隧道） / warp（Cloudflare 设备注册 + 复用 wireguard 数据面；WebUI 可生成配置） |
+| TLS 混淆 | shadowtls v3（出站，decoy `hmacIgnore` 未实现） / `vless.tls.reality` + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证，未与 Xray 实机互通验证） |
+| 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 握手，但数据面是应用字节流隧道而非 IP 封装） / warp（Cloudflare 设备注册 + 复用未封装 IP 的 wireguard 数据面） |
 | 传输 | tcp / ws / httpupgrade / http / grpc / http2 CONNECT / quic（v2rayquic） |
 | TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/IPv6 TCP 终止 + UDP session 桥接 |
-| UDP | UoT（SS/VLESS/Trojan/VMess）、native datagram（Hysteria2/TUIC）、SSH/tor/wireguard 显式不支持 |
+| UDP | UoT（VLESS/Trojan/VMess）、SS UDP、native datagram（Hysteria2/TUIC）；SOCKS5 出站 UDP ASSOCIATE、HTTP、Naive/AnyTLS/ShadowTLS/SSH/tor/wireguard 显式不支持 |
+| 出站 detour | 本地 TCP bridge（`anovex-runtime/detour.rs`）：Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP；UDP 仅 VLESS/Trojan/VMess；单跳，组/QUIC/UDP-原生协议拒绝 |
+
+### 4.0 出站 `detour` 的本地 TCP bridge
+
+协议拨号器只接受具体 `TcpStream`，无法直接把另一个出站返回的流交给 TLS/WS 栈。因此 `detour`
+实现为进程内 loopback bridge（`crates/anovex-runtime/src/detour.rs`）：
+
+1. 构建期先装配无 detour 的普通出站，再为每个带 detour 的出站绑定 `127.0.0.1:0`，用 detour
+   出站 `connect(原 server)`；最后把该出站构造参数中的 server 替换为 bridge 地址。
+2. TLS `server_name` 始终保留配置值（或原 host 兜底），避免 SNI 变成 `127.0.0.1`。
+3. bridge 随 `Runtime::shutdown()`/`Drop` 的 `CancellationToken` 停止；每条连接建立有 10s 超时。
+
+边界：只支持单跳；组、QUIC 传输、Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/独立 REALITY
+在校验期拒绝；UDP 仅 VLESS/Trojan/VMess 可用（其 UDP 封装在到服务器的 TCP 流内）。
 
 ### 4.1 TUN 数据路径不变量
 
 - `LinuxTunDevice` 以 `O_NONBLOCK` 打开 `/dev/net/tun`；无包可读时立即返回 `None`，否则
   `drain_device` 会占住任务，使 `pump_outbound` / `pump_udp` 永远收不到回包。
 - 每次 `write()` 只写一帧。TUN 设备把一次写视为一个 IP 包，多个回包拼接会被内核判为畸形帧并丢弃。
-- TCP 出站按 `MAX_TCP_SEGMENT_PAYLOAD = 1460` 分段，MSS 选项只在 SYN 段发出；UDP 超过
-  `MAX_UDP_PAYLOAD = 1472` 直接丢弃，避免 DF 帧超过 MTU 后在内核侧静默消失。
+- TCP 按配置 MTU 推导 MSS（IPv4 扣 40、IPv6 扣 60，clamp 536..65535），MSS 选项只在本端
+  SYN 段发出；UDP 载荷上限按 MTU 扣除 IP/UDP 头（IPv4 28、IPv6 48），超限直接丢弃，
+  避免 DF 帧超过 MTU 后在内核侧静默消失。
 - 设备 `open()` 自行设置 MTU、地址、`IFF_UP` 与 `rp_filter=0`，并通过最小 rtnetlink 实现安装
   `default dev <tun> table N` 与 `fwmark → table` 规则；`auto_route` 默认开启，可用
   `route_table` / `route_mark` / `route_rule_priority` 覆盖（默认 105 / `0x163` / 105）。
@@ -145,7 +160,7 @@ sing-box 基准内的全部协议/传输/平台模块均已实现并通过编译
 | 项目 | 实现状态 | 边界说明 |
 | --- | --- | --- |
 | TUN / redirect / tproxy | tun2socks userspace 栈已实现（IPv4/IPv6 TCP 握手 + UDP session + 出站桥接 e2e）；非阻塞读、逐帧写、MSS/MTU 分段与进程内 rtnetlink 策略路由已接线；redirect/tproxy 透明入站已实现并接线到 router（TCP SO_ORIGINAL_DST / TPROXY 本地地址，UDP IP_RECVORIGDSTADDR） | 真内核 TUN 设备需 `CAP_NET_ADMIN`；沙箱用 MemoryTunDevice 验证数据面。redirect TCP 已在隔离 netns 用真 iptables REDIRECT 端到端验证；TPROXY 绑定已验证但本沙箱缺 `xt_TPROXY` 内核模块无法做完整转发；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成（需特权安装）。非 Linux 目标编译为显式 `Unsupported` |
-| wireguard | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation/92B response、MAC1 + MAC2/cookie、ChaCha20-Poly1305 传输 | 已用独立实现生成的字节级握手向量验证 initiation/response/chain key/transport keys 完全一致；本端不主动发 cookie reply（仅消费对端发送的），普通握手不受影响 |
+| wireguard | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation/92B response、MAC1 + MAC2/cookie、ChaCha20-Poly1305 传输；**数据面不封装 IP，直接把应用字节流作为 transport payload** | 已用独立实现生成的字节级握手向量验证 initiation/response/chain key/transport keys 完全一致；但无法与 wg-quick / Cloudflare WARP 边缘互通，只能用于自有对端实验（TD-022）；本端不主动发 cookie reply |
 | REALITY / uTLS | 手写 TLS1.3 ClientHello 三指纹 + REALITY 握手认证/密钥调度，10 单测 | 认证 tag 为自定义 HMAC 扩展、仅 SHA256 套件 0x1301/0x1302，与 Xray 原生 AES-GCM 封口不完全互通 |
 | Geo 分流 | `geoip` / `geosite` 规则与 legacy `.dat` 解析已实现；内核托管缺库下载与周期刷新 | `path` 可省略（相对路径按配置目录解析）；缺库时按 `download_url` → `download_urls` → 内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 直连下载，protobuf 校验后原子落盘，`update_interval` 默认 24h 刷新磁盘文件；全部源失败时规则不命中并落入 `final`，启动告警（递归检查路由/DNS/嵌套规则） |
 | tor | SOCKS5→Tor SocksPort + .onion 域名透传 e2e | Tor 进程监管交外部 supervisor（executable_path/torrc 配置对齐） |
