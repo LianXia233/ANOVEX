@@ -78,3 +78,25 @@
 
 - `0a276a8` fix(api,webui): DNS 原生配置保存对 null 报错；TUN 协议栈值域与落盘对齐内核
 - `45c91f8` style(webui): DNS 原生配置改为标准表单块布局，修复卡片挤压
+
+---
+
+## 修复结果（2026-12-05 晚）
+
+| 编号 | 状态 | 落地方式 |
+|---|---|---|
+| 1 DNS 原生保存 | 已修 | 后端跳过 null，前端剔除空值；实机保存成功 |
+| 2 TUN 协议栈 | 已修 | 值域 userspace/gvisor，写入 tun 入站，无 TUN 时 warning，回读不再空白 |
+| 3 DNS 引擎开关 | 已修 | 关闭只移除监听并 `auto_listen=false`，servers/groups/rules/final 全部保留；`enable` 改由监听状态推导 |
+| 4 配置混入 | 已修 | 持久化到 `mixin.yaml`，`profiles/{id}/apply` 时深合并（rules 前置、null 删除）并由内核校验；单测覆盖 |
+| 5 混合端口/局域网静默无效 | 已修 | 未命中入站时返回 warnings，页面 toast 明示 |
+| 6 DNS 双页映射 | 已修 | 主上游按地址去重、跳过 direct/fb 标签；保存时同地址不再重复建 tag |
+| 7 ipv6 与 ipv6Mode | 已修 | 关闭 IPv6 时策略固定 off，开关与策略联动，`mode=off` 时总开关显为关 |
+| 8 TUN 静默改模式 | 已修 | 仅当前模式为 off 时才切 tun，否则 warning 提示手动切换 |
+| 9 规则只读 | 已修 | 规则页「编辑规则」JSON 编辑器，写 `route.rules`，保存前内核校验 |
+| 10 WARP 仅生成片段 | 说明 | 页面文案已注明"复制到出站配置" |
+| 11 ACL 依赖 hook | 保留 | `/proxy/acl` 由 `proxy-rules.sh` 读取；接口在无 hook 时返回 applied=false（后续可在 UI 提示） |
+
+P1 中新增覆盖：`testing` / `recovery` / `cache_file` / `log` / `clash_api` / `v2ray_api` 全部有表单（工具 → 内核参数，`GET|PUT /config/sections`，深合并后由核心校验）；备份页新增「导出合并配置」（`GET /configs/backup`）；设置页展示 `/core/capabilities` 能力矩阵；`route.rules` 可在规则页编辑。
+
+仍未提供 UI（有意保留）：`/auth/status|refresh`（轮换密钥会让当前会话立即失效，需要专门的重新登录流程）、连接级 `/acl`（与透明代理 ACL 同名不同义，避免误用）、`/probe/capabilities`（内部能力探测）、`/dns/audit`（指标与 `/dns/upstreams` 重复，保留兼容）。

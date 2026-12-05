@@ -446,3 +446,8 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 修复 DNS 原生保存 null 报 400（后端跳过 null，前端剔除空值）。
 - 修复 TUN 协议栈：值域收敛 gvisor/userspace、写入 tun 入站、无 TUN 时 warning、默认回读 userspace、前端不再留空。
 - 实机 md5 6d3fa9bd…，UI/API/内网解析/LAN 均正常。
+
+### 2026-12-05（第八轮）— 对齐项全量修复
+
+- DNS 引擎开关只停监听；混入参与订阅应用并持久化；新增内核参数页（testing/recovery/cache_file/log/clash_api/v2ray_api）与 route.rules JSON 编辑器；备份页导出合并配置；设置页能力矩阵、IPv6 联动、写入告警。
+- 实机 md5 61af45f3…，UI/API/DNS/LAN 正常。

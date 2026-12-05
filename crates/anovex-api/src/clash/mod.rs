@@ -616,9 +616,13 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         let addr = s.get("address").and_then(|v| v.as_str()).unwrap_or("");
         if !tag.is_empty() && !addr.is_empty() {
             tag_addr.insert(tag.to_string(), addr.to_string());
-            if tag.starts_with("fb") || tag.contains("fallback") {
+            if (tag.starts_with("fb") || tag.contains("fallback"))
+                && !fallback_list.iter().any(|a| a == addr)
+            {
                 fallback_list.push(addr.to_string());
-            } else if tag.starts_with("direct") || tag.contains("cn") {
+            } else if (tag.starts_with("direct") || tag.contains("cn"))
+                && !direct_list.iter().any(|a| a == addr)
+            {
                 direct_list.push(addr.to_string());
             }
         }
