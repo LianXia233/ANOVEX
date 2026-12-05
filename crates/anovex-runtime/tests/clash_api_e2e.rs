@@ -186,6 +186,41 @@ async fn clash_api_rest_auth_webui_and_selector() {
         .unwrap();
     assert!(js.contains("ANOVEXAPI"), "webui js not served");
 
+    // Native DNS editor endpoint: GET must return the complete DnsOptions surface
+    // (not the mihomo projection) so the WebUI can configure every supported field.
+    let raw: Value = client
+        .get(format!("{base}/anovex/api/dns/raw"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(raw.get("dns").is_some(), "dns/raw must return a dns object");
+    let types = raw["supported_types"]
+        .as_array()
+        .expect("supported_types array");
+    assert!(
+        types.iter().any(|t| t.as_str() == Some("https")),
+        "DoH must be supported"
+    );
+    assert!(
+        types.iter().any(|t| t.as_str() == Some("fakeip")),
+        "fakeip must be supported"
+    );
+    let native_js = client
+        .get(format!("{base}/anovex/js/views/dns-native.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        native_js.contains("dnsNative"),
+        "native DNS view script not served"
+    );
+
     runtime.shutdown();
     runtime.wait().await;
 }

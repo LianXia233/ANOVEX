@@ -1250,6 +1250,43 @@ pub(crate) fn validate_text(text: &str) -> Result<(String, Vec<String>), Vec<Str
     }
 }
 
+/// GET /dns/raw — the complete native `DnsOptions` section (sing-box shape), not the mihomo
+/// projection. Every field the core understands is returned so the WebUI can edit all of it.
+async fn dns_raw_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let cfg = config_json(&s);
+    let dns = cfg.get("dns").cloned().unwrap_or_else(|| json!({}));
+    Json(json!({
+        "running": s.dns.is_some(),
+        "dns": dns,
+        "supported_types": anovex_option::dns::SUPPORTED_DNS_TYPES,
+    }))
+    .into_response()
+}
+
+/// PUT /dns/raw — replace the whole `[dns]` section with an editor-supplied native object.
+/// Body may be `{"dns": {...}}` or the bare dns object. Validated by the real core parser.
+async fn dns_raw_put(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let dns = body.get("dns").unwrap_or(&body);
+    match apply_dns_raw(&s, dns) {
+        Ok(result) => restart_response(&s, result),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
+}
+
 async fn config_validate(
     State(s): State<Arc<ClashState>>,
     headers: HeaderMap,
@@ -1302,6 +1339,73 @@ pub(crate) fn write_config_text(state: &ClashState, text: &str) -> Result<PathBu
     }
     std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Converts a JSON value into an equivalent `toml::Value`. JSON numbers become TOML integers
+/// or floats, objects become tables, arrays stay arrays. Used by the native DNS editor so the
+/// full `DnsOptions` surface can be persisted into the live TOML document without a hand-written
+/// per-field mapper (which would drift from the option structs as they evolve).
+fn dns_json_to_toml(value: &Value) -> Result<toml::Value, String> {
+    match value {
+        Value::Null => Err("null 不能写入 TOML".into()),
+        Value::Bool(b) => Ok(toml::Value::Boolean(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(toml::Value::Integer(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(toml::Value::Float(f))
+            } else {
+                Err(format!("数字 {n} 超出 TOML 范围"))
+            }
+        }
+        Value::String(s) => Ok(toml::Value::String(s.clone())),
+        Value::Array(items) => items
+            .iter()
+            .map(dns_json_to_toml)
+            .collect::<Result<Vec<_>, _>>()
+            .map(toml::Value::Array),
+        Value::Object(map) => {
+            let mut table = toml::Table::new();
+            for (key, val) in map {
+                // Skip empty optional collections the editor emits but that would create
+                // meaningless empty arrays/tables in the file.
+                match val {
+                    Value::Array(a) if a.is_empty() => continue,
+                    Value::Object(o) if o.is_empty() => continue,
+                    _ => {}
+                }
+                table.insert(key.clone(), dns_json_to_toml(val)?);
+            }
+            Ok(toml::Value::Table(table))
+        }
+    }
+}
+
+/// Merges a native `DnsOptions` JSON into the given config TOML text and validates the result
+/// with the real core parser. Kept state-free so validation can be unit-tested directly.
+fn merge_dns_raw_into_config(text: &str, dns: &Value) -> Result<String, String> {
+    let dns_table = match dns_json_to_toml(dns)? {
+        toml::Value::Table(t) => t,
+        _ => return Err("dns 必须是对象".into()),
+    };
+    let mut table: toml::Table = toml::from_str(text).map_err(|e| format!("配置解析失败: {e}"))?;
+    table.insert("dns".into(), toml::Value::Table(dns_table));
+    let merged = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let config = anovex_option::Config::parse_str(&merged).map_err(|e| format!("配置无效: {e}"))?;
+    config
+        .validate()
+        .map_err(|e| format!("配置校验失败: {e}"))?;
+    Ok(merged)
+}
+
+/// Replaces the whole `[dns]` section with the editor's native `DnsOptions` JSON, validates the
+/// resulting config against the real core parser, then writes it back. Returns the standard
+/// restart response so procd restarts the process with the new DNS config.
+pub(crate) fn apply_dns_raw(state: &ClashState, dns: &Value) -> Result<Value, String> {
+    let text = state_config_text(state)?;
+    let merged = merge_dns_raw_into_config(&text, dns)?;
+    write_config_text(state, &merged)?;
+    Ok(json!({"ok": true, "restartRequired": true}))
 }
 
 /// Applies the WebUI's partial config patch onto the live TOML document.
@@ -3425,6 +3529,7 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
         .route("/system/proxy", get(system_proxy))
         .route("/system/geo", post(system_geo))
         .route("/config/validate", post(config_validate))
+        .route("/dns/raw", get(dns_raw_get).put(dns_raw_put))
         .route("/diagnostics", get(diagnostics))
         .route("/probe/capabilities", get(probe_capabilities))
         .route("/probe/batch", post(probe_batch))
@@ -3456,6 +3561,7 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
 #[cfg(test)]
 mod probe_target_tests {
     use super::parse_probe_target;
+    use serde_json::Value;
 
     #[test]
     fn splits_url_into_host_without_scheme() {
@@ -3493,5 +3599,139 @@ mod probe_target_tests {
     fn rejects_spaces_and_empty_targets() {
         assert!(parse_probe_target("", "https").is_err());
         assert!(parse_probe_target("https://exa mple.com", "https").is_err());
+    }
+
+    #[test]
+    fn dns_json_to_toml_maps_all_scalar_types() {
+        let v: Value = serde_json::from_str(
+            r#"{"strategy":"prefer_ipv4","disable_cache":true,"cache_capacity":4096,
+                "timeout":"5s","strategy_ratio":0.5,"listen_port":1053}"#,
+        )
+        .unwrap();
+        let t = super::dns_json_to_toml(&v)
+            .unwrap()
+            .as_table()
+            .unwrap()
+            .clone();
+        assert_eq!(t.get("strategy").unwrap().as_str(), Some("prefer_ipv4"));
+        assert_eq!(t.get("disable_cache").unwrap().as_bool(), Some(true));
+        assert_eq!(t.get("cache_capacity").unwrap().as_integer(), Some(4096));
+        assert_eq!(t.get("timeout").unwrap().as_str(), Some("5s"));
+        assert_eq!(t.get("listen_port").unwrap().as_integer(), Some(1053));
+        assert!(t.get("strategy_ratio").unwrap().as_float().is_some());
+    }
+
+    #[test]
+    fn dns_json_to_toml_skips_empty_collections_and_rejects_null() {
+        let v: Value = serde_json::from_str(
+            r#"{"servers":[],"groups":{},"rules":[{"tag":"x"}],"final":"ns-0"}"#,
+        )
+        .unwrap();
+        let t = super::dns_json_to_toml(&v)
+            .unwrap()
+            .as_table()
+            .unwrap()
+            .clone();
+        assert!(!t.contains_key("servers"), "empty arrays must be skipped");
+        assert!(!t.contains_key("groups"), "empty objects must be skipped");
+        assert!(t.contains_key("rules"));
+        assert_eq!(t.get("final").unwrap().as_str(), Some("ns-0"));
+        assert!(super::dns_json_to_toml(&Value::Null).is_err());
+        let with_null: Value = serde_json::from_str(r#"{"a":null}"#).unwrap();
+        assert!(super::dns_json_to_toml(&with_null).is_err());
+    }
+
+    const MIN_CONFIG: &str = r#"
+[[inbounds]]
+tag = "socks-in"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = 17890
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+
+    #[test]
+    fn merge_dns_raw_accepts_full_native_options() {
+        let dns: Value = serde_json::from_str(
+            r#"{
+                "servers": [
+                    {"tag":"local","type":"https","server":"223.5.5.5"},
+                    {"tag":"remote","type":"https","server":"1.1.1.1","detour":"direct"}
+                ],
+                "groups": [{"tag":"dns-remote","servers":["remote"],"strategy":"prefer_ipv4"}],
+                "rules": [{"geosite":["cn"],"server":"local"}],
+                "final":"dns-remote",
+                "strategy":"prefer_ipv4",
+                "timeout":"5s",
+                "disable_cache":false,
+                "cache_capacity":4096,
+                "optimistic":{"enabled":true,"interval":"10s"},
+                "prewarm":{"domains":["example.com"],"interval":"1h"},
+                "auto_listen":true,
+                "listen_port":1053,
+                "udp":true,"tcp":true
+            }"#,
+        )
+        .unwrap();
+        let merged = super::merge_dns_raw_into_config(MIN_CONFIG, &dns).unwrap();
+        let parsed = anovex_option::Config::parse_str(&merged).unwrap();
+        // Config::parse_str force-injects the built-in public DNS on top of the two
+        // user-defined servers, so at least those two must survive plus the built-ins.
+        assert!(parsed.dns.servers.len() >= 2);
+        assert!(parsed.dns.find_server("local").is_some());
+        assert!(parsed.dns.find_server("remote").is_some());
+        assert_eq!(parsed.dns.groups.len(), 1);
+        assert_eq!(parsed.dns.rules.len(), 1);
+        assert_eq!(parsed.dns.final_server.as_deref(), Some("dns-remote"));
+        assert_eq!(parsed.dns.cache_capacity, Some(4096));
+        assert!(parsed.dns.optimistic.is_some());
+        assert!(parsed.dns.prewarm.is_some());
+    }
+
+    #[test]
+    fn merge_dns_raw_rejects_unknown_fields_and_invalid_values() {
+        // `deny_unknown_fields` on DnsOptions means typo'd keys are rejected by the real parser.
+        let bad_key: Value = serde_json::from_str(r#"{"stratgy":"prefer_ipv4"}"#).unwrap();
+        assert!(
+            super::merge_dns_raw_into_config(MIN_CONFIG, &bad_key).is_err(),
+            "unknown DNS field must be rejected"
+        );
+        // Unknown server type must be rejected by validation.
+        let bad_type: Value =
+            serde_json::from_str(r#"{"servers":[{"tag":"x","type":"bogus","server":"1.1.1.1"}]}"#)
+                .unwrap();
+        assert!(
+            super::merge_dns_raw_into_config(MIN_CONFIG, &bad_type).is_err(),
+            "invalid DNS server type must be rejected"
+        );
+    }
+
+    #[test]
+    fn dns_json_to_toml_preserves_nested_optimistic_and_server_fields() {
+        let v: Value = serde_json::from_str(
+            r#"{"optimistic":{"enabled":true,"interval":"10s"},
+                "servers":[{"tag":"cf","type":"https","server":"1.1.1.1","detour":"proxy"}],
+                "prewarm":{"domains":["example.com"],"interval":"1h"}}"#,
+        )
+        .unwrap();
+        let t = super::dns_json_to_toml(&v)
+            .unwrap()
+            .as_table()
+            .unwrap()
+            .clone();
+        let opt = t.get("optimistic").unwrap().as_table().unwrap();
+        assert_eq!(opt.get("enabled").unwrap().as_bool(), Some(true));
+        let servers = t.get("servers").unwrap().as_array().unwrap();
+        let cf = servers[0].as_table().unwrap();
+        assert_eq!(cf.get("detour").unwrap().as_str(), Some("proxy"));
+        assert_eq!(cf.get("type").unwrap().as_str(), Some("https"));
+        let pw = t.get("prewarm").unwrap().as_table().unwrap();
+        assert_eq!(pw.get("interval").unwrap().as_str(), Some("1h"));
     }
 }

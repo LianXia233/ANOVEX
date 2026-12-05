@@ -19,6 +19,7 @@
       ['mixin', '配置混入', '规则/DNS 覆写与合并预览', 'tune'],
       ['acl', '访问控制', '局域网黑白名单与端口/网段排除', 'acl'],
       ['dnsAdvanced', 'DNS 进阶', 'Fallback、分组解析与分域名策略', 'dns'],
+      ['dnsNative', 'DNS 原生配置', '完整 DnsOptions：策略/缓存/乐观/预热/分组/规则/服务端监听', 'tune'],
       ['warp', 'Cloudflare WARP', '注册设备、扫描端点并生成 WARP 出站配置', 'proxies']
     ];
     root.innerHTML = '<div class="tool-grid">' + items.map(function (item) {

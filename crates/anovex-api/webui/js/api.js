@@ -345,6 +345,11 @@ window.ANOVEXAPI = (function () {
 
     /* ---- advanced DNS ---- */
     dnsConfig: function () { return live('dnsConfig', '/dns/config'); },
+    /* Native (full DnsOptions) editor — bypasses the mihomo projection. */
+    dnsRaw: function () { return live('dnsRaw', '/dns/raw'); },
+    saveDnsRaw: function (dns) {
+      return live('saveDnsRaw', { path: '/dns/raw', method: 'PUT' }, dns);
+    },
 
     /* ---- LAN ACL ---- */
     acl: function () { return live('acl', '/proxy/acl'); },

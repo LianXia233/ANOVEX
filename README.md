@@ -27,6 +27,7 @@
   - **内置公共加密 DNS 强制注入**：每次加载配置都会按 tag 幂等补齐内置公共 DNS（国内 阿里/腾讯 + 国际 Cloudflare `1.1.1.1` / Google `8.8.8.8` / Quad9 `9.9.9.9`，均为 IP 式 DoH、bootstrap-free），**即使 `dns.servers` 已配置也强制加入**；用户/订阅自定义的同名服务器原样保留、不被覆盖。`dns.public_dns_fallback = false` 可显式关闭。国内外端点同时在线，配合 `dns.rules` / `[[dns.groups]]` 即可开箱分流。
   - **默认 Real-IP DNS**：DNS 始终返回真实上游 A/AAAA，配合入站 sniff 做域名规则匹配；legacy `fakeip` 配置仅作兼容识别，运行时跳过并告警，不再分配假 IP。
   - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
+  - **WebUI 完整 DNS 支持**：内嵌 WebUI 新增「DNS 原生配置」页（`GET/PUT /dns/raw`），覆盖内核 `DnsOptions` 全部字段——解析策略/超时/独立缓存、缓存开关与容量、反向映射/EDNS 子网、内置公共 DNS 与节点域名解析开关、`optimistic`/`prewarm`、`servers`/`groups`/`rules`/`final`、内置 UDP/TCP/DoT/DoH 服务端监听等；表单与 JSON 双模式，保存经真实内核解析器 `parse + validate` 校验后再写盘并自动重载，非法配置明确拒绝且不落盘。原「DNS 进阶」页的 mihomo 投影保持不变，两页数据互通。
 - **完整代理协议与传输栈（`anovex-protocol`）**
   - 入站与出站全覆盖主流 TCP/UDP 与 QUIC 协议（详见下方[协议矩阵](#协议支持矩阵)）。
   - 支持 `tcp` / `tls` / `ws`（RFC 6455）/ `httpupgrade` / `http`（HTTP/1.1 streaming）/ `http2`（CONNECT）/ `grpc`（Hunk over h2）/ `quic`（v2rayquic）/ `reality` + `utls`。
