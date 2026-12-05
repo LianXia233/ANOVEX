@@ -40,10 +40,10 @@
 1. **入站 `ssh`**：基于 `russh` server 实现 `direct-tcpip` / session 转发（上游 sing-box 亦无 ssh 入站，属自研项）
 2. **接口 / 网络类型匹配数据源**：路由规则中的物理接口名与网络类型（Wi-Fi / Cellular）匹配
 3. **WireGuard/WARP IP 封装数据面**（TD-022）：smoltcp 封装或永久保持自有对端定位
-4. **Naive padding** 与 **AnyTLS 每流独立缓冲**（TD-029 剩余 / TD-033）
+4. **Naive padding**（TD-029 剩余）
 
 ## 2026-12-06 审计收口
 
 - 已完成：全量代码/协议审查、P0 修复批次、未实现能力显式拒绝、文档矩阵同步、本地门禁全绿、aarch64 实机端到端验证与清理。
-- 本轮补齐（2026-12-06 对照 sing-box）：SOCKS5 出站 UDP ASSOCIATE（TD-011 关闭）、ShadowTLS v3 入站 + decoy `hmacIgnore`（PROTO-011/TD-014/TD-023 关闭）、AnyTLS padding scheme + 客户端会话复用（TD-029 仅余 Naive padding）。
-- 剩余 PLANNED / 部分实现：入站 `ssh`；接口/网络类型匹配数据源；WireGuard/WARP IP 封装数据面（TD-022）；Naive padding（TD-029 剩余）；AnyTLS 每流独立缓冲（TD-033）；ShadowTLS 与真实 sing-box 客户端互通实测。TUN IPv6 平台接线代码与 MemoryTunDevice e2e 已有，但未做 aarch64 实机 IPv6 复测。
+- 本轮补齐（2026-12-06 对照 sing-box）：SOCKS5 出站 UDP ASSOCIATE（TD-011 关闭）、ShadowTLS v3 入站 + decoy `hmacIgnore`（PROTO-011/TD-014/TD-023 关闭）、AnyTLS padding scheme + 客户端会话复用 + 每流缓冲隔离（TD-033 关闭，TD-029 仅余 Naive padding）。
+- 剩余 PLANNED / 部分实现：入站 `ssh`；接口/网络类型匹配数据源；WireGuard/WARP IP 封装数据面（TD-022）；Naive padding（TD-029 剩余）；ShadowTLS 与真实 sing-box 客户端互通实测。TUN IPv6 平台接线代码与 MemoryTunDevice e2e 已有，但未做 aarch64 实机 IPv6 复测。

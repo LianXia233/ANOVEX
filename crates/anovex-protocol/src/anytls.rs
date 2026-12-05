@@ -335,12 +335,27 @@ const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound on pooled sessions; idle extras beyond this are closed instead of hoarded.
 const MAX_SESSIONS: usize = 8;
-/// Per-stream frame queue. A stream that stops reading blocks this queue and applies
-/// backpressure to the peer (the same trade-off as upstream's per-stream pipe).
-const STREAM_QUEUE: usize = 64;
+/// Per-stream receive budget. A stream whose consumer stops reading may buffer at most this much
+/// before it is failed on its own — a stalled stream must never stall the whole session.
+const MAX_STREAM_BUFFER: usize = 512 * 1024;
+/// Total receive budget across all streams of one session.
+const MAX_SESSION_BUFFER: usize = 8 * 1024 * 1024;
+/// Hard cap on concurrently open streams. Enforced on the client (refuses to open more) and on the
+/// inbound (rejects excess SYN), so a peer cannot spawn unbounded tasks.
+pub const MAX_STREAMS: usize = 512;
 /// Marker bits for a stream whose uplink (client → server) / downlink (server → client) ended.
 const UP_DONE: u8 = 1;
 const DOWN_DONE: u8 = 2;
+
+/// Delivery state of one open stream.
+struct PendingStream {
+    tx: mpsc::UnboundedSender<StreamEvent>,
+    /// Bytes queued for this stream but not yet written to its local end.
+    buffered: AtomicUsize,
+    /// Fires when the stream is failed locally (budget overflow, session close) and its writer must
+    /// stop instead of parking on a consumer that never reads.
+    cancel: CancellationToken,
+}
 
 /// Events the session reader delivers to one stream.
 enum StreamEvent {
@@ -358,7 +373,9 @@ enum StreamEvent {
 pub struct AnyTlsSession {
     /// `None` once the session has been closed (dropping the sender ends the writer task).
     frames: Mutex<Option<mpsc::Sender<Frame>>>,
-    pending: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
+    pending: Mutex<HashMap<u32, Arc<PendingStream>>>,
+    /// Bytes queued across every stream, bounded by `MAX_SESSION_BUFFER`.
+    buffered: AtomicUsize,
     next_id: AtomicU32,
     active: AtomicUsize,
     closed: AtomicBool,
@@ -421,6 +438,7 @@ impl AnyTlsSession {
         let session = Arc::new(Self {
             frames: Mutex::new(Some(frame_tx)),
             pending: Mutex::new(HashMap::new()),
+            buffered: AtomicUsize::new(0),
             next_id: AtomicU32::new(1),
             active: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -494,30 +512,35 @@ impl AnyTlsSession {
                     }
                 }
                 CMD_SYNACK => {
-                    let tx = session.pending.lock().get(&id).cloned();
-                    if let Some(tx) = tx {
+                    let entry = session.pending.lock().get(&id).cloned();
+                    if let Some(entry) = entry {
                         let result = if frame.data.is_empty() {
                             Ok(())
                         } else {
                             Err(String::from_utf8_lossy(&frame.data).into_owned())
                         };
-                        let _ = tx.send(StreamEvent::SynAck(result)).await;
+                        let _ = entry.tx.send(StreamEvent::SynAck(result));
                     }
                 }
                 CMD_PSH => {
-                    let tx = session.pending.lock().get(&id).cloned();
-                    if let Some(tx) = tx {
-                        // Bounded send: a stalled stream backpressures the connection instead of
-                        // silently dropping bytes.
-                        if tx.send(StreamEvent::Data(frame.data)).await.is_err() {
-                            session.pending.lock().remove(&id);
+                    let entry = session.pending.lock().get(&id).cloned();
+                    if let Some(entry) = entry {
+                        // Nothing here blocks: the frame is queued against the stream's own budget.
+                        // An over-budget stream is failed alone, leaving other streams untouched.
+                        if !session.reserve_buffer(&entry, frame.data.len()) {
+                            tracing::debug!(%id, "anytls: stream over buffer budget, failing it");
+                            session.fail_stream(id, &entry).await;
+                            continue;
+                        }
+                        if entry.tx.send(StreamEvent::Data(frame.data)).is_err() {
+                            session.fail_stream(id, &entry).await;
                         }
                     }
                 }
                 CMD_FIN => {
-                    let tx = session.pending.lock().remove(&id);
-                    if let Some(tx) = tx {
-                        let _ = tx.send(StreamEvent::Fin).await;
+                    let entry = session.pending.lock().remove(&id);
+                    if let Some(entry) = entry {
+                        let _ = entry.tx.send(StreamEvent::Fin);
                     }
                 }
                 CMD_HEART_REQUEST => {
@@ -539,11 +562,70 @@ impl AnyTlsSession {
         let tx = session.frames.lock().take();
         drop(tx);
         let pending = std::mem::take(&mut *session.pending.lock());
-        for (_, tx) in pending {
-            // The channel may already be full; the receiver is gone by the time the stream ends,
-            // so a lossy notification is enough.
-            let _ = tx.try_send(StreamEvent::Closed);
+        for (_, entry) in pending {
+            entry.cancel.cancel();
+            session.charge_back(&entry);
+            let _ = entry.tx.send(StreamEvent::Closed);
         }
+    }
+
+    /// Reserves `len` bytes against the stream and session budgets. Returns `false` when the frame
+    /// would overflow either budget.
+    fn reserve_buffer(&self, entry: &Arc<PendingStream>, len: usize) -> bool {
+        if entry.buffered.load(Ordering::Acquire) + len > MAX_STREAM_BUFFER {
+            return false;
+        }
+        let total = self.buffered.fetch_add(len, Ordering::AcqRel) + len;
+        if total > MAX_SESSION_BUFFER {
+            self.buffered.fetch_sub(len, Ordering::AcqRel);
+            return false;
+        }
+        entry.buffered.fetch_add(len, Ordering::AcqRel);
+        true
+    }
+
+    /// Releases bytes that were actually written to the local end. Saturating because a failed
+    /// stream may have been charged back already.
+    fn release_buffer(&self, entry: &Arc<PendingStream>, len: usize) {
+        let previous = entry.buffered.load(Ordering::Acquire);
+        let released = previous.min(len);
+        entry
+            .buffered
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some(value.saturating_sub(released))
+            })
+            .ok();
+        if released > 0 {
+            self.buffered
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    Some(value.saturating_sub(released))
+                })
+                .ok();
+        }
+    }
+
+    /// Drops whatever this stream still had queued (stream failed, or session closing).
+    fn charge_back(&self, entry: &Arc<PendingStream>) {
+        let remaining = entry.buffered.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            self.buffered
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    Some(value.saturating_sub(remaining))
+                })
+                .ok();
+        }
+    }
+
+    /// Fails one stream locally: tells the server to stop sending, unblocks its writer and lets the
+    /// caller observe an end-of-stream instead of a hang. The session stays usable.
+    async fn fail_stream(&self, id: u32, entry: &Arc<PendingStream>) {
+        self.pending.lock().remove(&id);
+        if let Ok(frames) = self.sender() {
+            let _ = frames.send(fin(id)).await;
+        }
+        entry.cancel.cancel();
+        self.charge_back(entry);
+        let _ = entry.tx.send(StreamEvent::Closed);
     }
 
     /// Opens one stream toward `target` and waits for the server's SYNACK.
@@ -560,8 +642,21 @@ impl AnyTlsSession {
         }
         let frames = self.sender()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
-        let (tx, mut rx) = mpsc::channel::<StreamEvent>(STREAM_QUEUE);
-        self.pending.lock().insert(id, tx);
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let entry = Arc::new(PendingStream {
+            tx,
+            buffered: AtomicUsize::new(0),
+            cancel: CancellationToken::new(),
+        });
+        {
+            let mut pending = self.pending.lock();
+            if pending.len() >= MAX_STREAMS {
+                return Err(io::Error::other(format!(
+                    "anytls session already carries {MAX_STREAMS} streams"
+                )));
+            }
+            pending.insert(id, Arc::clone(&entry));
+        }
         self.active.fetch_add(1, Ordering::AcqRel);
         self.touch();
 
@@ -635,18 +730,34 @@ impl AnyTlsSession {
         });
 
         let down_guard = Arc::clone(&guard);
+        let down_entry = Arc::clone(&entry);
+        let down_session = Arc::clone(self);
         tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
+            loop {
+                let event = tokio::select! {
+                    _ = down_entry.cancel.cancelled() => break,
+                    event = rx.recv() => event,
+                };
                 match event {
-                    StreamEvent::Data(data) => {
-                        if bridge_write.write_all(&data).await.is_err() {
+                    Some(StreamEvent::Data(data)) => {
+                        let len = data.len();
+                        // A consumer that stops reading must not park this task forever: the
+                        // stream's cancel token fires when its budget overflows.
+                        let written = tokio::select! {
+                            _ = down_entry.cancel.cancelled() => break,
+                            written = bridge_write.write_all(&data) => written,
+                        };
+                        if written.is_err() {
                             break;
                         }
+                        down_session.release_buffer(&down_entry, len);
                     }
-                    StreamEvent::Fin | StreamEvent::Closed => break,
-                    StreamEvent::SynAck(_) => {}
+                    Some(StreamEvent::Fin) | Some(StreamEvent::Closed) | None => break,
+                    Some(StreamEvent::SynAck(_)) => {}
                 }
             }
+            down_session.pending.lock().remove(&id);
+            down_session.charge_back(&down_entry);
             let _ = bridge_write.shutdown().await;
             down_guard.mark(DOWN_DONE);
         });

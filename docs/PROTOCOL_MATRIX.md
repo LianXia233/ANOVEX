@@ -27,7 +27,7 @@
 | 出站 | vmess | 是 | AEAD + `aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`；wire format 对齐 V2Fly/sing-vmess | IMPLEMENTED / TESTED（200000 字节多 chunk 双向回显对拍） |
 | 出站 | selector / urltest / fallback / loadbalance | 是 | 手动 / 穿透隧道 HTTP 测速 / 轮询；三类可选组委托成员 `connect_udp_session()` | IMPLEMENTED / TESTED（fallback 仅手动） |
 | 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
-| 出站 | anytls | 是 | TLS + 会话帧；`SessionPool` 单会话多 stream（并发/顺序目标复用同一 TLS 连接，空闲 30s 过期、上限 8、失效重连一次） | IMPLEMENTED / TESTED（3 项 e2e：顺序 3 目标仅 1 条 TCP、并发 3 目标仅 1 条 TCP、死会话快速失败） |
+| 出站 | anytls | 是 | TLS + 会话帧；`SessionPool` 单会话多 stream（空闲 30s 过期、上限 8、失效重连一次）；每流 512 KiB / 会话 8 MiB 预算、512 流上限，卡死流单独失败 | IMPLEMENTED / TESTED（复用 3 项 e2e + 卡死隔离 e2e：64 MiB 洪水不阻塞同会话其他流） |
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` / UDP datagram（分片 + 连接级 demux）+ **Salamander obfs** + **端口跳跃（`server_ports` / `hop_interval`）** | IMPLEMENTED / TESTED（含 obfs 参考向量；aarch64 实机 TCP/UDP） |
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native / UoT（`udp_relay_mode=quic` / `udp_over_stream`）+ 连接级 assoc demux + 分片 + **`zero_rtt_handshake`** | IMPLEMENTED / TESTED（aarch64 实机 TCP/native/UoT UDP） |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | 有限实现：ClientHello 严格可解析；出站 `detour` 已通过本地 TCP bridge 打通，可作 VLESS/Trojan 内层链的传输；decoy `hmacIgnore` 链**未实现**，不能伪装成真实目标站点，生产需自建服务端链路 |

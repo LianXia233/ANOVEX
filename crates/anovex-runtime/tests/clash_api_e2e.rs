@@ -62,14 +62,32 @@ fn auth_client(secret: &str) -> reqwest::Client {
         .unwrap()
 }
 
+/// Starts a runtime on freshly chosen ports, retrying when another test binary grabbed the
+/// ephemeral port between `free_port()` and the actual bind (the port is only reserved for the
+/// duration of the probe).
+async fn start_with_ports(secret: &str) -> (std::sync::Arc<Runtime>, u16, u16) {
+    for _ in 0..5 {
+        let socks_port = free_port();
+        let clash_port = free_port();
+        if socks_port == clash_port {
+            continue;
+        }
+        let cfg =
+            Config::parse_str(&config(socks_port, clash_port, secret)).expect("config parses");
+        cfg.validate().expect("config validates");
+        match Runtime::start(&cfg).await {
+            Ok(runtime) => return (runtime, socks_port, clash_port),
+            Err(error) if format!("{error}").contains("Address already in use") => continue,
+            Err(error) => panic!("runtime starts: {error}"),
+        }
+    }
+    panic!("could not bind free test ports after 5 attempts");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clash_api_rest_auth_webui_and_selector() {
-    let socks_port = free_port();
-    let clash_port = free_port();
+    let (runtime, socks_port, clash_port) = start_with_ports("s3cret").await;
     let base = format!("http://127.0.0.1:{clash_port}");
-    let cfg = Config::parse_str(&config(socks_port, clash_port, "s3cret")).expect("config parses");
-    cfg.validate().expect("config validates");
-    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
 
     // Auth enforcement.
     let noauth = reqwest::get(format!("{base}/anovex/api/status"))
@@ -227,10 +245,7 @@ async fn clash_api_rest_auth_webui_and_selector() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clash_ws_hello_auth_subscribe_snapshot() {
-    let socks_port = free_port();
-    let clash_port = free_port();
-    let cfg = Config::parse_str(&config(socks_port, clash_port, "")).expect("config parses");
-    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+    let (runtime, _socks_port, clash_port) = start_with_ports("").await;
 
     let url = format!("ws://127.0.0.1:{clash_port}/anovex/api/ws");
     let (mut ws, _) = connect_async(url).await.expect("ws connects");
@@ -339,10 +354,7 @@ async fn socks_connect(proxy: u16, dest: std::net::SocketAddr) -> tokio::net::Tc
 async fn clash_connections_track_real_traffic_and_force_close() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let origin_port = origin_server().await;
-    let socks_port = free_port();
-    let clash_port = free_port();
-    let cfg = Config::parse_str(&config(socks_port, clash_port, "")).expect("config parses");
-    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+    let (runtime, socks_port, clash_port) = start_with_ports("").await;
     let client = auth_client("");
 
     let dest = std::net::SocketAddr::from(([127, 0, 0, 1], origin_port));

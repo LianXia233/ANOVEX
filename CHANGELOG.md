@@ -4,6 +4,8 @@
 
 ### Added（2026-12-06 对照 sing-box 协议细节复刻）
 
+- **AnyTLS 每流缓冲隔离**（TD-033 关闭）：读循环改为对每个 stream 只做无锁入队，不再 `await` 在单条流上；每条流 512 KiB、整会话 8 MiB 接收预算，另加 512 条并发流上限（入站同步拒绝超额 SYN）。超预算或会话关闭时只把该流 `cancel` + 向服务端发 FIN，其余流继续工作。e2e `anytls_stall_isolation_e2e`：64 MiB 洪水 + 客户端完全不读时，同会话第二个请求仍在 8s 内完成，卡死流被切断；反向对照（把预算放大到 1 GiB）该用例失败。
+
 - **AnyTLS 客户端会话复用**（TD-029 部分收口）：客户端从「每目标一条 TLS 连接一条 stream」改为会话模型——`AnyTlsSession` 用单个 reader 任务按 `stream_id` 解复用 `SYNACK`/`PSH`/`FIN`/`HEART_REQUEST`/`UPDATE_PADDING`，`SessionPool` 优先复用最新健康会话（忙碌会话也可挂新 stream）、首次握手串行化避免并发建连风暴、空闲 30s 过期、上限 8、池内会话失效自动重连一次；`close()` 通过丢弃 writer channel + 取消 reader 真正关闭 TLS。测试：3 项 e2e（顺序 3 目标仅 1 条 TCP 连接、并发 3 目标仅 1 条 TCP 连接、池内会话被服务端杀死后快速失败），并做反向对照（禁用复用 → 立即退化为 3 条连接）。
 
 - **SOCKS5 出站 UDP ASSOCIATE**（TD-011 关闭）：`Socks5Outbound` 的 greeting/auth 抽为 `handshake()`，新增 `connect_udp_session()` 与 `Socks5UdpSession`（实现 `OutboundUdp`）。语义对齐上游：独立 UDP socket + 复用原控制连接；应答 `BND.ADDR` 为 `0.0.0.0`/`::` 时回落到控制连接 peer IP（不再重解析域名）；`FRAG≠0` 与畸形包丢弃而不摧毁关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 项编解码单测 + 2 项双 runtime e2e（单关联双目标 / 不可达目标不摧毁关联）。

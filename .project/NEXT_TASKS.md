@@ -115,7 +115,8 @@
 - [x] `TD-029`（部分）AnyTLS padding scheme：上游完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧与认证块 padding；md5 `75cff2ad...` 常量比对单测。
 - [x] 质量门禁：`cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。
 - [x] AnyTLS 客户端会话复用：`SessionPool` + 单会话多 stream + 空闲过期 + 失败回退；3 项 e2e（顺序复用 / 并发复用 / 死会话快速失败）。
-- [ ] `TD-029` 剩余：Naive padding；`TD-033` 每流独立缓冲（当前单流反压整条会话）。
+- [ ] `TD-029` 剩余：Naive padding。
+- [x] `TD-033` AnyTLS 每流缓冲隔离：512 KiB/流、8 MiB/会话、512 流上限，超限只失败该流；e2e 64 MiB 洪水下同会话其他请求仍可用。
 - [ ] `TD-023` 剩余：与真实 sing-box 客户端（uTLS TLS 握手）互通实测。
 
 ## 2026-12-06 审计后剩余任务

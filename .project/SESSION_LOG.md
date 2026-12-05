@@ -2,6 +2,18 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 AnyTLS 每流缓冲隔离（TD-033）
+
+- 问题：会话复用后所有 stream 共用一个读循环，原实现对每条流做 `send().await`（64 帧有界队列）。只要一条流的消费者不读，队列填满 → 读循环阻塞 → 同一会话上其他流连 SYNACK 都拿不到。
+- 改造：
+  - `PendingStream { tx: UnboundedSender, buffered: AtomicUsize, cancel: CancellationToken }`；读循环只做无锁入队，永不 `await` 在单条流上。
+  - 预算：单流 512 KiB、整会话 8 MiB、并发流 512（客户端拒绝超额、入站对超额 SYN 回错误 SYNACK，避免无限起任务）。
+  - 超预算/会话关闭：`cancel` 该流 + 向服务端发 FIN + `Closed` 事件；下行任务用 `select!` 同时监听 cancel 与写完成，不会卡在「消费者不读」的 `write_all` 上。
+  - 计数用 saturating 更新，`fail_stream`/下行收尾/会话关闭三处都可能回冲，避免计数器下溢。
+- 测试：`anytls_stall_isolation_e2e`——64 MiB 洪水源 + 客户端完全不读，400ms 后同会话第二个请求必须 8s 内拿到 `small-ok`；随后卡死流必须结束且用户态投递 < 8 MiB。反向对照：把预算放大到 1 GiB 后该用例失败（卡死流持续投递 33 MB+），证明断言有效。
+- 顺带：`clash_api_e2e` 全量并发下偶发 `Address already in use`（临时端口被其它测试二进制抢走），改为 `start_with_ports` 失败换端口重试（≤5 次）。
+- 门禁：fmt / clippy `-D warnings` / 全量 484 项全绿。
+
 ## 2026-12-06 AnyTLS 客户端会话复用 + DoH3 e2e 假失败根因
 
 - AnyTLS 客户端此前「每目标一条 TLS 连接一条 stream」，与上游 `anytls` 的多路复用语义不符。本轮把客户端改成会话模型：

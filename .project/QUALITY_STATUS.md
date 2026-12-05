@@ -38,3 +38,11 @@
 - `cargo test --workspace`：全绿，**483 项通过 / 0 失败 / 0 ignored**
 - 新增：`anytls_session_reuse_e2e` 3 项（顺序复用 1 条连接 / 并发复用 1 条连接 / 池内会话死亡后快速失败）；反向对照（禁用复用 → 3 条连接）验证断言有效
 - 修复：`doh3_runtime_e2e` 真实根因——mock 端点未就绪 + DNS 引擎回退内置公共 DoH；改为先绑定端点、重试助手、`public_dns_fallback = false`，连跑 12 次稳定
+
+## 2026-12-06 AnyTLS 每流缓冲隔离门禁（TD-033）
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过
+- `cargo test --workspace`：全绿，**484 项通过 / 0 失败 / 0 ignored**
+- 新增 `anytls_stall_isolation_e2e`：64 MiB 洪水 + 客户端完全不读，同会话第二个请求仍在 8s 内完成，卡死流被单独切断（用户态缓冲 < 8 MiB）；反向对照（预算放大到 1 GiB）该用例失败，卡死流会持续投递 33 MB+
+- 顺带修 `clash_api_e2e` 的端口抢占假失败：`start_with_ports` 在 `Address already in use` 时换端口重试（最多 5 次），不再让并发测试二进制的临时端口竞争变成红

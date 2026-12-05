@@ -18,7 +18,7 @@ use super::{open_tcp, Inbound, InboundContext, InboundError};
 use crate::anytls::{
     heart_response, pump_stream, read_frame, server_authenticate, server_settings, syn_target,
     synack, writer_task, Frame, PaddingScheme, PaddingState, PshEvent, CMD_FIN, CMD_HEART_REQUEST,
-    CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_UPDATE_PADDING, CMD_WASTE,
+    CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_UPDATE_PADDING, CMD_WASTE, MAX_STREAMS,
 };
 
 pub struct AnyTlsInbound {
@@ -130,6 +130,16 @@ impl AnyTlsInbound {
             };
             match frame.command {
                 CMD_SYN => {
+                    if streams.len() >= MAX_STREAMS {
+                        let _ = frame_tx
+                            .send(Frame {
+                                command: crate::anytls::CMD_SYNACK,
+                                stream_id: frame.stream_id,
+                                data: Bytes::from(format!("too many streams ({MAX_STREAMS})")),
+                            })
+                            .await;
+                        continue;
+                    }
                     let target = match syn_target(&frame.data) {
                         Ok(target) => target,
                         Err(e) => {
