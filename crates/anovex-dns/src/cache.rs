@@ -1,5 +1,12 @@
 //! DNS cache with TTL clamping, negative caching, LRU eviction and hit statistics.
+//!
+//! The cache is sharded: keys are distributed across [`SHARD_COUNT`] independent LRU caches,
+//! each guarded by its own lock. This removes the single global mutex from the hot path so
+//! concurrent DNS lookups on different names no longer serialize. The configured `capacity`
+//! is distributed exactly across shards, so the total number of live entries never exceeds it.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::message::Message;
 use crate::name::Name;
+
+/// Number of independent cache shards. A power of two keeps routing cheap and is ample for
+/// embedded routers, where DNS lookups are mostly spread across many distinct names.
+const SHARD_COUNT: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
@@ -47,9 +58,26 @@ pub struct CacheStats {
     pub expired: u64,
 }
 
+/// One independently locked LRU partition of the cache.
+#[derive(Debug)]
+struct Shard {
+    cache: Mutex<LruCache<CacheKey, CacheEntry>>,
+    capacity: usize,
+}
+
+impl Shard {
+    fn new(capacity: usize) -> Self {
+        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            cache: Mutex::new(LruCache::new(cap)),
+            capacity,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DnsCache {
-    inner: Mutex<LruCache<CacheKey, CacheEntry>>,
+    shards: Box<[Shard]>,
     ttl_min: u32,
     ttl_max: u32,
     hits: AtomicU64,
@@ -65,20 +93,7 @@ pub struct DnsCache {
 
 impl DnsCache {
     pub fn new(capacity: usize, ttl_min: u32, ttl_max: u32) -> Arc<Self> {
-        let capacity = capacity.max(1);
-        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
-        Arc::new(Self {
-            inner: Mutex::new(LruCache::new(cap)),
-            ttl_min: ttl_min.min(ttl_max),
-            ttl_max,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            inserts: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-            expired: AtomicU64::new(0),
-            capacity,
-            disable_expire: false,
-        })
+        Self::build(capacity, ttl_min, ttl_max, false)
     }
 
     /// Constructs a cache with an explicit `disable_expire` policy (`dns.disable_expire`).
@@ -88,10 +103,22 @@ impl DnsCache {
         ttl_max: u32,
         disable_expire: bool,
     ) -> Arc<Self> {
+        Self::build(capacity, ttl_min, ttl_max, disable_expire)
+    }
+
+    fn build(capacity: usize, ttl_min: u32, ttl_max: u32, disable_expire: bool) -> Arc<Self> {
         let capacity = capacity.max(1);
-        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN);
+        // Never create more shards than entries: every shard must hold at least one entry.
+        let shard_count = SHARD_COUNT.min(capacity);
+        let base = capacity / shard_count;
+        let extra = capacity % shard_count;
+        // Distribute the exact capacity: the first `extra` shards hold one extra slot. This
+        // guarantees sum(shard.capacity) == capacity, so total capacity is conserved.
+        let shards: Vec<Shard> = (0..shard_count)
+            .map(|i| Shard::new(base + usize::from(i < extra)))
+            .collect();
         Arc::new(Self {
-            inner: Mutex::new(LruCache::new(cap)),
+            shards: shards.into_boxed_slice(),
             ttl_min: ttl_min.min(ttl_max),
             ttl_max,
             hits: AtomicU64::new(0),
@@ -104,6 +131,15 @@ impl DnsCache {
         })
     }
 
+    /// Maps a key to a stable shard. The same key always lands in the same shard, which is what
+    /// makes get/insert/remove consistent without a global lock.
+    fn shard_for(&self, key: &CacheKey) -> &Shard {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let index = (hasher.finish() as usize) % self.shards.len();
+        &self.shards[index]
+    }
+
     pub fn disable_expire(&self) -> bool {
         self.disable_expire
     }
@@ -113,7 +149,7 @@ impl DnsCache {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().len()
+        self.shards.iter().map(|s| s.cache.lock().len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -122,7 +158,8 @@ impl DnsCache {
 
     /// Returns a cached response with TTLs decremented by the time spent in the cache.
     pub fn get(&self, key: &CacheKey) -> Option<Message> {
-        let mut guard = self.inner.lock();
+        let shard = self.shard_for(key);
+        let mut guard = shard.cache.lock();
         let now = Instant::now();
         let expired = !self.disable_expire
             && match guard.peek(key) {
@@ -136,6 +173,7 @@ impl DnsCache {
             return None;
         }
         let entry = guard.get(key)?.clone();
+        drop(guard);
         let mut message = entry.message;
         if !self.disable_expire {
             let elapsed = now.duration_since(entry.inserted).as_secs() as u32;
@@ -156,7 +194,8 @@ impl DnsCache {
     /// Read that tolerates expired entries: returns `(message, stale)` while still inside the
     /// optimistic window, so the caller can answer immediately and refresh in the background.
     pub fn get_optimistic(&self, key: &CacheKey, window: Duration) -> Option<(Message, bool)> {
-        let mut guard = self.inner.lock();
+        let shard = self.shard_for(key);
+        let mut guard = shard.cache.lock();
         let now = Instant::now();
         let entry = guard.peek(key)?.clone();
         let age = now.duration_since(entry.inserted);
@@ -184,6 +223,7 @@ impl DnsCache {
                 1
             };
         }
+        drop(guard);
         if fresh {
             self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -221,8 +261,9 @@ impl DnsCache {
         message
             .additionals
             .retain(|r| r.rtype != crate::record::RecordType::Opt);
-        let mut guard = self.inner.lock();
-        if guard.len() >= self.capacity && !guard.contains(&key) {
+        let shard = self.shard_for(&key);
+        let mut guard = shard.cache.lock();
+        if guard.len() >= shard.capacity && !guard.contains(&key) {
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
         guard.put(
@@ -233,31 +274,37 @@ impl DnsCache {
                 ttl: Duration::from_secs(ttl as u64),
             },
         );
+        drop(guard);
         self.inserts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn remove(&self, key: &CacheKey) -> bool {
-        self.inner.lock().pop(key).is_some()
+        self.shard_for(key).cache.lock().pop(key).is_some()
     }
 
     pub fn clear(&self) {
-        self.inner.lock().clear();
+        for shard in &self.shards {
+            shard.cache.lock().clear();
+        }
     }
 
     pub fn purge_expired(&self) -> usize {
         if self.disable_expire {
             return 0;
         }
-        let mut guard = self.inner.lock();
         let now = Instant::now();
-        let expired: Vec<CacheKey> = guard
-            .iter()
-            .filter(|(_, entry)| now.duration_since(entry.inserted) >= entry.ttl)
-            .map(|(k, _)| k.clone())
-            .collect();
-        let count = expired.len();
-        for key in expired {
-            guard.pop(&key);
+        let mut count = 0usize;
+        for shard in &self.shards {
+            let mut guard = shard.cache.lock();
+            let expired: Vec<CacheKey> = guard
+                .iter()
+                .filter(|(_, entry)| now.duration_since(entry.inserted) >= entry.ttl)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired {
+                guard.pop(&key);
+                count += 1;
+            }
         }
         self.expired.fetch_add(count as u64, Ordering::Relaxed);
         count
@@ -288,10 +335,10 @@ impl DnsCache {
     /// it left off instead of artificially refreshing every record.
     pub fn snapshot(&self) -> CacheFileState {
         let now = Instant::now();
-        let guard = self.inner.lock();
-        let entries = guard
-            .iter()
-            .filter_map(|(key, entry)| {
+        let mut entries = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.cache.lock();
+            entries.extend(guard.iter().filter_map(|(key, entry)| {
                 let age = now.duration_since(entry.inserted);
                 if !self.disable_expire && age >= entry.ttl {
                     return None;
@@ -306,8 +353,8 @@ impl DnsCache {
                     message: entry.message.clone(),
                     remaining_secs: remaining.as_secs(),
                 })
-            })
-            .collect();
+            }));
+        }
         CacheFileState {
             version: CACHE_FILE_VERSION,
             entries,
@@ -322,7 +369,6 @@ impl DnsCache {
             return 0;
         }
         let mut restored = 0usize;
-        let mut guard = self.inner.lock();
         for item in state.entries {
             if item.remaining_secs == 0 {
                 continue;
@@ -331,7 +377,8 @@ impl DnsCache {
             if ttl_secs == 0 {
                 continue;
             }
-            guard.put(
+            let shard = self.shard_for(&item.key);
+            shard.cache.lock().put(
                 item.key,
                 CacheEntry {
                     message: item.message,
@@ -417,22 +464,26 @@ mod tests {
         m
     }
 
+    fn key(name: &str) -> CacheKey {
+        CacheKey {
+            name: Name::parse(name).unwrap(),
+            qtype: 1,
+            qclass: 1,
+        }
+    }
+
     #[test]
     fn disable_expire_keeps_entries_and_full_ttl() {
         // ttl_min=2 forces a 2s cache TTL (response TTL 2). After sleeping past it, a normal
         // cache drops the entry while a disable_expire cache keeps it with the original TTL.
         let normal = DnsCache::new(8, 2, 10);
         let frozen = DnsCache::with_disable_expire(8, 2, 10, true);
-        let key = CacheKey {
-            name: Name::parse("frozen.example").unwrap(),
-            qtype: 1,
-            qclass: 1,
-        };
-        normal.insert(key.clone(), response(2));
-        frozen.insert(key.clone(), response(2));
+        let k = key("frozen.example");
+        normal.insert(k.clone(), response(2));
+        frozen.insert(k.clone(), response(2));
         std::thread::sleep(Duration::from_millis(2100));
-        assert!(normal.get(&key).is_none(), "normal cache expires the entry");
-        let hit = frozen.get(&key).expect("disable_expire never expires");
+        assert!(normal.get(&k).is_none(), "normal cache expires the entry");
+        let hit = frozen.get(&k).expect("disable_expire never expires");
         assert_eq!(hit.answers[0].ttl, 2, "TTL is not decremented");
         assert_eq!(frozen.purge_expired(), 0, "nothing is purged");
         assert!(frozen.disable_expire());
@@ -441,13 +492,9 @@ mod tests {
     #[test]
     fn hit_and_ttl_clamp() {
         let cache = DnsCache::new(16, 10, 3600);
-        let key = CacheKey {
-            name: Name::parse("example.com").unwrap(),
-            qtype: 1,
-            qclass: 1,
-        };
-        cache.insert(key.clone(), response(5));
-        let hit = cache.get(&key).expect("cached");
+        let k = key("example.com");
+        cache.insert(k.clone(), response(5));
+        let hit = cache.get(&k).expect("cached");
         assert_eq!(
             hit.answers[0].ttl, 10,
             "ttl is clamped to the configured minimum"
@@ -460,18 +507,16 @@ mod tests {
     }
 
     #[test]
-    fn lru_eviction() {
+    fn lru_eviction_conserves_total_capacity() {
+        // With sharding, eviction happens inside the shard a key maps to. The exact per-shard
+        // victim depends on the hash, but the global invariants must hold: total entries never
+        // exceed capacity and at least one entry is evicted once capacity is exceeded.
         let cache = DnsCache::new(2, 1, 100);
         for name in ["a.com", "b.com", "c.com"] {
-            let key = CacheKey {
-                name: Name::parse(name).unwrap(),
-                qtype: 1,
-                qclass: 1,
-            };
-            cache.insert(key, response(60));
+            cache.insert(key(name), response(60));
         }
-        assert!(cache.len() <= 2);
-        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.len() <= 2, "total live entries never exceed capacity");
+        assert!(cache.stats().evictions >= 1, "pressure evicts something");
     }
 
     #[test]
@@ -479,26 +524,22 @@ mod tests {
         let cache = DnsCache::new(4, 1, 100);
         let query = Message::new_query(1, Name::parse("x.com").unwrap(), RecordType::A);
         let m = Message::response_for(&query, ResponseCode::SERVFAIL);
-        let key = CacheKey::from_query(&query).unwrap();
-        cache.insert(key.clone(), m);
-        assert!(cache.get(&key).is_none());
+        let k = CacheKey::from_query(&query).unwrap();
+        cache.insert(k.clone(), m);
+        assert!(cache.get(&k).is_none());
     }
 
     #[test]
     fn snapshot_restore_preserves_records_and_clamps_ttl() {
         let cache = DnsCache::new(8, 10, 3600);
-        let key = CacheKey {
-            name: Name::parse("persist.example").unwrap(),
-            qtype: 1,
-            qclass: 1,
-        };
-        cache.insert(key.clone(), response(600));
+        let k = key("persist.example");
+        cache.insert(k.clone(), response(600));
         let snapshot = cache.snapshot();
         assert_eq!(snapshot.entries.len(), 1);
 
         let fresh = DnsCache::new(8, 10, 3600);
         assert_eq!(fresh.restore(snapshot), 1);
-        let hit = fresh.get(&key).expect("restored entry is live");
+        let hit = fresh.get(&k).expect("restored entry is live");
         // Remaining TTL is stored at whole-second precision, so a freshly restored record
         // reports a TTL of 599..=600 depending on sub-second elapsed time.
         assert!((599..=600).contains(&hit.answers[0].ttl));
@@ -511,11 +552,7 @@ mod tests {
     #[test]
     fn restore_rejects_wrong_version_and_zero_ttl() {
         let cache = DnsCache::new(8, 1, 100);
-        let key = CacheKey {
-            name: Name::parse("zero.example").unwrap(),
-            qtype: 1,
-            qclass: 1,
-        };
+        let k = key("zero.example");
         let bad = CacheFileState {
             version: CACHE_FILE_VERSION + 1,
             entries: Vec::new(),
@@ -525,7 +562,7 @@ mod tests {
         let zero = CacheFileState {
             version: CACHE_FILE_VERSION,
             entries: vec![CacheFileEntry {
-                key,
+                key: k,
                 message: response(60),
                 remaining_secs: 0,
             }],
@@ -544,25 +581,67 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("cache.json");
 
-        let key = CacheKey {
-            name: Name::parse("file.example").unwrap(),
-            qtype: 1,
-            qclass: 1,
-        };
+        let k = key("file.example");
         let cache = DnsCache::new(8, 1, 100);
-        cache.insert(key.clone(), response(300));
+        cache.insert(k.clone(), response(300));
         cache.save(&path).unwrap();
         let _ = cache_save_load_counter();
 
         let fresh = DnsCache::new(8, 1, 100);
         assert_eq!(fresh.load(&path).unwrap(), 1);
-        assert!(fresh.get(&key).is_some());
+        assert!(fresh.get(&k).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     static SAVE_LOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
     fn cache_save_load_counter() -> u64 {
         SAVE_LOAD_COUNTER.fetch_add(1, Ordering::Relaxed)
+    }
+
+    // ---- Sharding-specific invariants ----
+
+    #[test]
+    fn shard_capacities_sum_to_configured_capacity() {
+        for capacity in [1, 2, 16, 17, 100, 1000] {
+            let cache = DnsCache::new(capacity, 1, 100);
+            let total: usize = cache.shards.iter().map(|s| s.capacity).sum();
+            assert_eq!(total, capacity, "capacity must be conserved across shards");
+            assert!(cache.shards.len() <= SHARD_COUNT);
+        }
+    }
+
+    #[test]
+    fn key_routes_stably_to_one_shard() {
+        let cache = DnsCache::new(64, 1, 100);
+        let k = key("route.example");
+        let a = cache.shard_for(&k) as *const Shard;
+        let b = cache.shard_for(&k) as *const Shard;
+        assert_eq!(a, b, "the same key must always map to the same shard");
+    }
+
+    #[test]
+    fn concurrent_inserts_and_lookups_are_consistent() {
+        use std::thread;
+        let cache = DnsCache::new(512, 1, 100);
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let cache = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                for i in 0..200u32 {
+                    let k = key(&format!("host-{}-{}.example", t, i));
+                    cache.insert(k.clone(), response(60));
+                    assert!(
+                        cache.get(&k).is_some(),
+                        "just-inserted key must be readable"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        assert_eq!(cache.stats().inserts, 8 * 200);
+        assert!(cache.len() <= 512);
     }
 }
 
@@ -608,8 +687,6 @@ mod optimistic_tests {
         let cache = DnsCache::new(8, 1, 2);
         let (msg, key) = response("b.example", 2);
         cache.insert(key.clone(), msg);
-        // Force expiry without sleeping: replace with zero-age entry by clearing and inserting
-        // a message whose clamp yields the minimum TTL, then sleep past it.
         std::thread::sleep(Duration::from_millis(2100));
         let (served, stale) = cache
             .get_optimistic(&key, Duration::from_secs(300))

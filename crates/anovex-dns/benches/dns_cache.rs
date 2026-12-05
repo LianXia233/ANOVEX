@@ -122,12 +122,63 @@ fn bench_disable_expire(c: &mut Criterion) {
     });
 }
 
+fn bench_concurrent_lookup(c: &mut Criterion) {
+    let cache: Arc<DnsCache> = DnsCache::new(8192, 60, 3600);
+    for i in 0..2048 {
+        let name = format!("host{i}.example.com");
+        cache.insert(key_for(&name), response_for(&name));
+    }
+    let keys = Arc::new(
+        (0..2048)
+            .map(|i| key_for(&format!("host{i}.example.com")))
+            .collect::<Vec<_>>(),
+    );
+    let mut group = c.benchmark_group("dns_cache/concurrent_get");
+    for threads in [1usize, 4, 8] {
+        group.bench_function(format!("threads={threads}"), |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let barrier = Arc::new(std::sync::Barrier::new(threads));
+                    let mut handles = Vec::new();
+                    let start = std::time::Instant::now();
+                    for t in 0..threads {
+                        let cache = Arc::clone(&cache);
+                        let keys = Arc::clone(&keys);
+                        let barrier = Arc::clone(&barrier);
+                        handles.push(std::thread::spawn(move || {
+                            barrier.wait();
+                            let mut idx = t;
+                            let mut hits = 0usize;
+                            for _ in 0..2000 {
+                                let key = &keys[idx % keys.len()];
+                                idx += threads;
+                                if cache.get(key).is_some() {
+                                    hits += 1;
+                                }
+                            }
+                            black_box(hits);
+                        }));
+                    }
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                    total += start.elapsed();
+                }
+                total
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_insert,
     bench_hot_lookup,
     bench_optimistic_lookup,
     bench_lru_pressure,
-    bench_disable_expire
+    bench_disable_expire,
+    bench_concurrent_lookup
 );
 criterion_main!(benches);
