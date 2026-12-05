@@ -241,7 +241,7 @@
   .settings-row.is-wrap > .input { width: 100%; max-width: none; }
   .dns-role-select, .dns-code-input { width: 100%; max-width: none; }
 }
-.editor-area { min-height: 220px; tab-size: 2; white-space: pre; overflow-wrap: normal; overflow-x: auto; }
+.editor-area { width: 100%; min-height: 220px; box-sizing: border-box; tab-size: 2; white-space: pre; overflow-wrap: normal; overflow-x: auto; }
 .chip.is-warn { background: var(--warn-soft); color: var(--warn); }
 
 @media (max-width: 560px) {

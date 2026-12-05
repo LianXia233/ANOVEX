@@ -35,7 +35,7 @@
     dashboard: '仪表盘', proxies: '代理', profiles: '配置', requests: '连接',
     tools: '工具', dns: 'DNS 查询', dnsEngine: 'DNS 引擎', logs: '日志', rules: '规则', settings: '设置',
     backup: '备份与恢复', mixin: '配置混入', acl: '访问控制', dnsAdvanced: 'DNS 进阶',
-    dnsNative: 'DNS 原生配置', warp: 'Cloudflare WARP'
+    dnsNative: 'DNS 原生配置', kernelAdvanced: '内核参数', warp: 'Cloudflare WARP'
   };
 
   let current = 'dashboard';
@@ -101,7 +101,7 @@
   }
 
   function paintNav(name) {
-    const root = ['dns', 'dnsEngine', 'logs', 'rules', 'settings', 'backup', 'mixin', 'acl', 'dnsAdvanced', 'dnsNative', 'warp'].indexOf(name) >= 0 ? 'tools' : name;
+    const root = ['dns', 'dnsEngine', 'logs', 'rules', 'settings', 'backup', 'mixin', 'acl', 'dnsAdvanced', 'dnsNative', 'kernelAdvanced', 'warp'].indexOf(name) >= 0 ? 'tools' : name;
     ui.$$('.rail-item,.bottom-item').forEach(function (button) {
       button.classList.toggle('is-active', button.getAttribute('data-view') === root);
     });

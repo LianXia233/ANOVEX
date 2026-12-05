@@ -313,6 +313,11 @@ window.ANOVEXAPI = (function () {
     },
     flushDns: function () { return live('flushDns', { path: '/dns/flush', method: 'POST' }); },
     saveConfig: function (patch) { return live('saveConfig', { path: '/config', method: 'PUT' }, patch); },
+    configSections: function () { return live('configSections', '/config/sections'); },
+    mergedConfig: function () { return live('mergedConfig', '/configs/backup'); },
+    saveConfigSections: function (patch) {
+      return live('saveConfigSections', { path: '/config/sections', method: 'PUT' }, patch);
+    },
     service: function (action) {
       return live('service', { path: '/service/' + encodeURIComponent(action), method: 'POST' });
     },

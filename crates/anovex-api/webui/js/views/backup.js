@@ -17,6 +17,7 @@
     root.innerHTML =
       '<div class="page-toolbar">' +
         '<div class="grow muted" data-role="summary">—</div>' +
+        '<button class="btn" data-act="export" type="button">' + icon('download', 16) + '导出合并配置</button>' +
         '<button class="btn" data-act="upload" type="button">' + icon('upload', 16) + '上传恢复</button>' +
         '<button class="btn is-primary" data-act="create" type="button">' + icon('backup', 16) + '创建备份</button>' +
         '<input type="file" accept=".gz,.tar.gz,application/gzip" hidden data-role="file">' +
@@ -37,6 +38,23 @@
 
     const list = ui.$('[data-role="list"]', root);
     const fileInput = ui.$('[data-role="file"]', root);
+
+    /* Exports the live config with the mixin overlay already merged (GET /configs/backup),
+     * so the file matches what the core actually runs — unlike the raw TOML on disk. */
+    function exportMerged() {
+      api.mergedConfig().then(function (data) {
+        const text = JSON.stringify(data, null, 2);
+        const blob = new Blob([text], { type: 'application/json' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'anovex-merged-config.json';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(link.href); }, 2000);
+        ui.toast('已导出合并后的配置', 'ok');
+      }).catch(function (error) { ui.toast('导出失败：' + error.message, 'error'); });
+    }
 
     function settle(reply) {
       if (reply && reply.taskId && comm) {
@@ -131,6 +149,7 @@
         });
     }
 
+    ui.$('[data-act="export"]', root).addEventListener('click', exportMerged);
     ui.$('[data-act="create"]', root).addEventListener('click', function () {
       run(function () { return api.backupCreate('manual'); }, '备份已创建');
     });

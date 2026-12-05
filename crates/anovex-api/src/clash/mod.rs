@@ -695,10 +695,37 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         .get("disable_ipv6")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let auto_listen = dns
+        .get("auto_listen")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    // Main upstreams shown in the WebUI "nameserver" box: everything that is not a
+    // dedicated direct/fallback entry, de-duplicated by address so saving the page does not
+    // multiply the same DoH URL into several tags.
+    let mut nameserver_list: Vec<String> = Vec::new();
+    for s in &servers {
+        let tag = s.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let addr = s.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        if addr.is_empty() {
+            continue;
+        }
+        if tag.starts_with("direct")
+            || tag.starts_with("fb")
+            || tag.contains("fallback")
+        {
+            continue;
+        }
+        if !nameserver_list.iter().any(|a| a == addr) {
+            nameserver_list.push(addr.to_string());
+        }
+    }
     json!({
-        "enable": listen_port.is_some() || !servers.is_empty(),
+        // "Enabled" means the engine will serve queries: either the built-in listener is on
+        // (auto_listen / explicit port) or a DoH listener is configured. Keeping the server
+        // list alone must not read as "enabled" — that is what made the on/off switch lie.
+        "enable": auto_listen || listen_port.is_some() || dns.get("doh_listen_port").is_some(),
         "enhanced-mode": enhanced_mode,
-        "nameserver": dns_addresses(&servers),
+        "nameserver": nameserver_list,
         "default-nameserver": [],
         "fake-ip-range": fakeip_range,
         "fake-ip-filter": [],
@@ -713,7 +740,7 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
         "listen": listen_host,
         "listen_port": listen_port,
         "listening": listening,
-        "auto_listen": dns.get("auto_listen").and_then(|v| v.as_bool()).unwrap_or(true),
+        "auto_listen": auto_listen,
     })
 }
 

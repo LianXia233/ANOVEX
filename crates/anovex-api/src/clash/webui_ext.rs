@@ -1602,10 +1602,10 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         {
             changed = true;
         }
-        if dns.get("enable").and_then(|v| v.as_bool()) == Some(false)
-            && ui_dns_now.get("enable").and_then(|v| v.as_bool()) == Some(true)
-        {
-            changed = true;
+        if let Some(enable) = dns.get("enable").and_then(|v| v.as_bool()) {
+            if Some(enable) != ui_dns_now.get("enable").and_then(|v| v.as_bool()) {
+                changed = true;
+            }
         }
     }
     if !changed {
@@ -1627,17 +1627,25 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         }
     }
     if let Some(port) = patch.get("mixedPort").and_then(|v| v.as_u64()) {
+        let mut updated = false;
         if let Some(inbounds) = table.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
             for inbound in inbounds.iter_mut() {
                 if inbound.get("type").and_then(|t| t.as_str()) == Some("mixed") {
                     if let Some(inbound) = inbound.as_table_mut() {
                         inbound.insert("listen_port".into(), toml::Value::Integer(port as i64));
+                        updated = true;
                     }
                 }
             }
         }
+        if !updated {
+            warnings.push(format!(
+                "配置里没有 mixed 入站，混合端口 {port} 未写入；请先在订阅/配置中保留 mixed-in"
+            ));
+        }
     }
     if let Some(allow) = patch.get("allowLan").and_then(|v| v.as_bool()) {
+        let mut updated = 0;
         if let Some(inbounds) = table.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
             for inbound in inbounds.iter_mut() {
                 let kind = inbound.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -1647,9 +1655,13 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                             "listen".into(),
                             toml::Value::String(if allow { "0.0.0.0" } else { "127.0.0.1" }.into()),
                         );
+                        updated += 1;
                     }
                 }
             }
+        }
+        if updated == 0 {
+            warnings.push("配置里没有 mixed/socks/http 入站，局域网开关未写入".into());
         }
     }
     if let Some(insecure) = patch.get("allowInsecure").and_then(|v| v.as_bool()) {
@@ -1694,7 +1706,14 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                         entry.insert("stack".into(), toml::Value::String(stack.to_string()));
                         list.push(toml::Value::Table(entry));
                     }
-                    save_transparent_mode(state, "tun");
+                    if load_transparent_mode(state).as_deref().unwrap_or("off") == "off" {
+                        save_transparent_mode(state, "tun");
+                    } else {
+                        warnings.push(format!(
+                            "已写入 TUN 入站，但当前透明代理模式仍为 {}；如需三层接管请切换模式",
+                            load_transparent_mode(state).unwrap_or_else(|| "off".into())
+                        ));
+                    }
                 } else {
                     list.retain(|i| i.get("type").and_then(|t| t.as_str()) != Some("tun"));
                     if load_transparent_mode(state).as_deref() == Some("tun") {
@@ -1741,19 +1760,16 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                 );
             }
             if dns_enabled == Some(false) {
-                for key in [
-                    "servers",
-                    "groups",
-                    "rules",
-                    "final",
-                    "listen",
-                    "listen_port",
-                    "doh_listen",
-                    "doh_listen_port",
-                ] {
+                // Disabling the engine stops the listeners only. Upstreams, groups, rules and
+                // the final target stay in the file so re-enabling does not lose the setup.
+                for key in ["listen", "listen_port", "doh_listen", "doh_listen_port"] {
                     dns_table.remove(key);
                 }
+                dns_table.insert("auto_listen".into(), toml::Value::Boolean(false));
             } else {
+                if dns_enabled == Some(true) {
+                    dns_table.insert("auto_listen".into(), toml::Value::Boolean(true));
+                }
                 let mut existing_servers = dns_table
                     .get("servers")
                     .and_then(|v| v.as_array())
@@ -1777,6 +1793,14 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                                 .is_some_and(|t| t.starts_with("ns-"))
                         });
                         for (idx, addr) in addrs.iter().enumerate() {
+                            // Keep one tag per address: re-saving an unchanged page must not
+                            // pile up `ns-0..ns-N` duplicates of upstreams the config already has.
+                            let present = existing_servers.iter().any(|s| {
+                                s.get("address").and_then(|v| v.as_str()) == Some(addr.as_str())
+                            });
+                            if present {
+                                continue;
+                            }
                             let mut entry = toml::Table::new();
                             entry.insert("tag".into(), toml::Value::String(format!("ns-{idx}")));
                             entry.insert("address".into(), toml::Value::String(addr.clone()));
@@ -1982,6 +2006,143 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         "restartRequired": true,
         "warnings": warnings,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Kernel section editor (testing / recovery / cache_file / log / api)
+// ---------------------------------------------------------------------------
+
+/// Sections the WebUI "内核参数" page owns. They were config-file-only before.
+const EDITABLE_SECTIONS: [(&str, &str); 7] = [
+    ("log", "log"),
+    ("testing", "testing"),
+    ("recovery", "recovery"),
+    ("cacheFile", "cache_file"),
+    ("clashApi", "clash_api"),
+    ("v2rayApi", "v2ray_api"),
+    // Route rules are edited as JSON from the rules page; the core parser still validates
+    // every rule before the file is written.
+    ("route", "route"),
+];
+
+pub(crate) async fn config_sections_get(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    let cfg = super::config_json(&s);
+    let experimental = cfg.get("experimental").cloned().unwrap_or_else(|| json!({}));
+    Json(json!({
+        "log": cfg.get("log").cloned().unwrap_or_else(|| json!({})),
+        "testing": cfg.get("testing").cloned().unwrap_or_else(|| json!({})),
+        "recovery": cfg.get("recovery").cloned().unwrap_or_else(|| json!({})),
+        "cacheFile": experimental.get("cache_file").cloned().unwrap_or_else(|| json!({})),
+        "clashApi": experimental.get("clash_api").cloned().unwrap_or_else(|| json!({})),
+        "v2rayApi": experimental.get("v2ray_api").cloned().unwrap_or_else(|| json!({})),
+        "route": cfg.get("route").cloned().unwrap_or_else(|| json!({})),
+    }))
+    .into_response()
+}
+
+pub(crate) async fn config_sections_put(
+    State(s): State<Arc<ClashState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !s.authorized_rest(&headers) {
+        return deny();
+    }
+    match apply_config_sections(&s, &body) {
+        Ok(result) => {
+            if result.get("restartRequired") == Some(&json!(false)) {
+                Json(result).into_response()
+            } else {
+                restart_response(&s, result)
+            }
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
+}
+
+fn merge_toml_table(target: &mut toml::Table, patch: &serde_json::Map<String, Value>) -> Result<(), String> {
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                target.remove(key);
+            }
+            Value::Object(map) => {
+                let entry = target
+                    .entry(key.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                match entry.as_table_mut() {
+                    Some(table) => merge_toml_table(table, map)?,
+                    None => {
+                        let mut table = toml::Table::new();
+                        merge_toml_table(&mut table, map)?;
+                        *entry = toml::Value::Table(table);
+                    }
+                }
+            }
+            other => {
+                target.insert(key.clone(), dns_json_to_toml(other)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_config_sections(state: &ClashState, body: &Value) -> Result<Value, String> {
+    let text = state_config_text(state)?;
+    let mut table: toml::Table = toml::from_str(&text).map_err(|e| format!("配置解析失败: {e}"))?;
+    let mut touched = false;
+    for (ui_key, toml_key) in EDITABLE_SECTIONS {
+        let Some(section) = body.get(ui_key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        touched = true;
+        if matches!(ui_key, "cacheFile" | "clashApi" | "v2rayApi") {
+            let experimental = table
+                .entry("experimental")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(experimental) = experimental.as_table_mut() else {
+                return Err("experimental 不是表".into());
+            };
+            let entry = experimental
+                .entry(toml_key)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(entry) = entry.as_table_mut() else {
+                return Err(format!("experimental.{toml_key} 不是表"));
+            };
+            merge_toml_table(entry, section)?;
+            // An empty table would serialize as a bare header and still enables the
+            // feature in some cases; drop it instead.
+            if entry.is_empty() {
+                experimental.remove(toml_key);
+            }
+        } else {
+            let entry = table
+                .entry(toml_key)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            let Some(entry) = entry.as_table_mut() else {
+                return Err(format!("{toml_key} 不是表"));
+            };
+            merge_toml_table(entry, section)?;
+        }
+    }
+    if !touched {
+        return Ok(json!({"ok": true, "restartRequired": false}));
+    }
+    let merged = toml::to_string_pretty(&table).map_err(|e| e.to_string())?;
+    let config =
+        anovex_option::Config::parse_str(&merged).map_err(|e| format!("配置无效: {e}"))?;
+    config
+        .validate()
+        .map_err(|e| format!("配置校验失败: {e}"))?;
+    write_config_text(state, &merged)?;
+    Ok(json!({"ok": true, "restartRequired": true}))
 }
 
 // ---------------------------------------------------------------------------
@@ -3053,6 +3214,80 @@ pub(crate) fn spawn_profile_scheduler(state: Arc<ClashState>) {
     });
 }
 
+/// Merges the persisted `mixin.yaml` overlay into a candidate config text.
+///
+/// Semantics (matching the WebUI description): objects merge recursively, `rules` entries are
+/// prepended (user rules win), `null` deletes a key, every other value replaces. The result is
+/// parsed and validated by the real core parser before it can be written.
+fn apply_mixin_overlay(state: &ClashState, text: &str) -> Result<String, String> {
+    let overlay = state
+        .system
+        .mixin
+        .read()
+        .get("overlay")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if overlay.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        return Ok(text.to_string());
+    }
+    let base: toml::Table = toml::from_str(text).map_err(|e| format!("配置解析失败: {e}"))?;
+    let base_json = serde_json::to_value(&base).map_err(|e| e.to_string())?;
+    let merged = merge_mixin_json(base_json, &overlay);
+    let merged_table = match dns_json_to_toml(&merged)? {
+        toml::Value::Table(t) => t,
+        _ => return Err("混入结果不是对象".into()),
+    };
+    let merged_text =
+        toml::to_string_pretty(&merged_table).map_err(|e| format!("序列化失败: {e}"))?;
+    let config =
+        anovex_option::Config::parse_str(&merged_text).map_err(|e| format!("混入后配置无效: {e}"))?;
+    config
+        .validate()
+        .map_err(|e| format!("混入后配置校验失败: {e}"))?;
+    Ok(merged_text)
+}
+
+/// JSON merge used by the mixin overlay. `null` removes the key; `rules` prepend.
+fn merge_mixin_json(mut base: Value, overlay: &Value) -> Value {
+    let (Some(base_map), Some(overlay_map)) = (base.as_object_mut(), overlay.as_object()) else {
+        return overlay.clone();
+    };
+    for (key, value) in overlay_map {
+        if value.is_null() {
+            base_map.remove(key);
+            continue;
+        }
+        let prepend = key == "rules" || key == "rule_providers" || key == "rule-providers";
+        match base_map.get_mut(key) {
+            Some(existing) if existing.is_object() && value.is_object() => {
+                *existing = merge_mixin_json(existing.clone(), value);
+            }
+            Some(existing) if prepend && existing.is_array() && value.is_array() => {
+                let mut merged: Vec<Value> = Vec::new();
+                if let Some(items) = value.as_array() {
+                    for item in items {
+                        if !merged.iter().any(|m| m == item) {
+                            merged.push(item.clone());
+                        }
+                    }
+                }
+                if let Some(items) = existing.as_array() {
+                    for item in items {
+                        if !merged.iter().any(|m| m == item) {
+                            merged.push(item.clone());
+                        }
+                    }
+                }
+                *existing = Value::Array(merged);
+            }
+            _ => {
+                base_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(base_map.clone())
+}
+
 fn apply_profile_config(state: &ClashState, id: &str) -> Result<(), String> {
     let profile_toml = state
         .profiles
@@ -3060,6 +3295,7 @@ fn apply_profile_config(state: &ClashState, id: &str) -> Result<(), String> {
         .ok_or_else(|| "配置内容不存在".to_string())?;
     let base = state_config_text(state)?;
     let merged = profiles::merge_into_base(&base, &profile_toml)?;
+    let merged = apply_mixin_overlay(state, &merged)?;
     write_config_text(state, &merged)?;
     state.profiles.set_active(Some(id.to_string()));
     Ok(())
@@ -3772,5 +4008,37 @@ final = "direct"
         assert_eq!(cf.get("type").unwrap().as_str(), Some("https"));
         let pw = t.get("prewarm").unwrap().as_table().unwrap();
         assert_eq!(pw.get("interval").unwrap().as_str(), Some("1h"));
+    }
+}
+
+#[cfg(test)]
+mod mixin_tests {
+    use super::merge_mixin_json;
+    use serde_json::json;
+
+    #[test]
+    fn overlay_prepends_rules_and_deletes_null() {
+        let base = json!({
+            "route": {"rules": [{"domain": ["a.com"], "outbound": "proxy"}], "final": "proxy"},
+            "log": {"level": "info"},
+        });
+        let overlay = json!({
+            "route": {"rules": [{"domain": ["b.com"], "outbound": "direct"}]},
+            "log": null,
+        });
+        let merged = merge_mixin_json(base, &overlay);
+        let rules = merged["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["domain"][0], "b.com");
+        assert!(merged.get("log").is_none());
+    }
+
+    #[test]
+    fn overlay_merges_objects_recursively() {
+        let base = json!({"dns": {"strategy": "prefer_ipv4", "udp": true}});
+        let overlay = json!({"dns": {"strategy": "prefer_ipv6"}});
+        let merged = merge_mixin_json(base, &overlay);
+        assert_eq!(merged["dns"]["strategy"], "prefer_ipv6");
+        assert_eq!(merged["dns"]["udp"], true);
     }
 }

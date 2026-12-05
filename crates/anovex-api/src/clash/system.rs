@@ -123,6 +123,28 @@ pub struct SystemState {
 }
 
 impl SystemState {
+    /// Overlay text persisted next to the live config (`mixin.yaml`).
+    pub fn mixin_file(&self, config_path: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        config_path
+            .and_then(|p| p.parent())
+            .map(|dir| dir.join("mixin.yaml"))
+    }
+
+    /// Restores the overlay saved by `PUT /mixin`, so it survives a restart.
+    pub fn load_mixin(&self, config_path: Option<&std::path::Path>) {
+        let Some(path) = self.mixin_file(config_path) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let overlay = parse_overlay(&text);
+        *self.mixin.write() = json!({"text": text, "overlay": overlay});
+    }
+
     pub fn new(config: &anovex_option::Config) -> Self {
         Self {
             acl: RwLock::new(Vec::new()),
@@ -297,8 +319,17 @@ async fn mixin_set(
     };
     let text_value = text.unwrap_or_else(|| overlay.to_string());
     let stored = json!({"text": text_value, "overlay": overlay});
+    let mut persisted = true;
+    if let Some(path) = s.system.mixin_file(s.config_path.as_deref()) {
+        if text_value.trim().is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            persisted = std::fs::write(&path, &text_value).is_ok();
+        }
+    }
     *s.system.mixin.write() = stored.clone();
-    Json(json!({"ok": true, "mixin": stored})).into_response()
+    Json(json!({"ok": true, "mixin": stored, "persisted": persisted})).into_response()
 }
 
 fn parse_overlay(text: &str) -> Value {
@@ -315,6 +346,9 @@ async fn mixin_delete(State(s): State<Arc<ClashState>>, headers: HeaderMap) -> R
         return deny();
     }
     *s.system.mixin.write() = json!({"text": "", "overlay": {}});
+    if let Some(path) = s.system.mixin_file(s.config_path.as_deref()) {
+        let _ = std::fs::remove_file(path);
+    }
     Json(json!({"ok": true, "mixin": {"text": "", "overlay": {}}})).into_response()
 }
 
@@ -419,6 +453,11 @@ pub fn router() -> AxumRouter<Arc<ClashState>> {
         .route(
             "/config",
             axum::routing::patch(patch_config).put(config_put),
+        )
+        .route(
+            "/config/sections",
+            get(super::webui_ext::config_sections_get)
+                .put(super::webui_ext::config_sections_put),
         )
         .route(
             "/mixin",

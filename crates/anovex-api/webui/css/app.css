@@ -1551,3 +1551,20 @@ table.data .is-muted { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+/* toggle chips (multi-select probe types, feature switches in a row) */
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0 10px; }
+.chip-toggle {
+  border: 1px solid var(--line);
+  background: var(--tile);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.chip-toggle:hover { color: var(--text); }
+.chip-toggle.is-on {
+  background: rgba(47, 124, 246, 0.14);
+  border-color: var(--chart-up);
+  color: var(--chart-up);
+}

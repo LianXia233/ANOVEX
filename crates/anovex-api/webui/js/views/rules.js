@@ -15,6 +15,7 @@
     root.innerHTML =
       '<div class="page-toolbar">' +
         '<div class="search">' + icon('search', 16) + '<input class="input" type="search" placeholder="筛选规则或出口" aria-label="筛选规则"></div>' +
+        '<button class="btn" data-act="edit" type="button">' + icon('tune', 16) + '编辑规则</button>' +
         '<button class="btn" data-act="reload" type="button">' + icon('refresh', 16) + '刷新</button>' +
       '</div>' +
       '<section class="card" data-role="providers-card" hidden>' +
@@ -50,6 +51,55 @@
         (data.length > 300 ? '<div class="table-more">仅显示前 300 条,使用搜索缩小范围</div>' : '');
     }
 
+    /* Rules are stored as `[[route.rules]]` tables; the sheet edits them as JSON and the
+     * backend re-validates the whole config before writing, so a typo cannot brick startup. */
+    function openEditor() {
+      api.configSections().then(function (data) {
+        const route = (data && data.route) || {};
+        const rulesJson = JSON.stringify(route.rules || [], null, 2);
+        ui.openSheet('编辑路由规则', '<div class="settings-card">' +
+          '<p class="sheet-note">数组顺序即匹配顺序；可用字段：domain / domain_suffix / domain_keyword / domain_regex / ip_cidr / geosite / geoip / process_name / rule_set / inbound / protocol / outbound / action。保存后由内核校验并重载。</p>' +
+          '<textarea class="input editor-area" data-role="json" spellcheck="false" rows="18"></textarea>' +
+          '<div class="row" style="justify-content:flex-end;gap:8px;margin-top:10px">' +
+            '<button class="btn" data-act="cancel" type="button">取消</button>' +
+            '<button class="btn is-primary" data-act="submit" type="button">保存并校验</button>' +
+          '</div></div>', function (body, close, ctl) {
+            const area = ui.$('[data-role="json"]', body);
+            area.value = rulesJson;
+            ui.$('[data-act="cancel"]', body).addEventListener('click', close);
+            ui.$('[data-act="submit"]', body).addEventListener('click', function (event) {
+              const button = event.currentTarget;
+              let parsed;
+              try {
+                parsed = JSON.parse(area.value);
+              } catch (e) {
+                ui.toast('JSON 语法错误：' + e.message, 'error');
+                return;
+              }
+              if (!Array.isArray(parsed)) {
+                ui.toast('规则必须是数组', 'error');
+                return;
+              }
+              button.disabled = true;
+              button.textContent = '保存中…';
+              api.saveConfigSections({ route: { rules: parsed } })
+                .then(function (reply) {
+                  ctl.markSaved();
+                  close();
+                  const warnings = (reply && reply.warnings) || [];
+                  ui.toast(warnings.length ? ('已保存（' + warnings.join('；') + '）') : '规则已保存，内核正在重载', 'ok');
+                  setTimeout(load, 1200);
+                })
+                .catch(function (error) { ui.toast('保存失败：' + error.message, 'error'); })
+                .then(function () {
+                  button.disabled = false;
+                  button.textContent = '保存并校验';
+                });
+            });
+          });
+      }).catch(function (error) { ui.toast('读取规则失败：' + error.message, 'error'); });
+    }
+
     function load() {
       api.rules().then(function (data) {
         all = (data && data.rules) || [];
@@ -65,6 +115,7 @@
       render();
     }, 150));
 
+    ui.$('[data-act="edit"]', root).addEventListener('click', openEditor);
     ui.$('[data-act="reload"]', root).addEventListener('click', function () {
       load();
       ui.toast('规则已刷新');

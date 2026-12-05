@@ -248,7 +248,11 @@ impl Runtime {
                     auth: Arc::new(anovex_api::clash::system::AuthManager::new(
                         clash_opts.secret.clone().unwrap_or_default(),
                     )),
-                    system: Arc::new(anovex_api::clash::system::SystemState::new(config)),
+                    system: {
+                        let system = Arc::new(anovex_api::clash::system::SystemState::new(config));
+                        system.load_mixin(config_path.as_deref());
+                        system
+                    },
                     started,
                     started_at: std::time::SystemTime::now(),
                     mode: Arc::new(parking_lot::RwLock::new("rule".to_string())),

@@ -64,6 +64,8 @@
             '<select class="select" data-cfg="tunStack"><option value="userspace">userspace</option><option value="gvisor">gvisor</option></select></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">防火墙后端</div><div class="row-desc" data-role="firewall-backend">自动检测</div></div>' +
             '<span class="chip chip-plain" data-role="firewall-chip">—</span></div>' +
+          '<div class="settings-row is-wrap"><div class="row-copy"><div class="row-title">内核能力</div><div class="row-desc">由 /core/capabilities 实时读取，仅列出真正实现的能力</div></div>' +
+            '<span class="chip-row" data-role="caps" style="padding:0"></span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">日志级别</div><div class="row-desc">影响日志详细程度</div></div>' +
             '<select class="select" data-cfg="logLevel"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select></div>' +
         '</div></div>' +
@@ -118,6 +120,21 @@
       if (!node) return;
       /* Kernel identity comes from /core, backed by the core's capabilities
        * module — the UI never invents a kernel name or lists other cores. */
+      ctx.api.coreCapabilities().then(function (cap) {
+        const box = ui.$('[data-role="caps"]', root);
+        if (!box || !cap) return;
+        const flags = [
+          ['透明代理', (cap.transparentModes || []).map(function (m) { return m; }).join('/')],
+          ['DNS 查询', cap.dnsQuery ? 'on' : 'off'],
+          ['上游统计', cap.dnsUpstreams ? 'on' : 'off'],
+          ['连接流', cap.trafficStream ? 'on' : 'off'],
+          ['日志流', cap.logStream ? 'on' : 'off']
+        ];
+        box.innerHTML = flags.map(function (item) {
+          const on = item[1] !== 'off' && item[1] !== '';
+          return '<span class="chip ' + (on ? 'is-ok' : '') + '">' + ui.esc(item[0]) + ' · ' + ui.esc(item[1]) + '</span>';
+        }).join('');
+      }).catch(function () { /* capabilities are informational only */ });
       ctx.api.coreInfo().then(function (info) {
         const ver = (info && info.version) || (ctx.state.status && ctx.state.status.coreVersion) || '—';
         node.textContent = '运行中: ' + ((info && info.active) || 'anovex') + ' · ' + ver;
@@ -158,13 +175,19 @@
       /* Show whatever the core actually reports; an unknown value is added to
        * the list rather than leaving the field blank. */
       applyProxyMode(statusNow.proxyMode || cfgNow.proxyMode || 'redirect');
-      controls.ipv6Mode.value = statusNow.ipv6Mode || cfgNow.ipv6Mode || 'proxy';
+      const ipv6On = controls.ipv6 ? ui.isSwitchOn(controls.ipv6) : false;
+      controls.ipv6Mode.value = ipv6On ? rawV6Mode : 'off';
+      controls.ipv6Mode.disabled = controls.ipv6 ? !ipv6On : false;
       controls.quic.value = statusNow.quic || cfgNow.quic || 'proxy';
       controls.mixedPort.value = cfgNow.mixedPort || statusNow.mixedPort || 7892;
       controls.logLevel.value = cfgNow.logLevel || statusNow.logLevel || 'info';
+      const rawV6Mode = statusNow.ipv6Mode || cfgNow.ipv6Mode || 'proxy';
       switchKeys.forEach(function (key) {
         if (Object.prototype.hasOwnProperty.call(pendingSwitch, key)) return;
-        const value = cfgNow[key] != null ? cfgNow[key] : statusNow[key];
+        let value = cfgNow[key] != null ? cfgNow[key] : statusNow[key];
+        // `mode = off` is a hard block regardless of the DNS-side flag, so the master
+        // switch must reflect that instead of showing "on" with a blocked stack.
+        if (key === 'ipv6' && rawV6Mode === 'off') value = false;
         ui.setSwitch(controls[key], !!value);
       });
       applyTunStack(cfgNow.tunStack || statusNow.tunStack || 'userspace');
@@ -236,6 +259,13 @@
     fill();
     fillProxy();
     fillCoreInfo();
+
+    /* IPv6 策略跟着总开关走：关掉 IPv6 时策略固定 off，避免两个控件互相打脸。 */
+    controls.ipv6.addEventListener('click', function () {
+      const on = !ui.isSwitchOn(controls.ipv6);
+      controls.ipv6Mode.disabled = !on;
+      if (!on) controls.ipv6Mode.value = 'off';
+    });
 
     switchKeys.forEach(function (key) {
       controls[key].addEventListener('click', function () {
@@ -367,6 +397,7 @@
       button.setAttribute('aria-busy', 'true');
       button.textContent = '保存中…';
       switchKeys.forEach(function (key) { controls[key].disabled = true; });
+      const ipv6On = ui.isSwitchOn(controls.ipv6);
       const patch = {
         mode: controls.mode.value,
         mixedPort: port,
@@ -374,7 +405,7 @@
         allowLan: ui.isSwitchOn(controls.allowLan),
         ipv6: ui.isSwitchOn(controls.ipv6),
         allowInsecure: ui.isSwitchOn(controls.allowInsecure),
-        ipv6Mode: controls.ipv6Mode.value,
+        ipv6Mode: ipv6On ? controls.ipv6Mode.value : 'off',
         quic: controls.quic.value,
         tun: ui.isSwitchOn(controls.tun),
         tunStack: controls.tunStack.value
