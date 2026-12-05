@@ -47,6 +47,9 @@
         const host = item.host || item.dest || '未知目标';
         const port = Number(item.port) > 0 ? '<span class="list-port">:' + ui.esc(item.port) + '</span>' : '';
         const dest = item.dest && item.dest !== host ? ' → ' + ui.esc(item.dest) : '';
+        /* Source port is noise at 390 px; keeping only the address leaves room
+         * for the duration, which used to be ellipsised away. */
+        const src = String(item.source || '').replace(/:\d+$/, '');
         const rule = item.rule ? '<span class="chip chip-plain">' + ui.esc(item.rule) + '</span>' : '';
         const chain = item.chain ? '<span class="chip">' + ui.esc(item.chain) + '</span>' : '';
         return '<div class="list-row">' +
@@ -54,8 +57,8 @@
             '<div class="list-title" title="' + ui.esc(host + (item.port ? ':' + item.port : '')) + '">' +
               ui.esc(host) + port + '</div>' +
             (rule || chain ? '<div class="list-meta">' + rule + chain + '</div>' : '') +
-            '<div class="list-sub">' + ui.esc(item.source || '') + dest +
-              ' · ' + ui.duration(item.duration) + (item.network ? ' · ' + ui.esc(item.network) : '') + '</div>' +
+            '<div class="list-sub" title="' + ui.esc((item.source || '') + dest) + '">' + ui.esc(src) + dest +
+              ' · ' + ui.duration(item.duration) + ' · ' + ui.esc(item.network || 'tcp') + '</div>' +
           '</div>' +
           '<div class="list-side">' +
             '<span class="list-stat"><b><span class="dir">↑</span>' + ui.bytes(item.up) + '</b></span>' +

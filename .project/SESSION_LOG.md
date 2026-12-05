@@ -362,3 +362,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 网络诊断：URL 先拆 host/port/path；IP 字面量跳过 DNS；204/Content-Length:0、缺少 close_notify 不再判失败；DNS 模式返回真实记录；目标按模式预填。
 - WebUI：DNS 日志窄屏块状布局、上游统计保留表格、动态卡片补挂图标、DNS 进阶压缩间距与自动增高文本域、手动查询工具栏两行布局。
 - 实机：备份 `/tmp/flclash_backup/20261205-074155`，watchdog 90s 未触发回滚；`/dns/lan` 已开启，内网解析/代理/本地域名均正常。
+
+### 2026-12-05（第二轮）— WebUI 统一样式与三处显示问题
+
+- 开关「炸成巨大圆形」根因：`.switch` 用 `flex: 0 0 46px`，在列向 flex（`.settings-row.is-wrap` 手机断点）里 46px 变成高度，宽度被 align-items: stretch 拉满；现固定 width/height/min/max + `flex: 0 0 auto` + `align-self: center`，任何父容器下都是 46×27。
+- 设置页「透明代理模式」空白：核心实际模式是 `both`，下拉没有该选项 → 选中值变空。补 `both` 选项，并让未知值动态补入，不再出现空白。
+- 新增全局 `.list` 组件（行/标题/标签/统计/窄屏重排）：实时连接与 DNS 查询/DNS 引擎共用，删除 `.dns-log` 七列表格模块样式。连接行现在显示 主机:端口、规则/节点标签、来源→目的、时长/协议。
+- 非域名目标（无 SNI、无反查）不再只剩「:端口」：`resolved_host` 回退 destination_ip，序列化补 `dest`。
+- 样式收口：settings/card/row 基样式从 views.css 移入 app.css；`.dns-advanced` 作用域的间距规则改为全局窄屏规则；含 select 的设置行自动 is-wrap。
+- 实机：备份 `/tmp/flclash_backup/20261205-081211`，watchdog 150s 未触发；UI/listening/proxyMode/DNS 解析均验证通过。代理出口测试时节点超时（与本次 UI 改动无关）。
