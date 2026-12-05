@@ -12,7 +12,7 @@
 | 入站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram（分片重组 + 连接内 session 分发） | IMPLEMENTED / TESTED（TCP/UDP/鉴权拒绝 e2e；aarch64 实机并发 UDP） |
 | 入站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native/UoT（连接内 assoc 分发 + 分片） | IMPLEMENTED / TESTED（TCP/native UDP/UoT UDP/鉴权拒绝 e2e；aarch64 实机并发 UDP） |
 | 入站 | hysteria | — | — | NOT_SUPPORTED（hysteria v1 已被上游移除） |
-| 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
+| 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth + **naive padding**：强制 `Padding` 头（缺失 400、认证失败 407）、响应回显新头、双向前 8 次写分帧 `[len:u16][pad:u8][data][0…]` | IMPLEMENTED / TESTED（padding 单测 4 项 + 拒绝 400/407 e2e） |
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
 | 入站 | shadowtls v3 | 是 | TLS1.3 服务端（手写 ClientHello 解析 + SNI 提取）：session_id 尾 4B HMAC-SHA1 认证；未认证流量按 decoy 透传到 `handshake`/`detour`（`hmacIgnore` 链重打标签 + XOR 还原）；认证后记录层 HMAC 链（`S`/`C`）+ XOR；`wildcard_sni` off/authed/all | IMPLEMENTED / TESTED（7 单测 + 全链路 relay e2e + 错密码拒绝 + 配置校验拒绝） |
 | 入站 | ssh | 否 | 无 | PLANNED（ssh 仅出站实现；上游 sing-box 亦无 ssh 入站，属自研项） |
@@ -26,7 +26,7 @@
 | 出站 | vless | 是 | TLS + UUID 头 + **`xtls-rprx-vision`** + **XUDP（`CMD_MUX`）** + **`tls.reality`（Xray 兼容实现，未实机互通）+ `tls.utls`** | IMPLEMENTED / TESTED |
 | 出站 | vmess | 是 | AEAD + `aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`；wire format 对齐 V2Fly/sing-vmess | IMPLEMENTED / TESTED（200000 字节多 chunk 双向回显对拍） |
 | 出站 | selector / urltest / fallback / loadbalance | 是 | 手动 / 穿透隧道 HTTP 测速 / 轮询；三类可选组委托成员 `connect_udp_session()` | IMPLEMENTED / TESTED（fallback 仅手动） |
-| 出站 | naive | 是 | HTTP/2 CONNECT over TLS | IMPLEMENTED / TESTED |
+| 出站 | naive | 是 | HTTP/2 CONNECT over TLS + **naive padding**（每连接 `Padding` 头 30–61 字符，前 8 次写 padding 分帧，>65535 自动切块；接收侧按任意 chunk 边界解帧） | IMPLEMENTED / TESTED（padding 单测 + 端到端隧道 e2e） |
 | 出站 | anytls | 是 | TLS + 会话帧；`SessionPool` 单会话多 stream（空闲 30s 过期、上限 8、失效重连一次）；每流 512 KiB / 会话 8 MiB 预算、512 流上限，卡死流单独失败 | IMPLEMENTED / TESTED（复用 3 项 e2e + 卡死隔离 e2e：64 MiB 洪水不阻塞同会话其他流） |
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` / UDP datagram（分片 + 连接级 demux）+ **Salamander obfs** + **端口跳跃（`server_ports` / `hop_interval`）** | IMPLEMENTED / TESTED（含 obfs 参考向量；aarch64 实机 TCP/UDP） |
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native / UoT（`udp_relay_mode=quic` / `udp_over_stream`）+ 连接级 assoc demux + 分片 + **`zero_rtt_handshake`** | IMPLEMENTED / TESTED（aarch64 实机 TCP/native/UoT UDP） |

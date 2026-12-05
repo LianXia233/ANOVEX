@@ -4,13 +4,13 @@
 - 项目目标：以 SagerNet/sing-box 生态为功能参照，用 Rust + Tokio + TOML 从零构建一个生产级的网络代理与网络管理核心（代码独立编写、未直接复制上游源码，来源与致谢见 `docs/LICENSE_NOTES.md`）
 - 参考项目：https://github.com/SagerNet/sing-box（GPL-3.0，Copyright (C) 2022 nekohasekai）及其余上游，完整清单与致谢见 `docs/LICENSE_NOTES.md`
 - 技术栈：Rust stable / Tokio 1.x / TOML / async-trait / rustls 0.23 / quinn 0.11 / smoltcp 0.11（proto-ipv4+ipv6）/ 自研 DNS 报文层
-- 当前阶段：sing-box 基准内闭环模块完成；运行时链路已按代码与实机状态收敛（VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MTU 推导与策略路由、Geo 缺库告警）；剩余 PLANNED/部分实现见 `.project/CURRENT_PHASE.md` 与 `.project/DEBT.md`（入站 ssh、WireGuard IP 封装、Naive padding、接口/网络类型匹配数据源）
+- 当前阶段：sing-box 基准内闭环模块完成；运行时链路已按代码与实机状态收敛（VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MTU 推导与策略路由、Geo 缺库告警）；剩余 PLANNED/部分实现见 `.project/CURRENT_PHASE.md` 与 `.project/DEBT.md`（入站 ssh、WireGuard IP 封装、接口/网络类型匹配数据源）
 - 总体完成度：基准内模块均有实现（配置/匹配/DNS/探针/路由/代理组/恢复/平台 DNS 接管/REST/Clash/v2ray API/CLI/多协议多传输/TUN userspace 数据面/Hysteria2+TUIC v5 入站/全传输 DNS detour/Mihomo 配置转换与订阅导入/内置 WebUI 默认高位端口）；入站 shadowtls v3 已实现（含 `wildcard_sni` 与 `detour`），入站 ssh 仍 PLANNED；WireGuard/WARP 握手标准但数据面不封装 IP；REALITY 认证 tag 与 Xray 原生不完全互通；Linux/Windows/Android 三平台编译验证（Android/Windows 为交叉 check）
 - 当前架构：Cargo workspace，12 个 crate（anovex-common / option / match / dns / runtime / route / protocol / probe / recovery / platform / api / cli）
 - 当前分支：master
 - 最新提交：以 `git log -1 origin/master` 为准；运行时修复与 Geo 缺库告警已在 master
 - 当前编译状态：最近一次全量验证 `cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
-- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，484 项通过 / 0 失败 / 0 ignored（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
+- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，489 项通过 / 0 失败 / 0 ignored（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector / 节点域名严格解析器（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验（未实现字段显式拒绝）、热加载 diff、sing-box JSON→TOML、**Mihomo/Clash YAML→TOML**（anovex-option）
@@ -20,7 +20,7 @@
   - Linux/Android /proc socket→pid→comm/exe/uid 反查；resolv.conf+nftables/iptables 事务式 DNS 接管；TUN 设备抽象（LinuxTunDevice + MemoryTunDevice）与最小 rtnetlink 策略路由自编程（anovex-platform）
   - 入站：socks/http/mixed/direct/shadowsocks/trojan/vless/vmess/naive/anytls/shadowtls/hysteria2/tuic/TUN；出站：direct/block/socks（TCP + UDP ASSOCIATE）/http/shadowsocks/trojan/vless/vmess/naive/anytls/hysteria2/tuic/shadowtls/ssh/tor/wireguard；传输：tcp/ws/httpupgrade/http/grpc/http2/quic；TUN userspace 栈支持 IPv4/IPv6 TCP + UDP，非阻塞读/逐帧写/MSS 分段/UDP MTU 上界（anovex-protocol）
   - 路由规则、selector/urltest/loadbalance/fallback（含 UDP session 委托）、Geo 缺库告警、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
-- 当前主要缺陷：入站 ssh 未实现（PLANNED，上游亦无）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard/WARP 数据面不封装 IP、无法与标准对端互通（TD-022）；Naive padding 未实现（TD-029 剩余）；ShadowTLS 未与真实 sing-box 客户端互通实测（TD-023 剩余）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
+- 当前主要缺陷：入站 ssh 未实现（PLANNED，上游亦无）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard/WARP 数据面不封装 IP、无法与标准对端互通（TD-022）；；ShadowTLS 未与真实 sing-box 客户端互通实测（TD-023 剩余）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 全部下载源不可用时规则不命中并落入 final（已逐源告警）
 - 最近更新日期：2026-12-06
 - 2026-12-05 审计修复：TUIC UoT 会话表泄漏 + unbounded 队列修复（改 parking_lot 同步锁 + bounded channel/try_send）；WebUI MIME 静态映射消除 Box::leak 并移除 mime_guess；TUN relay 读缓冲循环外复用；transparent CMSG 长度校验修正；FFI SAFETY 契约 11→30；清理 `_peer` 占位与未用 tempfile；复核关闭 TD-001/009/012。fmt/clippy/check 通过，protocol 单测 91 项全绿。

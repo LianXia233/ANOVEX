@@ -2,6 +2,14 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 Naive padding（TD-029 收口）
+
+- 对照上游 `protocol/naive/{inbound,inbound_conn}.go`：padding 不是 HTTP 头长度混淆，而是**载荷分帧**——每个 CONNECT 必须带 `Padding` 头；双向各取前 8 次写，加 `[len:u16 BE][pad:u8][data][pad 个 0]` 前缀；读侧按同样的 8 次窗口剥壳。
+- 实现：`generate_padding_header()`（30–61 字符、前 16 位从 `!#$()+<>?@[]^`{}` 取、其余 `~`），`PaddingWriter::frame()`（>65535 自动切块，每块消耗一格预算），`PaddingReader`（内部小缓冲 + `drain_into`，容忍任意 chunk 边界，逐字节喂入也能还原）。
+- 接线：出站 CONNECT 加 `Padding` 头、写任务逐帧发送、读任务解帧后再写本地；入站 `accept_connect` 强制校验（缺失 400 / 认证失败 407 / 非 CONNECT 400）并在 200 响应回显新头；`relay` 两个方向都加解帧。此前裸 HTTP/2 CONNECT 会被上游 sing-box 拒绝，是真实互通缺口。
+- 测试：4 单测 + 端到端隧道（原 `naive_tunnel_through_real_inbound` 现在走完整 padding 路径）+ 新 e2e `unpadded_connect_is_rejected`（自建 rustls+h2 客户端，断言 400 与 407）。
+- 门禁：fmt / clippy `-D warnings` / 全量 **489** 项全绿。
+
 ## 2026-12-06 AnyTLS 每流缓冲隔离（TD-033）
 
 - 问题：会话复用后所有 stream 共用一个读循环，原实现对每条流做 `send().await`（64 帧有界队列）。只要一条流的消费者不读，队列填满 → 读循环阻塞 → 同一会话上其他流连 SYNACK 都拿不到。

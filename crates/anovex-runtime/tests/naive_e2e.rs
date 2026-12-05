@@ -151,3 +151,72 @@ type = "direct"
 "#;
     assert!(Config::parse_str(text).is_err());
 }
+
+/// Upstream naive rejects CONNECT requests without the `Padding` header, so a client that speaks
+/// plain HTTP/2 CONNECT must be turned away with 400 instead of being tunneled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpadded_connect_is_rejected() {
+    let naive_in = free_port();
+    let socks_port = free_port();
+    let cfg = Config::parse_str(&config(socks_port, naive_in)).expect("config parses");
+    cfg.validate().expect("config validates");
+    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+
+    let client_config =
+        anovex_dns::tls_client::client_config(&anovex_dns::tls_client::TlsClientOptions {
+            alpn: vec!["h2".to_string()],
+            insecure: true,
+            ..Default::default()
+        })
+        .expect("tls client config");
+    let connector = tokio_rustls::TlsConnector::from(client_config);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", naive_in))
+        .await
+        .expect("tcp connect");
+    let server_name = anovex_dns::tls_client::server_name("trojan.test").expect("server name");
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("tls handshake");
+
+    let (mut sender, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://127.0.0.1:9/")
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Basic {}", {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode("alice:s3cret")
+            }),
+        )
+        .body(())
+        .expect("request builds");
+    let (response, _send) = sender.send_request(request, false).expect("request sent");
+    let status = response.await.expect("response received").status();
+    assert_eq!(status, http::StatusCode::BAD_REQUEST);
+
+    // A padded request with the wrong credentials is refused separately (407), not tunneled.
+    let request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("https://127.0.0.1:9/")
+        .header("padding", "!#$()+<>?@[]^`{}~~~~~~~~~~~~~~~~")
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Basic {}", {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode("alice:wrong")
+            }),
+        )
+        .body(())
+        .expect("request builds");
+    let (response, _send) = sender.send_request(request, false).expect("request sent");
+    let status = response.await.expect("response received").status();
+    assert_eq!(status, http::StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+
+    runtime.shutdown();
+    runtime.wait().await;
+}

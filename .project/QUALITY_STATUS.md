@@ -46,3 +46,11 @@
 - `cargo test --workspace`：全绿，**484 项通过 / 0 失败 / 0 ignored**
 - 新增 `anytls_stall_isolation_e2e`：64 MiB 洪水 + 客户端完全不读，同会话第二个请求仍在 8s 内完成，卡死流被单独切断（用户态缓冲 < 8 MiB）；反向对照（预算放大到 1 GiB）该用例失败，卡死流会持续投递 33 MB+
 - 顺带修 `clash_api_e2e` 的端口抢占假失败：`start_with_ports` 在 `Address already in use` 时换端口重试（最多 5 次），不再让并发测试二进制的临时端口竞争变成红
+
+## 2026-12-06 Naive padding 门禁（TD-029 收口）
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过
+- `cargo test --workspace`：全绿，**489 项通过 / 0 失败 / 0 ignored**
+- 新增 `naive::tests` 4 项：`Padding` 头形状（30–61 字符、前 16 位字符集、其余 `~`）、逐字节喂入的分帧往返、仅前 8 次写分帧且长度前缀等于原始长度、>65535 自动切块（65535 + 1000）
+- 新增 e2e `unpadded_connect_is_rejected`：真实 TLS + h2 客户端不带 `Padding` 头 → 400；带 `Padding` 但密码错 → 407（与 upstream `naive` 一致）

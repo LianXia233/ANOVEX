@@ -4,6 +4,8 @@
 
 ### Added（2026-12-06 对照 sing-box 协议细节复刻）
 
+- **Naive padding 对齐上游**（TD-029 收口）：出站每个 CONNECT 带 `Padding` 头（30–61 字符，前 16 位取自 `!#$()+<>?@[]^`{}`，其余 `~`），双向**前 8 次写**按 `[len:u16 BE][pad:u8][data][零填充]` 分帧、超过 65535 字节自动切块；接收侧按任意 chunk 边界解帧（逐字节喂入也能还原）。入站与 sing-box 一致地**强制校验** `Padding` 头：缺失 → 400、认证失败 → 407、非 CONNECT → 400，并在 200 响应回显新的 `Padding` 头。此前无 padding 的裸 HTTP/2 CONNECT 会被上游拒绝，属互通性缺口。
+
 - **AnyTLS 每流缓冲隔离**（TD-033 关闭）：读循环改为对每个 stream 只做无锁入队，不再 `await` 在单条流上；每条流 512 KiB、整会话 8 MiB 接收预算，另加 512 条并发流上限（入站同步拒绝超额 SYN）。超预算或会话关闭时只把该流 `cancel` + 向服务端发 FIN，其余流继续工作。e2e `anytls_stall_isolation_e2e`：64 MiB 洪水 + 客户端完全不读时，同会话第二个请求仍在 8s 内完成，卡死流被切断；反向对照（把预算放大到 1 GiB）该用例失败。
 
 - **AnyTLS 客户端会话复用**（TD-029 部分收口）：客户端从「每目标一条 TLS 连接一条 stream」改为会话模型——`AnyTlsSession` 用单个 reader 任务按 `stream_id` 解复用 `SYNACK`/`PSH`/`FIN`/`HEART_REQUEST`/`UPDATE_PADDING`，`SessionPool` 优先复用最新健康会话（忙碌会话也可挂新 stream）、首次握手串行化避免并发建连风暴、空闲 30s 过期、上限 8、池内会话失效自动重连一次；`close()` 通过丢弃 writer channel + 取消 reader 真正关闭 TLS。测试：3 项 e2e（顺序 3 目标仅 1 条 TCP 连接、并发 3 目标仅 1 条 TCP 连接、池内会话被服务端杀死后快速失败），并做反向对照（禁用复用 → 立即退化为 3 条连接）。
