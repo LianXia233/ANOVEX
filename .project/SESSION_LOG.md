@@ -371,3 +371,11 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 非域名目标（无 SNI、无反查）不再只剩「:端口」：`resolved_host` 回退 destination_ip，序列化补 `dest`。
 - 样式收口：settings/card/row 基样式从 views.css 移入 app.css；`.dns-advanced` 作用域的间距规则改为全局窄屏规则；含 select 的设置行自动 is-wrap。
 - 实机：备份 `/tmp/flclash_backup/20261205-081211`，watchdog 150s 未触发；UI/listening/proxyMode/DNS 解析均验证通过。代理出口测试时节点超时（与本次 UI 改动无关）。
+
+### 2026-12-05（第三轮）— 内存信息卡片与详情
+
+- 旧实现把同一进程的 RSS 报成「应用 + 内核」两份，卡片只有一条 RSS 数字，详情也只有三行。
+- 后端 `memory_snapshot` 改为读 `/proc/meminfo` 与 `/proc/self/statm`：系统 total/used/available/free/buffers/cached/swap + 进程 rss/vsz/threads；`core` 恒为 0，避免重复计数。
+- 卡片：系统已用百分比（≥70% 黄、≥85% 红）、占用条、已用/可用、总计与进程 RSS。
+- 详情：分「系统内存」「本进程」两组，逐项解释字段；打开时实时读取 `/memory`。
+- 实机：985 MB 总内存、58.6% 已用、进程 87.3 MB、6 线程，均与 /proc 一致。
