@@ -400,6 +400,47 @@ impl<S> TrackedStream<S> {
     pub fn into_inner(self) -> S {
         self.inner
     }
+
+    /// Borrows the wrapped stream. Used by the zero-copy relay to recover the underlying raw
+    /// socket (e.g. `TcpStream`) for `splice(2)` when the inner stream supports it.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// Creates a lightweight, thread-safe accounting handle for a zero-copy relay.
+    ///
+    /// A `&TrackedStream<Box<dyn OutboundStream>>` cannot be held across `.await` inside a
+    /// `tokio::spawn`ed task, because `dyn OutboundStream` is `Send` but not `Sync`, so its
+    /// reference is not `Send`. The returned handle carries only cloneable, `Send + Sync`
+    /// accounting targets and can safely cross an await point.
+    pub fn zero_copy_accountant(&self) -> ZeroCopyAccountant {
+        ZeroCopyAccountant {
+            conn: self.conn.clone(),
+            tracker: self.tracker.clone(),
+        }
+    }
+}
+
+/// `Send + Sync` handle for settling zero-copy byte counts after a splice relay.
+#[derive(Debug, Clone)]
+pub struct ZeroCopyAccountant {
+    conn: TrackedConnection,
+    tracker: Arc<ConnectionTracker>,
+}
+
+impl ZeroCopyAccountant {
+    /// Records up/down bytes exactly once on both the per-connection view and global totals.
+    /// `up` = bytes written into the wrapped stream, `down` = bytes read from it.
+    pub fn account(&self, up: u64, down: u64) {
+        if up > 0 {
+            self.conn.add_up(up);
+            self.tracker.add_up(up);
+        }
+        if down > 0 {
+            self.conn.add_down(down);
+            self.tracker.add_down(down);
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for TrackedStream<S> {

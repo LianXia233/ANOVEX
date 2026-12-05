@@ -466,9 +466,12 @@ async fn relay_tcp(
     let target = SocksAddr::new_ip(dest.ip(), dest.port());
     ctx.counters.connection_opened();
     let result = match open_tcp_sniffed(&ctx, &target, peer, "tcp", &mut stream).await {
-        Ok(mut remote) => tokio::io::copy_bidirectional(&mut stream, &mut remote)
+        // Use the zero-copy-aware relay: direct outbounds (bare TcpStream) go through
+        // splice(2) on Linux with automatic fallback; sniff used peek() so no client
+        // bytes were consumed. Proxy/framed outbounds transparently fall back to
+        // copy_bidirectional inside relay_tcp.
+        Ok(mut remote) => super::relay_tcp(&mut stream, &mut remote, true)
             .await
-            .map(|_| ())
             .map_err(InboundError::Io),
         Err(e) => Err(e),
     };

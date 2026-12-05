@@ -211,6 +211,93 @@ async fn open_tcp_inner(
     )))
 }
 
+/// Relays a TCP connection, using kernel `splice(2)` zero-copy when both ends are plain sockets.
+///
+/// `client` is the accepted inbound socket; `remote` is the outbound stream. When the outbound is
+/// a direct one (a bare `TcpStream`, optionally wrapped in `TrackedStream`) and the platform is
+/// Linux, bytes move through the kernel with no userspace copy. Byte statistics bypassed by
+/// splice are accounted back onto the `TrackedStream`. Every other case — proxy/framed streams,
+/// non-Linux targets, or a splice failure — falls back to `tokio::io::copy_bidirectional`, so
+/// behaviour is unchanged for the common proxy path.
+/// Recovers a direct-outbound `TcpStream` (and its accounting handle) from a boxed outbound.
+///
+/// `open_tcp_inner` wraps every outbound as `TrackedStream<Box<dyn OutboundStream>>`, and the
+/// inner Box holds the bare `TcpStream` produced by `dial_tcp` for direct outbounds. Proxy/framed
+/// outbounds fail these downcasts so the caller keeps the normal `copy_bidirectional` path.
+///
+/// This is a separate *synchronous* fn on purpose: the downcast intermediates include
+/// `&TrackedStream<Box<dyn OutboundStream>>`, which is not `Send` (`dyn OutboundStream` is `Send`
+/// but not `Sync`). Confining them here means only the `Send` outputs (`&TcpStream` and the
+/// `ZeroCopyAccountant`) can cross the `.await` in the spawned relay task.
+///
+/// `Box<dyn OutboundStream>` also satisfies the blanket `OutboundStream` impl, so calling
+/// `.as_any()` on the Box yields the Box itself; deref to the `dyn OutboundStream` vtable
+/// (`**remote`) to reach the concrete inner type.
+fn direct_tcp_stream(
+    remote: &mut Box<dyn anovex_route::outbound::OutboundStream>,
+) -> (
+    Option<&TcpStream>,
+    Option<anovex_common::connection::ZeroCopyAccountant>,
+) {
+    use anovex_common::connection::TrackedStream;
+    type DynOutbound = Box<dyn anovex_route::outbound::OutboundStream>;
+
+    let inner_any = (**remote).as_any();
+    let wrapped: Option<&TrackedStream<DynOutbound>> = inner_any.downcast_ref();
+    let accountant = wrapped.map(|t| t.zero_copy_accountant());
+    let upstream: Option<&TcpStream> = wrapped
+        .and_then(|t| (**t.get_ref()).as_any().downcast_ref::<TcpStream>())
+        .or_else(|| inner_any.downcast_ref::<TcpStream>());
+    (upstream, accountant)
+}
+
+/// Relays a TCP connection, using kernel `splice(2)` zero-copy when both ends are plain sockets.
+///
+/// `client` is the accepted inbound socket; `remote` is the outbound stream. When the outbound is
+/// a direct one (a bare `TcpStream`, optionally wrapped in `TrackedStream`) and the platform is
+/// Linux, bytes move through the kernel with no userspace copy. Byte statistics bypassed by
+/// splice are accounted back onto the `TrackedStream`. Every other case — proxy/framed streams,
+/// non-Linux targets, or a splice failure — falls back to `tokio::io::copy_bidirectional`, so
+/// behaviour is unchanged for the common proxy path.
+pub async fn relay_tcp(
+    client: &mut TcpStream,
+    remote: &mut Box<dyn anovex_route::outbound::OutboundStream>,
+    zero_copy: bool,
+) -> std::io::Result<()> {
+    use anovex_common::zerocopy::{splice_bidirectional, SpliceError};
+
+    if zero_copy {
+        let (upstream, accountant) = direct_tcp_stream(remote);
+        if let Some(upstream) = upstream {
+            match splice_bidirectional(client, upstream).await {
+                Ok(result) => {
+                    // Splice bypassed TrackedStream's poll hooks; account both directions once.
+                    if let Some(a) = accountant {
+                        a.account(result.client_to_upstream, result.upstream_to_client);
+                    }
+                    tracing::trace!(
+                        c2u = result.client_to_upstream,
+                        u2c = result.upstream_to_client,
+                        "tcp relay completed via splice zero-copy"
+                    );
+                    return Ok(());
+                }
+                // Unsupported (non-Linux / un-spliceable fd) is a clean, pre-I/O fallback.
+                Err(SpliceError::Unsupported(_)) => {}
+                // An I/O error after splice started means the stream may be half-closed; falling
+                // back to copy_bidirectional here could duplicate or drop bytes, so end cleanly.
+                Err(SpliceError::Io(e)) => {
+                    tracing::debug!(error = %e, "splice relay ended with I/O error");
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    tokio::io::copy_bidirectional(client, remote.as_mut()).await?;
+    Ok(())
+}
+
 /// Opens a UDP association for `target` through the router.
 pub async fn open_udp(
     ctx: &InboundContext,
@@ -332,4 +419,64 @@ pub(crate) fn peer_of(stream: &TcpStream) -> SocketAddr {
     stream
         .peer_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anovex_common::connection::{ConnectionMeta, ConnectionTracker, TrackedStream};
+    use tokio::net::TcpListener;
+
+    async fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    /// Direct outbound: `TrackedStream<Box<dyn OutboundStream>>` -> `TcpStream`. Confirms the
+    /// two-level `as_any()` downcast reaches the raw socket and that the accountant updates
+    /// the tracker (splice bypasses the normal poll hooks, so this is the only accounting).
+    #[tokio::test]
+    async fn direct_tcp_stream_recovers_bare_socket() {
+        let (_client, server) = connected_tcp_pair().await;
+        let tracker = Arc::new(ConnectionTracker::default());
+        let conn = tracker.register(ConnectionMeta::default());
+        let inner: Box<dyn anovex_route::outbound::OutboundStream> = Box::new(server);
+        let tracked = TrackedStream::new(inner, conn, tracker.clone());
+        let mut boxed: Box<dyn anovex_route::outbound::OutboundStream> = Box::new(tracked);
+
+        let (upstream, accountant) = direct_tcp_stream(&mut boxed);
+        assert!(
+            upstream.is_some(),
+            "direct outbound must expose raw TcpStream"
+        );
+        let accountant = accountant.expect("tracked stream must expose an accountant");
+
+        accountant.account(100, 200);
+        assert_eq!(
+            tracker.totals(),
+            (100, 200),
+            "accountant updates tracker totals"
+        );
+    }
+
+    /// Proxy/framed outbound: same wrapper chain but the inner stream is not a TcpStream.
+    /// Must NOT be mistaken for a spliceable socket, so it falls back to copy_bidirectional.
+    #[tokio::test]
+    async fn direct_tcp_stream_rejects_framed_outbound() {
+        let (a, _b) = tokio::io::duplex(64);
+        let tracker = Arc::new(ConnectionTracker::default());
+        let conn = tracker.register(ConnectionMeta::default());
+        let inner: Box<dyn anovex_route::outbound::OutboundStream> = Box::new(a);
+        let tracked = TrackedStream::new(inner, conn, tracker.clone());
+        let mut boxed: Box<dyn anovex_route::outbound::OutboundStream> = Box::new(tracked);
+
+        let (upstream, _accountant) = direct_tcp_stream(&mut boxed);
+        assert!(
+            upstream.is_none(),
+            "framed outbound must fall back to copy_bidirectional"
+        );
+    }
 }

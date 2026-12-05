@@ -91,8 +91,22 @@ impl OutboundTarget {
 
 /// A bidirectional stream produced by an outbound. Boxed so proxy outbounds can wrap the TCP
 /// socket in their own framing (Shadowsocks, VMess, ...) while direct ones return the plain socket.
-pub trait OutboundStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> OutboundStream for T {}
+pub trait OutboundStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+    /// Downcast hook for the zero-copy relay. Direct outbounds return a plain `TcpStream`
+    /// (optionally wrapped in `TrackedStream`), which the data plane can recover to run
+    /// `splice(2)`; proxy/framed streams cannot, so they return `None` and fall back to
+    /// `copy_bidirectional`.
+    fn as_any(&self) -> &(dyn std::any::Any + 'static);
+}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> OutboundStream
+    for T
+{
+    fn as_any(&self) -> &(dyn std::any::Any + 'static) {
+        self
+    }
+}
 
 #[async_trait]
 pub trait Outbound: Send + Sync {

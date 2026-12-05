@@ -32,4 +32,13 @@
 - FIX-005（已修复）transparent.rs CMSG 解析用 `cmsg_len` 直接判断数据长度，未扣除 cmsghdr 头部，可能越过 cmsg 数据区读取（control buffer 内不 UB 但语义错误）。改为 `cmsg_len - size_of::<cmsghdr>()` 精确判断。
 - FIX-006（已修复）FFI unsafe 块 SAFETY 契约覆盖不足（11/32）。为 transparent/tun/icmp 的 socket/ioctl/recvmsg/CMSG/sockaddr 转换补齐 SAFETY 注释，提升至 30/32。
 - FIX-007（已修复）`anovex-option` 的 `tempfile` dev-dependency 完全未使用，删除。
-- 保留建议（需 benchmark 证据，未改）：TD-002 vectored I/O、DNS 缓存分片（当前 parking_lot 单锁临界区极短，分片收益未证实）、splice 零拷贝、WebUI feature 裁剪开关、大文件拆分。均在无实测基线前不盲目改动。
+- 保留建议（需 benchmark 证据，未改）：TD-002 vectored I/O、WebUI feature 裁剪开关、大文件拆分。均在无实测基线前不盲目改动。
+- （原「DNS 缓存分片/splice 零拷贝需实测未改」条目已作废：两项已在本批次前实现并有 benchmark/单测证据，见下。）
+
+## 2026-12-05 数据面性能优化批次（吸收 VPP 零拷贝/无锁理念）
+
+- PERF-001（已实现）DNS 缓存分片：由单 `Mutex<LruCache>` 改为 16 分片独立锁，容量守恒、稳定 hash 路由，TTL/负缓存/乐观刷新/快照语义不变。benchmark `dns_cache/concurrent_get`：8 线程 10.32ms→3.41ms（3.0x）、4 线程 5.49ms→2.33ms（2.36x），单线程略慢。
+- PERF-002（已实现）Linux TCP 零拷贝 relay：`anovex-common::zerocopy::splice_bidirectional` 用 `splice(2)` + pipe 在内核搬运字节，去掉每连接 8KiB 用户态缓冲与两次拷贝；非 Linux/异常 errno 自动降级。
+- PERF-003（关键修复）splice 此前是死代码：`inbound::relay_tcp` 的 downcast 目标是 `TrackedStream<TcpStream>`，但实际链为 `TrackedStream<Box<dyn OutboundStream>>`→`TcpStream`，且透明代理数据面 `transparent.rs` 仍走 `copy_bidirectional`。修正两级 `as_any()` 穿透（注意 `Box<dyn OutboundStream>` 命中 blanket impl 需 `**remote` 解引用），并将透明代理接入 `relay_tcp(.., zero_copy=true)`。sniff 用 `peek()` 不消费字节，接入安全。
+- PERF-004（Send 修复）`&TrackedStream<Box<dyn OutboundStream>>` 非 `Send`（`dyn OutboundStream` 非 `Sync`），跨 `.await` 破坏 spawned task 的 `Send`。把 downcast 隔离到同步 helper `direct_tcp_stream`，只让 `&TcpStream` + 轻量 `ZeroCopyAccountant`（`Send`）跨 await；splice 绕过 poll hook 的字节统计由 accountant 精确补偿。
+- 新增单测 4 项：`direct_tcp_stream_recovers_bare_socket` / `rejects_framed_outbound`（downcast 正确性）+ `splice_relays_both_directions` / `splice_moves_large_payload`（256KB 载荷一致）。fmt / clippy `-D warnings` / check 全绿；全量测试除既有环境依赖用例 `vmess_interop`（外部参考服务 ConnectionRefused）外通过。

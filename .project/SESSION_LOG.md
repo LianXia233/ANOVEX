@@ -395,3 +395,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 为 transparent/tun/icmp 的 FFI unsafe 块补齐 SAFETY 契约（11 → 30 处）；清理两个 `_peer` 空占位函数；删除未使用的 `tempfile` dev-dependency。
 - 复核并关闭三条过时技术债：TD-001（依赖实际在用）、TD-009（环检测已实现）、TD-012（字节统计经 TrackedStream 接入）。
 - 验证：fmt/clippy `-D warnings`/cargo check 通过；protocol 单测 91 项全绿；新增 WebUI MIME 单测 2 项通过；两个失败用例（vmess_interop 外部参考服务、urltest 不可路由地址断言）经原始代码对照确认为既有环境依赖问题，与本批次无关。
+
+### 2026-12-05（第六轮）— 数据面性能优化：DNS 分片 + splice 零拷贝
+
+- DNS 缓存由单锁 LRU 改 16 分片独立锁，容量守恒、稳定路由；benchmark 8 线程 3.0x、4 线程 2.36x。
+- 新增 Linux `splice(2)` 零拷贝 TCP relay（`anovex-common::zerocopy`）：pipe + AsyncFd + EAGAIN 等待，双向 pump 到 EOF 后半关闭对端，非 Linux 自动降级。
+- 发现 splice 此前是死代码：downcast 目标类型错（`TrackedStream<TcpStream>` vs 实际 `TrackedStream<Box<dyn OutboundStream>>`），且透明代理未接入。修正两级 `as_any()` 穿透（`Box<dyn>` 命中 blanket impl 需 `**remote`），并把 transparent 数据面改为 `relay_tcp(.., zero_copy=true)`。
+- 修复 spawned task `Send` 错误：`&TrackedStream<Box<dyn>>` 非 Send，把 downcast 隔离到同步 helper，只让 `&TcpStream` + `ZeroCopyAccountant`（Send）跨 await；splice 绕过 poll hook 的字节统计由 accountant 精确补偿。
+- 新增 4 项单测（downcast 正/反例 + splice 双向/256KB）；fmt/clippy `-D warnings`/check 全绿；全量测试除 `vmess_interop`（外部参考服务 ConnectionRefused，既有环境依赖）外通过。
+- 关键教训：性能优化必须确认真正接入热路径（dead code 的 splice = 零收益），且 trait object downcast 与 `Send` 约束要在 spawned async 场景下验证。
