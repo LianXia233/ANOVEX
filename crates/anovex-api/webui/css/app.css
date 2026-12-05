@@ -1056,9 +1056,12 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
 .memory-seg.app { background: var(--primary); }
 .memory-seg.core { background: var(--chart-down); }
 .memory-legend { display: flex; gap: 18px; font-size: 12px; color: var(--muted); }
+.memory-foot { margin-top: 8px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.memory-foot span { color: var(--text); font-weight: 600; }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .legend-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); }
 .legend-dot.core { background: var(--chart-down); }
+.legend-dot.is-free { background: var(--line); }
 
 /* stat pills + tables */
 .stat-pairs { display: flex; gap: 10px; padding-bottom: 12px; }

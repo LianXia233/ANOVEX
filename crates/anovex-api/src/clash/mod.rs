@@ -432,18 +432,74 @@ fn traffic_snapshot(state: &ClashState) -> Value {
     state.traffic.snapshot()
 }
 
+fn meminfo_bytes(field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text
+        .lines()
+        .find(|line| line.split(':').next() == Some(field))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Process memory + machine memory in one snapshot.
+///
+/// ANOVEX is a single process (the "core" is a task inside it), so the old
+/// `app`/`core` split always reported the same RSS twice. The card now shows
+/// what actually matters on a router — system pressure — and keeps the process
+/// RSS as a secondary figure.
 fn memory_snapshot() -> Value {
-    // Linux RSS from /proc/self/statm (resident pages * page size).
-    let rss = std::fs::read_to_string("/proc/self/statm")
+    let (rss, vsz) = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .map(|s| {
+            let mut it = s.split_whitespace();
+            let size = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let resident = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            (resident * 4096, size * 4096)
+        })
+        .unwrap_or((0, 0));
+    let threads = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
-            s.split_whitespace()
-                .nth(1)
-                .and_then(|v| v.parse::<u64>().ok())
+            s.lines()
+                .find(|l| l.starts_with("Threads:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
         })
-        .map(|pages| pages * 4096)
-        .unwrap_or(0);
-    json!({"rss": rss, "app": rss, "core": rss})
+        .unwrap_or(1);
+
+    let total = meminfo_bytes("MemTotal").unwrap_or(0);
+    let free = meminfo_bytes("MemFree").unwrap_or(0);
+    let buffers = meminfo_bytes("Buffers").unwrap_or(0);
+    let cached = meminfo_bytes("Cached").unwrap_or(0);
+    let available = meminfo_bytes("MemAvailable")
+        .unwrap_or_else(|| free.saturating_add(buffers).saturating_add(cached));
+    let swap_total = meminfo_bytes("SwapTotal").unwrap_or(0);
+    let swap_free = meminfo_bytes("SwapFree").unwrap_or(0);
+    let used = total.saturating_sub(available);
+    let used_percent = if total > 0 {
+        ((used as f64) * 1000.0 / (total as f64)).round() / 10.0
+    } else {
+        0.0
+    };
+
+    json!({
+        "rss": rss,
+        // Kept for older clients that still read the split; the core lives in
+        // this process, so attributing memory to it would double count.
+        "app": rss,
+        "core": 0,
+        "process": {"rss": rss, "vsz": vsz, "threads": threads},
+        "system": {
+            "total": total,
+            "used": used,
+            "available": available,
+            "free": free,
+            "buffers": buffers,
+            "cached": cached,
+            "swapTotal": swap_total,
+            "swapUsed": swap_total.saturating_sub(swap_free),
+            "usedPercent": used_percent,
+        },
+    })
 }
 
 pub(crate) fn config_json(state: &ClashState) -> Value {

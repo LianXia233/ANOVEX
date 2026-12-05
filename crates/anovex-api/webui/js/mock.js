@@ -274,7 +274,14 @@ window.ANOVEXMock = (function () {
       tunStack: state.tunStack,
       firewallBackend: state.firewallBackend,
       traffic: traffic(),
-      memory: { app: 61.4 * MB, core: 48.9 * MB },
+      memory: {
+        rss: 61.4 * MB, app: 61.4 * MB, core: 0,
+        process: { rss: 61.4 * MB, vsz: 812 * MB, threads: 12 },
+        system: {
+          total: 512 * MB, used: 322 * MB, available: 190 * MB, free: 41 * MB,
+          buffers: 8.2 * MB, cached: 141 * MB, swapTotal: 0, swapUsed: 0, usedPercent: 62.9
+        }
+      },
       services: services,
       stats: { connections: connections.length, requests: connections.length * 3 + 12, dns: dnsQueries.length },
       profile: active,
@@ -393,9 +400,7 @@ window.ANOVEXMock = (function () {
     backupDownload: function () { return Promise.resolve(new Blob(['mock'], { type: 'application/gzip' })); },
     status: status,
     memory: function () {
-      return status().then(function (value) {
-        return { rss: value.memory.app + value.memory.core, app: value.memory.app, core: value.memory.core };
-      });
+      return status().then(function (value) { return clone(value.memory); });
     },
     profiles: function () { return Promise.resolve(clone(profiles)); },
     proxies: function () {

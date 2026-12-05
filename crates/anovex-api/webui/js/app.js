@@ -528,18 +528,22 @@
   }
 
   function memoryCard(status) {
-    const memory = status.memory || { app: 0, core: 0 };
-    const total = (memory.app || 0) + (memory.core || 0);
-    const appShare = total ? (memory.app / total) * 100 : 50;
+    const mem = status.memory || {};
+    const sys = mem.system || {};
+    const proc = mem.process || { rss: mem.app || 0, vsz: 0, threads: 0 };
+    const hasSystem = (sys.total || 0) > 0;
+    const percent = hasSystem ? (Number(sys.usedPercent) || 0) : 0;
     return '<section class="card is-tappable" data-role="memory">' +
       ui.head('内存信息', { glyph: 'memory', chevron: true }) +
-      '<div class="memory-value"><span data-role="memory-total">' + ui.bytes(total) + '</span><span class="memory-unit">RSS</span></div>' +
-      '<div class="memory-bar"><span class="memory-seg app" data-role="mem-app" style="width:' + appShare + '%"></span>' +
-        '<span class="memory-seg core" data-role="mem-core" style="width:' + (100 - appShare) + '%"></span></div>' +
+      '<div class="memory-value"><span data-role="memory-percent">' + (hasSystem ? percent + '%' : '—') +
+        '</span><span class="memory-unit">系统内存</span></div>' +
+      '<div class="memory-bar"><span class="memory-seg app" data-role="mem-used" style="width:' + percent + '%"></span></div>' +
       '<div class="memory-legend">' +
-        '<span class="legend-item"><i class="legend-dot"></i>应用 <b data-role="legend-app">' + ui.bytes(memory.app || 0) + '</b></span>' +
-        '<span class="legend-item"><i class="legend-dot core"></i>内核 <b data-role="legend-core">' + ui.bytes(memory.core || 0) + '</b></span>' +
+        '<span class="legend-item"><i class="legend-dot"></i>已用 <b data-role="mem-used-text">' + ui.bytes(sys.used || 0) + '</b></span>' +
+        '<span class="legend-item"><i class="legend-dot is-free"></i>可用 <b data-role="mem-avail-text">' + ui.bytes(sys.available || 0) + '</b></span>' +
       '</div>' +
+      '<div class="memory-foot">总计 <span data-role="mem-total-text">' + ui.bytes(sys.total || 0) + '</span>' +
+        ' · 进程 <span data-role="mem-rss">' + ui.bytes(proc.rss || 0) + '</span></div>' +
     '</section>';
   }
 
@@ -665,32 +669,48 @@
     // RSS split comes from the backend status sampler.
     const memCard = ui.$('[data-role="memory"]', node);
     if (memCard) memCard.addEventListener('click', function () {
-      const mem = (state.status && state.status.memory) || { app: 0, core: 0 };
       ui.openSheet('内存信息',
-        '<div class="settings-card">' +
-        '<div class="settings-row"><div class="row-copy"><div class="row-title">应用 RSS</div>' +
-        '<div class="row-desc">anovex-api 进程常驻内存</div></div><span class="chip chip-plain">' + ui.bytes(mem.app || 0) + '</span></div>' +
-        '<div class="settings-row"><div class="row-copy"><div class="row-title">内核 RSS</div>' +
-        '<div class="row-desc">代理内核进程常驻内存</div></div><span class="chip chip-plain">' + ui.bytes(mem.core || 0) + '</span></div>' +
-        '<div class="settings-row"><div class="row-copy"><div class="row-title">合计 RSS</div>' +
-        '<div class="row-desc" data-role="mem-live">读取中…</div></div><span class="chip" data-role="mem-live-chip">—</span></div>' +
-        '</div><p class="sheet-note">打开时实时读取 /memory 接口（应用 + 内核常驻内存）；内核停止时内核项为 0。</p>',
+        '<div data-role="mem-body">' + ui.skeletonRows(3) + '</div>',
         function (body) {
-          api.memory().then(function (data) {
-            const total = data && data.rss;
-            const desc = ui.$('[data-role="mem-live"]', body);
-            const chip = ui.$('[data-role="mem-live-chip"]', body);
-            if (total == null) {
-              desc.textContent = '接口不可用';
-              chip.textContent = '不可用';
-              return;
-            }
-            desc.textContent = '应用 ' + ui.bytes(data.app || 0) + ' + 内核 ' + ui.bytes(data.core || 0);
-            chip.textContent = ui.bytes(total);
-            chip.className = 'chip is-ok';
-          }).catch(function () {
-            ui.$('[data-role="mem-live"]', body).textContent = '内核未运行或接口不可用';
-            ui.$('[data-role="mem-live-chip"]', body).textContent = '不可用';
+          const paint = function (data) {
+            const sys = (data && data.system) || {};
+            const proc = (data && data.process) || {};
+            const hasSystem = (sys.total || 0) > 0;
+            const percent = hasSystem ? (Number(sys.usedPercent) || 0) : 0;
+            const row = function (title, desc, value, tone) {
+              return '<div class="settings-row"><div class="row-copy">' +
+                '<div class="row-title">' + title + '</div>' +
+                (desc ? '<div class="row-desc">' + desc + '</div>' : '') + '</div>' +
+                '<span class="chip ' + (tone || 'chip-plain') + '">' + value + '</span></div>';
+            };
+            const swap = (sys.swapTotal || 0) > 0
+              ? row('交换分区', '已用 / 总量', ui.bytes(sys.swapUsed || 0) + ' / ' + ui.bytes(sys.swapTotal))
+              : row('交换分区', '本机未启用 swap', '未启用');
+            const html =
+              '<div class="settings-group"><div class="settings-title">系统内存</div>' +
+                '<div class="settings-card">' +
+                row('已用', '总内存减去可用（含缓存可回收部分）', hasSystem ? percent + '%' : '—',
+                  hasSystem && percent >= 85 ? 'is-bad' : hasSystem && percent >= 70 ? 'is-warn' : 'is-ok') +
+                row('可用', '应用可立即申请到的内存', ui.bytes(sys.available || 0)) +
+                row('总计', '物理内存', ui.bytes(sys.total || 0)) +
+                row('空闲', '完全未被使用的内存', ui.bytes(sys.free || 0)) +
+                row('缓存 / 缓冲', 'page cache 与块设备缓冲，可回收', ui.bytes(sys.cached || 0) + ' / ' + ui.bytes(sys.buffers || 0)) +
+                swap +
+                '</div></div>' +
+              '<div class="settings-group"><div class="settings-title">本进程</div>' +
+                '<div class="settings-card">' +
+                row('常驻内存 RSS', 'anovex 实际占用的物理内存', ui.bytes(proc.rss || 0)) +
+                row('虚拟内存 VSZ', '地址空间大小，不等于真实占用', ui.bytes(proc.vsz || 0)) +
+                row('线程数', 'Tokio 运行时工作线程', String(proc.threads || 1)) +
+                '</div></div>' +
+              '<p class="sheet-note">实时读取 /proc/meminfo 与 /proc/self/status；' +
+                '路由器内存长期高于 85% 时建议减少规则集或连接数。</p>';
+            body.innerHTML = html;
+          };
+          body.innerHTML = '<div class="settings-card"><div class="settings-row"><div class="row-copy">' +
+            '<div class="row-desc">读取中…</div></div></div></div>';
+          api.memory().then(paint).catch(function () {
+            body.innerHTML = '<p class="sheet-note">内存接口不可用（内核未运行或该版本不支持）。</p>';
           });
         });
     });
@@ -997,21 +1017,21 @@
         '<span class="service-value' + (running ? '' : ' is-bad') + '">' + (running ? '正常' : '离线') + '</span></div>';
     }
 
-    const memoryTotal = ui.$('[data-role="memory-total"]', node);
-    const memory = status.memory || { app: 0, core: 0 };
-    if (memoryTotal) memoryTotal.textContent = ui.bytes((memory.app || 0) + (memory.core || 0));
-    const memApp = ui.$('[data-role="mem-app"]', node);
-    const memCore = ui.$('[data-role="mem-core"]', node);
-    const memSum = (memory.app || 0) + (memory.core || 0);
-    if (memApp && memCore && memSum) {
-      const appShare = (memory.app / memSum) * 100;
-      memApp.style.width = appShare + '%';
-      memCore.style.width = (100 - appShare) + '%';
-    }
-    const legendApp = ui.$('[data-role="legend-app"]', node);
-    if (legendApp) legendApp.textContent = ui.bytes(memory.app || 0);
-    const legendCore = ui.$('[data-role="legend-core"]', node);
-    if (legendCore) legendCore.textContent = ui.bytes(memory.core || 0);
+    const memory = status.memory || {};
+    const memSys = memory.system || {};
+    const memProc = memory.process || { rss: memory.app || 0 };
+    const memPercent = ui.$('[data-role="memory-percent"]', node);
+    if (memPercent) memPercent.textContent = (memSys.total || 0) > 0 ? (Number(memSys.usedPercent) || 0) + '%' : '—';
+    const memUsed = ui.$('[data-role="mem-used"]', node);
+    if (memUsed) memUsed.style.width = ((memSys.total || 0) > 0 ? (Number(memSys.usedPercent) || 0) : 0) + '%';
+    const memUsedText = ui.$('[data-role="mem-used-text"]', node);
+    if (memUsedText) memUsedText.textContent = ui.bytes(memSys.used || 0);
+    const memAvailText = ui.$('[data-role="mem-avail-text"]', node);
+    if (memAvailText) memAvailText.textContent = ui.bytes(memSys.available || 0);
+    const memTotalText = ui.$('[data-role="mem-total-text"]', node);
+    if (memTotalText) memTotalText.textContent = ui.bytes(memSys.total || 0);
+    const memRss = ui.$('[data-role="mem-rss"]', node);
+    if (memRss) memRss.textContent = ui.bytes(memProc.rss || 0);
 
     const profileChip = ui.$('[data-role="profile"] .card-end .chip', node);
     if (profileChip && status.profile) profileChip.textContent = (status.profile.proxies || 0) + ' 节点';
