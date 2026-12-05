@@ -160,11 +160,14 @@ final = "direct"
     let engine = runtime.dns_engine().expect("dns engine built");
 
     // The mock h3 server may still be warming up under parallel test load; retry briefly.
+    // The per-attempt budget is generous on purpose: on a 2-core box running the whole
+    // workspace suite, CPU starvation can stretch a single QUIC handshake (Initial + TLS +
+    // h3 settings) well past 4s. The timeout still catches a genuine hang.
     let expected: std::net::IpAddr = "127.0.0.1".parse().unwrap();
     let mut ips = Vec::new();
     for _ in 0..10 {
         ips = tokio::time::timeout(
-            Duration::from_secs(4),
+            Duration::from_secs(20),
             engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
         )
         .await
@@ -179,7 +182,7 @@ final = "direct"
 
     // A second query exercises connection reuse on the same h3 session.
     let ips2 = tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(20),
         engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
     )
     .await
@@ -228,7 +231,7 @@ final = "direct"
     let engine = runtime.dns_engine().expect("dns engine built");
 
     let ips = tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(20),
         engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
     )
     .await

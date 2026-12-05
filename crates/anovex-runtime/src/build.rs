@@ -592,6 +592,89 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
                     Duration::from_secs(10),
                 ))
             }
+            InboundKind::ShadowTls(opts) => {
+                // Resolve the inner inbound this tunnel hands decrypted bytes to. Validation
+                // guarantees the tag exists and exposes a TCP listen_port.
+                let detour_tag = opts.detour.clone().unwrap_or_default();
+                let detour_inbound = config
+                    .inbounds
+                    .iter()
+                    .find(|candidate| candidate.tag == detour_tag)
+                    .ok_or_else(|| {
+                        BuildError::Config(format!(
+                            "shadowtls inbound `{}` detours to unknown inbound `{detour_tag}`",
+                            inbound.tag
+                        ))
+                    })?;
+                let (detour_host, detour_port) = detour_inbound.listen_addr().ok_or_else(|| {
+                    BuildError::Config(format!(
+                        "shadowtls detour inbound `{detour_tag}` has no TCP listener"
+                    ))
+                })?;
+                let detour_host = if detour_host.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    detour_host
+                };
+                let detour: std::net::SocketAddr = format!("{detour_host}:{detour_port}")
+                    .parse()
+                    .map_err(|_| {
+                    BuildError::Config(format!(
+                        "shadowtls detour inbound `{detour_tag}` listen address is not an IP"
+                    ))
+                })?;
+
+                let handshake = opts.handshake.as_ref();
+                let handshake_server = match handshake {
+                    Some(entry) => parse_host_addr(&entry.server, entry.server_port.unwrap_or(443)),
+                    // wildcard_sni resolves the decoy from the client's SNI at runtime; the
+                    // fallback address is only a placeholder and never dialed.
+                    None => SocksAddr::new_domain("localhost", 443),
+                };
+                let handshake_for_server_name = opts
+                    .handshake_for_server_name
+                    .as_ref()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .map(|(sni, entry)| {
+                                (
+                                    sni.clone(),
+                                    parse_host_addr(
+                                        &entry.server,
+                                        entry.server_port.unwrap_or(443),
+                                    ),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let wildcard_sni = match opts.wildcard_sni.as_deref().unwrap_or("off") {
+                    "authed" => anovex_protocol::shadowtls::WildcardSni::Authed,
+                    "all" => anovex_protocol::shadowtls::WildcardSni::All,
+                    _ => anovex_protocol::shadowtls::WildcardSni::Off,
+                };
+                let server_config = anovex_protocol::shadowtls::ShadowTlsServerConfig {
+                    users: opts
+                        .users
+                        .iter()
+                        .map(|u| (u.name.clone().unwrap_or_default(), u.password.clone()))
+                        .collect(),
+                    handshake_server,
+                    handshake_for_server_name,
+                    strict_mode: opts.strict_mode,
+                    wildcard_sni,
+                    handshake_timeout: Duration::from_secs(10),
+                };
+                Arc::new(anovex_protocol::inbound::shadowtls::ShadowTlsInbound::new(
+                    inbound.tag.clone(),
+                    opts.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
+                    opts.listen_port.unwrap_or(0),
+                    server_config,
+                    detour,
+                    Duration::from_secs(10),
+                ))
+            }
             InboundKind::Hysteria2(opts) => {
                 let tls =
                     opts.tls.as_ref().filter(|t| t.enabled).ok_or_else(|| {

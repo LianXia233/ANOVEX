@@ -622,7 +622,13 @@ mod tests {
     #[test]
     fn concurrent_inserts_and_lookups_are_consistent() {
         use std::thread;
-        let cache = DnsCache::new(512, 1, 100);
+        // Capacity is deliberately far above the working set (8 x 200 = 1600 keys spread over
+        // SHARD_COUNT shards, ~100 per shard vs 512 slots each) so that NO eviction can happen
+        // while threads run. Without that margin the "just inserted => readable" invariant is
+        // simply false: another thread's insert can evict the key between put() and get().
+        // Eviction under pressure is covered separately by
+        // `concurrent_eviction_never_exceeds_capacity`.
+        let cache = DnsCache::new(8192, 1, 100);
         let mut handles = Vec::new();
         for t in 0..8u32 {
             let cache = Arc::clone(&cache);
@@ -630,9 +636,46 @@ mod tests {
                 for i in 0..200u32 {
                     let k = key(&format!("host-{}-{}.example", t, i));
                     cache.insert(k.clone(), response(60));
+                    let hit = cache
+                        .get(&k)
+                        .unwrap_or_else(|| panic!("key evicted below capacity"));
+                    assert_eq!(
+                        hit.answers[0].ttl, 60,
+                        "a hit must return the value stored for this key"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.inserts, 8 * 200);
+        assert_eq!(stats.evictions, 0, "no eviction below capacity");
+        assert_eq!(stats.hits, 8 * 200);
+        assert_eq!(cache.len(), 8 * 200);
+    }
+
+    #[test]
+    fn concurrent_eviction_never_exceeds_capacity() {
+        // Under real LRU pressure every per-key read is allowed to miss, but the cache must
+        // stay bounded and must never return a wrong payload.
+        use std::thread;
+        let capacity = 64;
+        let cache = DnsCache::new(capacity, 1, 100);
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let cache = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                for i in 0..200u32 {
+                    let k = key(&format!("hot-{}-{}.example", t, i));
+                    cache.insert(k.clone(), response(60));
+                    if let Some(hit) = cache.get(&k) {
+                        assert_eq!(hit.answer_ips()[0].to_string(), "1.2.3.4");
+                    }
                     assert!(
-                        cache.get(&k).is_some(),
-                        "just-inserted key must be readable"
+                        cache.len() <= capacity,
+                        "sharded LRU must never exceed its capacity"
                     );
                 }
             }));
@@ -641,7 +684,8 @@ mod tests {
             h.join().expect("worker thread panicked");
         }
         assert_eq!(cache.stats().inserts, 8 * 200);
-        assert!(cache.len() <= 512);
+        assert!(cache.stats().evictions > 0, "pressure must evict");
+        assert!(cache.len() <= capacity);
     }
 }
 

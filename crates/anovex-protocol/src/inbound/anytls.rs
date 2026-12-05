@@ -17,8 +17,8 @@ use super::socks::listen_addr;
 use super::{open_tcp, Inbound, InboundContext, InboundError};
 use crate::anytls::{
     heart_response, pump_stream, read_frame, server_authenticate, server_settings, syn_target,
-    synack, writer_task, Frame, PshEvent, CMD_FIN, CMD_HEART_REQUEST, CMD_PSH, CMD_SETTINGS,
-    CMD_SYN, CMD_WASTE,
+    synack, writer_task, Frame, PaddingScheme, PaddingState, PshEvent, CMD_FIN, CMD_HEART_REQUEST,
+    CMD_PSH, CMD_SETTINGS, CMD_SYN, CMD_UPDATE_PADDING, CMD_WASTE,
 };
 
 pub struct AnyTlsInbound {
@@ -116,8 +116,10 @@ impl AnyTlsInbound {
 
         let (mut reader, writer) = tokio::io::split(tls);
         let (frame_tx, frame_rx) = mpsc::channel::<Frame>(64);
+        let padding = PaddingState::shared(PaddingScheme::default_scheme());
+        let writer_padding = std::sync::Arc::clone(&padding);
         tokio::spawn(async move {
-            writer_task(writer, frame_rx).await;
+            writer_task(writer, frame_rx, writer_padding).await;
         });
 
         let mut streams: HashMap<u32, mpsc::Sender<PshEvent>> = HashMap::new();
@@ -193,7 +195,33 @@ impl AnyTlsInbound {
                 CMD_HEART_REQUEST => {
                     let _ = frame_tx.send(heart_response(frame.stream_id)).await;
                 }
-                CMD_SETTINGS | CMD_WASTE => {}
+                CMD_SETTINGS => {
+                    // Advertise the server's padding scheme when the client's MD5 differs, so the
+                    // client reshapes its traffic instead of silently using its own scheme.
+                    let peer = String::from_utf8_lossy(&frame.data);
+                    let peer_md5 = peer
+                        .split('\n')
+                        .find_map(|line| line.strip_prefix("padding-md5="))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    // Scope the guard so it is never held across the loop's await point.
+                    let scheme_differs = {
+                        let state = padding.lock();
+                        !peer_md5.is_empty() && peer_md5 != state.md5_hex()
+                    };
+                    if scheme_differs {
+                        let raw = PaddingScheme::default_scheme().raw_scheme().to_string();
+                        let _ = frame_tx
+                            .send(Frame {
+                                command: CMD_UPDATE_PADDING,
+                                stream_id: 0,
+                                data: bytes::Bytes::from(raw),
+                            })
+                            .await;
+                    }
+                }
+                CMD_UPDATE_PADDING | CMD_WASTE => {}
                 _ => {}
             }
         }

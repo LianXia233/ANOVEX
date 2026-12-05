@@ -25,6 +25,7 @@ pub mod hysteria2;
 pub mod mixed;
 pub mod naive;
 pub mod shadow;
+pub mod shadowtls;
 pub mod sniff;
 pub mod socks;
 pub mod transparent;

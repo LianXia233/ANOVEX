@@ -30,6 +30,7 @@ pub enum InboundKind {
     Vmess(VmessInboundOptions),
     Naive(NaiveInboundOptions),
     AnyTls(AnyTlsInboundOptions),
+    ShadowTls(ShadowTlsInboundOptions),
     Hysteria2(Hysteria2InboundOptions),
     Tuic(TuicInboundOptions),
     Tun(TunInboundOptions),
@@ -54,6 +55,59 @@ pub struct TransparentInboundOptions {
     /// Dial the sniffed domain instead of the recovered real IP.
     #[serde(default)]
     pub sniff_override_destination: bool,
+}
+
+/// One ShadowTLS v3 user. v3 authenticates per user through the ClientHello session_id HMAC,
+/// so every accepted password needs its own entry.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTlsUser {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub password: String,
+}
+
+/// Decoy server replayed to ShadowTLS clients (and to anyone who fails authentication).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTlsHandshakeOptions {
+    pub server: String,
+    #[serde(default)]
+    pub server_port: Option<u16>,
+    /// Dial the decoy through an outbound tag instead of directly. Not wired yet; rejected.
+    #[serde(default)]
+    pub detour: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowTlsInboundOptions {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    /// Protocol version. Only 3 is implemented; v1/v2 are explicitly rejected.
+    #[serde(default)]
+    pub version: Option<u8>,
+    /// v1/v2 password. Ignored by v3 (which uses `users`); rejected when non-empty.
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub users: Vec<ShadowTlsUser>,
+    #[serde(default)]
+    pub handshake: Option<ShadowTlsHandshakeOptions>,
+    /// Per-SNI decoy overrides, keyed by the ClientHello server_name.
+    #[serde(default)]
+    pub handshake_for_server_name:
+        Option<std::collections::BTreeMap<String, ShadowTlsHandshakeOptions>>,
+    #[serde(default)]
+    pub strict_mode: bool,
+    /// `off` | `authed` | `all`
+    #[serde(default)]
+    pub wildcard_sni: Option<String>,
+    /// Tag of the inbound that consumes the decrypted stream (Shadowsocks/Trojan/...).
+    #[serde(default)]
+    pub detour: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -421,6 +475,7 @@ impl Inbound {
             "vmess" => InboundKind::Vmess(typed(&kind, opts)?),
             "naive" => InboundKind::Naive(typed(&kind, opts)?),
             "anytls" => InboundKind::AnyTls(typed(&kind, opts)?),
+            "shadowtls" => InboundKind::ShadowTls(typed(&kind, opts)?),
             "hysteria2" => InboundKind::Hysteria2(typed(&kind, opts)?),
             "tuic" => InboundKind::Tuic(typed(&kind, opts)?),
             "tun" => InboundKind::Tun(typed(&kind, opts)?),
@@ -431,7 +486,7 @@ impl Inbound {
                     format!("inbounds[{tag}]"),
                     format!(
                         "inbound type `{other}` is not implemented in this build \
-                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, hysteria2, tuic, tun, redirect, tproxy)"
+                         (implemented: socks, http, mixed, direct, shadowsocks, trojan, vless, vmess, naive, anytls, shadowtls, hysteria2, tuic, tun, redirect, tproxy)"
                     ),
                 ))
             }
@@ -462,6 +517,10 @@ impl Inbound {
                 o.listen_port.unwrap_or(0),
             )),
             InboundKind::Vless(o) => Some((
+                o.listen.as_deref().unwrap_or(""),
+                o.listen_port.unwrap_or(0),
+            )),
+            InboundKind::ShadowTls(o) => Some((
                 o.listen.as_deref().unwrap_or(""),
                 o.listen_port.unwrap_or(0),
             )),

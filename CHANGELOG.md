@@ -2,6 +2,17 @@
 
 ## [0.1.1] - 2026-12-04（开发中）
 
+### Added（2026-12-06 对照 sing-box 协议细节复刻）
+
+- **SOCKS5 出站 UDP ASSOCIATE**（TD-011 关闭）：`Socks5Outbound` 的 greeting/auth 抽为 `handshake()`，新增 `connect_udp_session()` 与 `Socks5UdpSession`（实现 `OutboundUdp`）。语义对齐上游：独立 UDP socket + 复用原控制连接；应答 `BND.ADDR` 为 `0.0.0.0`/`::` 时回落到控制连接 peer IP（不再重解析域名）；`FRAG≠0` 与畸形包丢弃而不摧毁关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 项编解码单测 + 2 项双 runtime e2e（单关联双目标 / 不可达目标不摧毁关联）。
+- **ShadowTLS v3 入站 + decoy `hmacIgnore`**（PROTO-011 / TD-014 / TD-023 关闭）：新增手写 ClientHello 解析与 SNI 提取、`verify_client_hello`、取消安全的 `FrameDecoder`、`ShadowTlsServerStream`、`accept_v3()`，以及 `inbound/shadowtls.rs`（把认证后的明文流经 loopback 交给 `detour` 入站，对应上游 detour 语义）。三条 HMAC 链按上游 `sing-shadowtls` 语义实现：无后缀链用于 decoy app-data 重打标签 + XOR（客户端侧即 ignore 链）、`S` 服务端→客户端、`C` 客户端→服务端。配置新增 `ShadowTlsInboundOptions` / `ShadowTlsUser` / `ShadowTlsHandshakeOptions`、`wildcard_sni`（off/authed/all），校验拒绝「detour 指向自身 / tun / redirect / tproxy / 嵌套 shadowtls」与非 v3 配置。测试：7 单测 + 3 e2e（全链路 relay / 错密码必须失败 / 配置校验拒绝）。
+- **AnyTLS 完整 padding scheme**（TD-029 部分）：替换占位实现为上游默认 `stop=8 / 0=30-30 / 1=100-400 / 2=400-500,c,500-1000×4 / 3=9-9,500-1000 / 4..7=500-1000`（md5 `75cff2ad89aadf5e257059ee571ebe11`），支持 `stop`（负数 → `u32::MAX`）与 `c`（check-mark 哨兵）；每帧前推进计数并按需写 waste 帧（≤65535 分片），认证块按 packet-0 尺寸填随机 padding；settings 帧携带 `padding-md5`，服务端不一致则下发 `CMD_UPDATE_PADDING`(6)，客户端握手与读循环均处理。测试：5 项单测（含上游 md5 常量比对）。
+
+### Fixed（2026-12-06 测试稳定性）
+
+- **DNS 缓存并发用例长期假失败**：`cache::tests::concurrent_inserts_and_lookups_are_consistent` 在 512 容量下并发写 1600 键，却断言「刚插入即可读」，LRU 淘汰下该断言本身不成立（2 核全量必现）。改为容量留 5x 余量、断言「无淘汰 → 插入必可读且命中值正确」，并新增 `concurrent_eviction_never_exceeds_capacity` 在真实压力下验证容量上界、不返回错值、确有淘汰。
+- **DoH3 e2e 在低核机器上超时假失败**：`doh3_runtime_e2e` 单次 `resolve` 预算 4s，2 核跑全量时 QUIC 握手被 CPU 抢占拖过预算（单跑 0.05s 通过）。预算放宽到 20s，仍可捕获真正挂死。
+
 ### Verified（2026-12-05 实机）
 
 - **透明代理 IPv6 双栈修复（下挂设备部分网站/App 内嵌网页打不开的根因）**：实机 LAN 开启 `ra/dhcpv6 hybrid` 下发全局 IPv6，下挂 Android 设备（REDMI-K80）拿到 `2409:8d5a::/64` 地址；DNS 引擎按 `prefer_ipv4` 仍返回 AAAA（如 google→`2404:6800::200e`），设备 WebView 优先走 IPv6。但 `TransparentInbound` 的 `listen_addr("0.0.0.0")` 只绑定 IPv4 socket，nft 的 IPv6 规则 `meta nfproto ipv6 tcp redirect to :7893` / `tproxy ip6 to [::1]:7894` 把 AAAA 流量导到**无监听**的 IPv6 端口，连接静默超时。修复：`start()` 在 IPv4 通配监听时派生 `[::]` 同端口 V6ONLY sibling（TCP+UDP，失败非致命不回归 IPv4）；`set_transparent` / `enable_orig_dst` 按地址族选 `SOL_IP|IP_TRANSPARENT(19)` / `SOL_IPV6|IPV6_TRANSPARENT(75)` 与 `IP_RECVORIGDSTADDR(20)` / `IPV6_RECVORIGDSTADDR(74)`（原误用硬编码 `50` 会让 IPv6 TPROXY 透明选项设置失败，改用 libc 具名常量）；`tcp_original_dst` 按地址族调用 `original_dst()` / `original_dst_ipv6()` 恢复 IPv6 重定向目标。新增 `companion_ipv6_addr` 单测（仅 IPv4 通配派生、显式 IPv4/IPv6/loopback 不派生）。

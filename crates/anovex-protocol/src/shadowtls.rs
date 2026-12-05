@@ -45,7 +45,6 @@ const SESSION_ID_SIZE: usize = 32;
 const HMAC_SIZE: usize = 4;
 // Handshake body offsets relative to the TLS record start (5-byte header included).
 const SESSION_ID_START: usize = TLS_HEADER + 1 + 3 + 2 + TLS_RANDOM_SIZE + 1;
-#[cfg(test)]
 const SESSION_ID_LEN_INDEX: usize = TLS_HEADER + 1 + 3 + 2 + TLS_RANDOM_SIZE;
 
 /// Errors from the ShadowTLS layer.
@@ -309,6 +308,15 @@ impl HmacChain {
         self.inner.update(&full[..HMAC_SIZE]);
         ok
     }
+
+    /// Verifies a tag without advancing the chain. Used for the "is this the decoy's traffic?"
+    /// probe, where a mismatch must leave the chain usable for the real tunnel records.
+    fn verify_no_update(&mut self, payload: &[u8], expected: &[u8]) -> bool {
+        let mut probe = self.inner.clone();
+        probe.update(payload);
+        let full = probe.finalize().into_bytes();
+        expected == &full[..HMAC_SIZE]
+    }
 }
 
 /// Configuration for a ShadowTLS v3 client.
@@ -341,8 +349,9 @@ impl Default for ShadowTlsConfig {
 pub struct ShadowTlsStream<S> {
     inner: S,
     read_chain: HmacChain,   // "S": verifies server->client tunnel data
-    ignore_chain: HmacChain, // no suffix: decoy handshake frames to be discarded
-    write_chain: HmacChain,  // "C": tags client->server tunnel data
+    ignore_chain: HmacChain, // no suffix: decoy app-data, authenticated but not tunnel payload
+    ignore_armed: bool,
+    write_chain: HmacChain, // "C": tags client->server tunnel data
     kdf: [u8; 32],
     // Read state machine (TLS record framing + decryption).
     read_header: [u8; TLS_HEADER],
@@ -404,6 +413,7 @@ impl<S> ShadowTlsStream<S> {
             inner: stream,
             read_chain: HmacChain::new(&config.password, &server_random, Some(b'S')),
             ignore_chain: HmacChain::new(&config.password, &server_random, None),
+            ignore_armed: true,
             write_chain: HmacChain::new(&config.password, &server_random, Some(b'C')),
             kdf: kdf(&config.password, &server_random),
             read_header: [0u8; TLS_HEADER],
@@ -444,13 +454,21 @@ impl<S> ShadowTlsStream<S> {
         Ok(Some(plain))
     }
 
-    fn ignore_chain_matches(&mut self, _tag: &[u8], _payload: &[u8]) -> bool {
-        // The decoy ignore chain is only relevant when the peer forwards encrypted handshake
-        // records. For a ShadowTLS-to-ShadowTLS tunnel the server does not emit those, so we keep
-        // this conservative: never consume app-data as decoy unless explicitly marked. This
-        // avoids mis-classifying tunnel data. Real decoy handshake frames are non-app-data and
-        // already dropped in unwrap_record.
-        let _ = &self.ignore_chain;
+    /// Detects app-data that belongs to the decoy TLS session rather than to the tunnel.
+    ///
+    /// The server re-tags decoy app-data with `HMAC-SHA1(password || server_random)` (no suffix)
+    /// and XORs it; when the decoy answers the client's forged ClientHello with its own encrypted
+    /// handshake records, those frames arrive before the first tunnel record. They are authentic
+    /// but must never be delivered as tunnel payload. The first record that does not match
+    /// disarms the chain, so a later tunnel record can never be swallowed.
+    fn ignore_chain_matches(&mut self, tag: &[u8], payload: &[u8]) -> bool {
+        if !self.ignore_armed {
+            return false;
+        }
+        if self.ignore_chain.verify_no_update(payload, tag) {
+            return true;
+        }
+        self.ignore_armed = false;
         false
     }
 
@@ -622,6 +640,553 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
 }
 
 // ---------------------------------------------------------------------------
+// Server side (v3 inbound).
+//
+// Reference flow (`sagernet/sing-shadowtls` `service.go`, v3 branch):
+//   1. read the client's ClientHello; verify the session_id HMAC against every configured user
+//   2. no match  -> dial the decoy server, replay the ClientHello and relay bytes verbatim.
+//                   This is the camouflage path: a prober without the password sees a real TLS
+//                   session with a real site.
+//   3. match     -> dial the decoy, replay the ClientHello, forward its ServerHello back and
+//                   derive the KDF plus the three HMAC chains from `server_random`:
+//                     - no suffix: decoy app-data relayed to the client (the client's ignore
+//                       chain, which un-XORs it before handing bytes to its TLS stack)
+//                     - "S": server -> client tunnel payload
+//                     - "C": client -> server tunnel payload
+//   4. relay decoy records to the client until the client's first record verifies against the
+//      "C" chain; that record starts the authenticated tunnel.
+// ---------------------------------------------------------------------------
+
+/// Decoy SNI policy for v3. `Off` always uses `handshake.server`; `Authed`/`All` dial the SNI
+/// hostname on port 443 when no `handshake_for_server_name` entry matches (`All` also applies to
+/// unauthenticated clients).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WildcardSni {
+    Off,
+    Authed,
+    All,
+}
+
+/// Server-side configuration for the ShadowTLS v3 inbound.
+#[derive(Debug, Clone)]
+pub struct ShadowTlsServerConfig {
+    /// Accepted `(name, password)` pairs; v3 authenticates per user through the session_id HMAC.
+    pub users: Vec<(String, String)>,
+    /// Default decoy server replayed to every client that passes (or fails) authentication.
+    pub handshake_server: SocksAddr,
+    /// Per-SNI decoy overrides, matched against the ClientHello server_name extension.
+    pub handshake_for_server_name: Vec<(String, SocksAddr)>,
+    /// Treat a decoy that negotiates TLS 1.2 as unauthenticated and relay it verbatim.
+    pub strict_mode: bool,
+    pub wildcard_sni: WildcardSni,
+    pub handshake_timeout: Duration,
+}
+
+impl ShadowTlsServerConfig {
+    fn handshake_target(&self, sni: Option<&str>, authenticated: bool) -> SocksAddr {
+        if let Some(sni) = sni {
+            if let Some((_, server)) = self
+                .handshake_for_server_name
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(sni))
+            {
+                return server.clone();
+            }
+            let wildcard_applies = match self.wildcard_sni {
+                WildcardSni::Off => false,
+                WildcardSni::Authed => authenticated,
+                WildcardSni::All => true,
+            };
+            if wildcard_applies {
+                return SocksAddr::new_domain(sni, 443);
+            }
+        }
+        self.handshake_server.clone()
+    }
+}
+
+/// Extracts the SNI host_name from a ClientHello record without a TLS stack.
+fn extract_server_name(frame: &[u8]) -> Option<String> {
+    if frame.len() < TLS_HEADER + 4 || frame[0] != RECORD_HANDSHAKE {
+        return None;
+    }
+    if frame[TLS_HEADER] != HANDSHAKE_CLIENT_HELLO {
+        return None;
+    }
+    let mut cursor = TLS_HEADER + 4;
+    cursor += 2 + TLS_RANDOM_SIZE; // legacy_version + random
+    if cursor >= frame.len() {
+        return None;
+    }
+    let sid_len = frame[cursor] as usize;
+    cursor += 1 + sid_len;
+    if cursor + 2 > frame.len() {
+        return None;
+    }
+    let cipher_len = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]) as usize;
+    cursor += 2 + cipher_len;
+    if cursor >= frame.len() {
+        return None;
+    }
+    let comp_len = frame[cursor] as usize;
+    cursor += 1 + comp_len;
+    if cursor + 2 > frame.len() {
+        return None;
+    }
+    let ext_total = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]) as usize;
+    cursor += 2;
+    let ext_end = (cursor + ext_total).min(frame.len());
+    while cursor + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]);
+        let ext_len = u16::from_be_bytes([frame[cursor + 2], frame[cursor + 3]]) as usize;
+        cursor += 4;
+        if cursor + ext_len > ext_end {
+            return None;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            let list_len = u16::from_be_bytes([frame[cursor], frame[cursor + 1]]) as usize;
+            if list_len + 2 > ext_len {
+                return None;
+            }
+            let mut name_cursor = cursor + 2;
+            let list_end = cursor + 2 + list_len;
+            while name_cursor + 3 <= list_end {
+                let name_type = frame[name_cursor];
+                let name_len =
+                    u16::from_be_bytes([frame[name_cursor + 1], frame[name_cursor + 2]]) as usize;
+                name_cursor += 3;
+                if name_cursor + name_len > list_end {
+                    return None;
+                }
+                if name_type == 0 {
+                    return std::str::from_utf8(&frame[name_cursor..name_cursor + name_len])
+                        .ok()
+                        .map(str::to_string);
+                }
+                name_cursor += name_len;
+            }
+            return None;
+        }
+        cursor += ext_len;
+    }
+    None
+}
+
+/// Verifies the ClientHello session_id HMAC against every user and returns the matching index.
+fn verify_client_hello(frame: &[u8], users: &[(String, String)]) -> Option<usize> {
+    const MIN_LEN: usize = TLS_HEADER + 1 + 3 + 2 + TLS_RANDOM_SIZE + 1 + SESSION_ID_SIZE;
+    if frame.len() < MIN_LEN {
+        return None;
+    }
+    if frame[0] != RECORD_HANDSHAKE || frame[TLS_HEADER] != HANDSHAKE_CLIENT_HELLO {
+        return None;
+    }
+    if frame[SESSION_ID_LEN_INDEX] as usize != SESSION_ID_SIZE {
+        return None;
+    }
+    let hmac_index = SESSION_ID_START + SESSION_ID_SIZE - HMAC_SIZE;
+    if frame.len() < hmac_index + HMAC_SIZE {
+        return None;
+    }
+    let tag = &frame[hmac_index..hmac_index + HMAC_SIZE];
+    for (index, (_, password)) in users.iter().enumerate() {
+        let mut mac = hmac_sha1(password.as_bytes());
+        // The HMAC covers the handshake body with the four tag bytes zeroed out.
+        mac.update(&frame[TLS_HEADER..hmac_index]);
+        mac.update(&[0u8; HMAC_SIZE]);
+        mac.update(&frame[hmac_index + HMAC_SIZE..]);
+        // `Mac::verify_slice` demands a full-length tag, so compare the truncated prefix
+        // explicitly in constant time (the wire format is 4 bytes by design).
+        let full = mac.finalize().into_bytes();
+        if bool::from(subtle::ConstantTimeEq::ct_eq(&full[..HMAC_SIZE], tag)) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Incremental TLS-record decoder that survives `select!` cancellation: bytes always land in the
+/// owned buffer, so a cancelled `next_frame()` loses nothing and a partial record is preserved.
+struct FrameDecoder<R> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+impl<R> FrameDecoder<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+        }
+    }
+
+    fn into_parts(self) -> (R, Vec<u8>) {
+        (self.reader, self.buf)
+    }
+
+    fn take_frame(&mut self) -> Option<Vec<u8>> {
+        if self.buf.len() < TLS_HEADER {
+            return None;
+        }
+        let len = u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
+        if self.buf.len() < TLS_HEADER + len {
+            return None;
+        }
+        let frame = self.buf[..TLS_HEADER + len].to_vec();
+        self.buf.drain(..TLS_HEADER + len);
+        Some(frame)
+    }
+}
+
+impl<R: AsyncRead + Unpin> FrameDecoder<R> {
+    async fn next_frame(&mut self) -> Result<Option<Vec<u8>>, ShadowTlsError> {
+        loop {
+            if let Some(frame) = self.take_frame() {
+                return Ok(Some(frame));
+            }
+            if self.buf.len() > TLS_HEADER + TLS_MAX_PLAINTEXT + 4096 {
+                return Err(ShadowTlsError::InvalidRecord(
+                    "shadow-tls record exceeds the maximum TLS record size".into(),
+                ));
+            }
+            let mut tmp = [0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut self.reader, &mut tmp).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+}
+
+/// Outcome of accepting one inbound ShadowTLS connection.
+pub enum ShadowTlsAccepted<R, W> {
+    /// An authenticated v3 tunnel. The inner proxy protocol runs over this stream. Boxed so the
+    /// enum stays small next to the data-less `Relayed` variant.
+    Tunnel(Box<ShadowTlsServerStream<R, W>>),
+    /// The client did not authenticate (or the decoy produced no usable ServerHello): the
+    /// connection was relayed transparently to the decoy and is already finished.
+    Relayed,
+}
+
+/// Server-side authenticated tunnel. Reads verify the client's "C" HMAC chain and drop decoy
+/// app-data recognised by the ignore chain; writes are XOR-obfuscated and tagged with the "S"
+/// chain, framed as TLS application-data records.
+pub struct ShadowTlsServerStream<R, W> {
+    reader: R,
+    writer: W,
+    carry: Vec<u8>,
+    carry_off: usize,
+    inbuf: Vec<u8>,
+    kdf: [u8; 32],
+    read_chain: HmacChain,
+    ignore_chain: HmacChain,
+    ignore_armed: bool,
+    write_chain: HmacChain,
+    write_queue: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl<R, W> ShadowTlsServerStream<R, W> {
+    fn queue_records(&mut self, payload: &[u8]) {
+        for chunk in payload.chunks(TLS_MAX_PLAINTEXT) {
+            let mut obscured = chunk.to_vec();
+            xor_slice(&mut obscured, &self.kdf);
+            let tag = self.write_chain.tag(&obscured);
+            let mut frame = Vec::with_capacity(TLS_HMAC_HEADER + obscured.len());
+            frame.extend_from_slice(&[RECORD_APP_DATA, 0x03, 0x03]);
+            frame.extend_from_slice(&((HMAC_SIZE + obscured.len()) as u16).to_be_bytes());
+            frame.extend_from_slice(&tag);
+            frame.extend_from_slice(&obscured);
+            self.write_queue.push_back(frame);
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for ShadowTlsServerStream<R, W> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.carry_off < this.carry.len() {
+            let remaining = &this.carry[this.carry_off..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.carry_off += n;
+            return Poll::Ready(Ok(()));
+        }
+        this.carry.clear();
+        this.carry_off = 0;
+
+        loop {
+            if this.inbuf.len() >= TLS_HMAC_HEADER {
+                let len = u16::from_be_bytes([this.inbuf[3], this.inbuf[4]]) as usize;
+                if len > TLS_MAX_PLAINTEXT + HMAC_SIZE + 64 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "shadow-tls record too large",
+                    )));
+                }
+                if this.inbuf.len() >= TLS_HEADER + len {
+                    let frame: Vec<u8> = this.inbuf.drain(..TLS_HEADER + len).collect();
+                    if frame[0] != RECORD_APP_DATA {
+                        continue; // decoy handshake / alert records carry no tunnel data
+                    }
+                    let tag = &frame[TLS_HEADER..TLS_HEADER + HMAC_SIZE];
+                    let payload = &frame[TLS_HMAC_HEADER..];
+                    if this.ignore_armed {
+                        if this.ignore_chain.verify_no_update(payload, tag) {
+                            // Authenticated decoy app-data that was already relayed to the client
+                            // during the handshake: drop it instead of feeding it to the tunnel.
+                            continue;
+                        }
+                        this.ignore_armed = false;
+                    }
+                    if !this.read_chain.verify(payload, tag) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "shadow-tls application data verification failed",
+                        )));
+                    }
+                    let mut plain = payload.to_vec();
+                    xor_slice(&mut plain, &this.kdf);
+                    if plain.is_empty() {
+                        continue;
+                    }
+                    this.carry = plain;
+                    this.carry_off = 0;
+                    let n = this.carry.len().min(buf.remaining());
+                    buf.put_slice(&this.carry[..n]);
+                    this.carry_off = n;
+                    return Poll::Ready(Ok(()));
+                }
+            }
+            let mut tmp = [0u8; 8192];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.reader).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rb.filled().len();
+                    if filled == 0 {
+                        return Poll::Ready(Ok(())); // EOF
+                    }
+                    this.inbuf.extend_from_slice(rb.filled());
+                }
+            }
+        }
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsServerStream<R, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.get_mut().queue_records(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while let Some(record) = this.write_queue.pop_front() {
+            match Pin::new(&mut this.writer).poll_write(cx, &record) {
+                Poll::Pending => {
+                    this.write_queue.push_front(record);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) if n < record.len() => {
+                    this.write_queue.push_front(record[n..].to_vec());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        Pin::new(&mut this.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while let Some(record) = this.write_queue.pop_front() {
+            match Pin::new(&mut this.writer).poll_write(cx, &record) {
+                Poll::Pending => {
+                    this.write_queue.push_front(record);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) if n < record.len() => {
+                    this.write_queue.push_front(record[n..].to_vec());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        Pin::new(&mut this.writer).poll_shutdown(cx)
+    }
+}
+
+/// Accepts one inbound connection: authenticates v3 clients, hijacks the tunnel, and relays
+/// everyone else transparently to the decoy server.
+///
+/// The returned stream type is the client half of one connection, so callers only handle the
+/// authenticated case; unauthenticated connections are fully serviced before returning `Relayed`.
+pub async fn accept_v3<S>(
+    mut stream: S,
+    config: &ShadowTlsServerConfig,
+    dialer: &dyn Dialer,
+) -> Result<ShadowTlsAccepted<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>>, ShadowTlsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let hello = match tokio::time::timeout(config.handshake_timeout, read_frame(&mut stream)).await
+    {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            return Err(ShadowTlsError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "shadow-tls: timed out waiting for the ClientHello",
+            )))
+        }
+    };
+    let sni = extract_server_name(&hello);
+    let authenticated_user = verify_client_hello(&hello, &config.users);
+
+    let Some(user_index) = authenticated_user else {
+        tracing::debug!(
+            sni = sni.as_deref().unwrap_or("-"),
+            "shadow-tls: client hello not authenticated, relaying to the decoy"
+        );
+        let target = config.handshake_target(sni.as_deref(), false);
+        let mut decoy = dialer.dial_tcp(&target).await.map_err(ShadowTlsError::Io)?;
+        tokio::io::AsyncWriteExt::write_all(&mut decoy, &hello).await?;
+        tokio::io::copy_bidirectional(&mut stream, &mut decoy).await?;
+        return Ok(ShadowTlsAccepted::Relayed);
+    };
+
+    let password = config.users[user_index].1.clone();
+    let target = config.handshake_target(sni.as_deref(), true);
+    let mut decoy = dialer.dial_tcp(&target).await.map_err(ShadowTlsError::Io)?;
+    tokio::io::AsyncWriteExt::write_all(&mut decoy, &hello).await?;
+
+    let server_hello =
+        match tokio::time::timeout(config.handshake_timeout, read_frame(&mut decoy)).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "shadow-tls: decoy closed before the ServerHello");
+                return Err(err);
+            }
+            Err(_) => {
+                return Err(ShadowTlsError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "shadow-tls: decoy ServerHello timed out",
+                )))
+            }
+        };
+    let (server_random, is_tls13) = parse_server_hello(&server_hello)?;
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &server_hello).await?;
+
+    if config.strict_mode && !is_tls13 {
+        tracing::warn!("shadow-tls: decoy negotiated TLS 1.2 in strict mode, relaying verbatim");
+        tokio::io::copy_bidirectional(&mut stream, &mut decoy).await?;
+        return Ok(ShadowTlsAccepted::Relayed);
+    }
+
+    let key = kdf(&password, &server_random);
+    // Decoy app-data re-tagging chain: no suffix, mirrors the client's ignore chain.
+    let mut decoy_chain = HmacChain::new(&password, &server_random, None);
+    // Tunnel chains. `verify_chain` must be carried into the tunnel so the chain state after the
+    // first authenticated record matches what the peer expects for the second one.
+    let mut verify_chain = HmacChain::new(&password, &server_random, Some(b'C'));
+    let mut write_chain = HmacChain::new(&password, &server_random, Some(b'S'));
+    let _ = &mut write_chain;
+
+    let (client_reader, mut client_writer) = tokio::io::split(stream);
+    let (decoy_reader, mut decoy_writer) = tokio::io::split(decoy);
+    let mut client_frames = FrameDecoder::new(client_reader);
+    let mut decoy_frames = FrameDecoder::new(decoy_reader);
+    let mut decoy_open = true;
+
+    let (first_payload, client_reader, inbuf) = loop {
+        tokio::select! {
+            frame = client_frames.next_frame() => {
+                let Some(frame) = frame? else {
+                    return Err(ShadowTlsError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "shadow-tls: client closed before the tunnel was established",
+                    )));
+                };
+                if frame.len() >= TLS_HMAC_HEADER && frame[0] == RECORD_APP_DATA {
+                    let tag = &frame[TLS_HEADER..TLS_HEADER + HMAC_SIZE];
+                    let payload = &frame[TLS_HMAC_HEADER..];
+                    if verify_chain.verify_no_update(payload, tag) {
+                        // Advance the chain exactly as the peer does, then hand off.
+                        verify_chain.verify(payload, tag);
+                        let mut plain = payload.to_vec();
+                        xor_slice(&mut plain, &key);
+                        let (reader, inbuf) = client_frames.into_parts();
+                        break (plain, reader, inbuf);
+                    }
+                }
+                // Pre-tunnel traffic (a stock TLS client's Finished): pass it to the decoy.
+                tokio::io::AsyncWriteExt::write_all(&mut decoy_writer, &frame).await?;
+            }
+            frame = decoy_frames.next_frame(), if decoy_open => {
+                match frame? {
+                    Some(frame) => {
+                        if frame.len() >= TLS_HMAC_HEADER && frame[0] == RECORD_APP_DATA {
+                            // Re-tag decoy app-data with the ignore chain and XOR it, so the
+                            // client can strip the obfuscation before feeding its TLS stack.
+                            let mut obscured = frame[TLS_HMAC_HEADER..].to_vec();
+                            xor_slice(&mut obscured, &key);
+                            let tag = decoy_chain.tag(&obscured);
+                            let mut out = Vec::with_capacity(TLS_HMAC_HEADER + obscured.len());
+                            out.extend_from_slice(&[RECORD_APP_DATA, 0x03, 0x03]);
+                            out.extend_from_slice(
+                                &((HMAC_SIZE + obscured.len()) as u16).to_be_bytes(),
+                            );
+                            out.extend_from_slice(&tag);
+                            out.extend_from_slice(&obscured);
+                            tokio::io::AsyncWriteExt::write_all(&mut client_writer, &out).await?;
+                        } else {
+                            tokio::io::AsyncWriteExt::write_all(&mut client_writer, &frame).await?;
+                        }
+                    }
+                    None => {
+                        // The decoy closed (bogus key_share, idle timeout, ...). The tunnel does
+                        // not depend on it any more, so keep waiting for the client's first
+                        // authenticated record instead of failing the connection.
+                        decoy_open = false;
+                    }
+                }
+            }
+        }
+    };
+    drop(decoy_writer);
+
+    tracing::debug!("shadow-tls: client authenticated, tunnel established");
+    Ok(ShadowTlsAccepted::Tunnel(Box::new(ShadowTlsServerStream {
+        reader: client_reader,
+        writer: client_writer,
+        carry: first_payload,
+        carry_off: 0,
+        inbuf,
+        kdf: key,
+        read_chain: verify_chain,
+        ignore_chain: HmacChain::new(&password, &server_random, None),
+        ignore_armed: true,
+        write_chain,
+        write_queue: std::collections::VecDeque::new(),
+    })))
+}
+
+// ---------------------------------------------------------------------------
 // Outbound: dials the decoy server and exposes the authenticated tunnel as a
 // transport stream. The inner proxy protocol (Shadowsocks, SOCKS, ...) that
 // actually relays application traffic is layered on top via `detour`.
@@ -775,6 +1340,16 @@ mod tests {
             cursor += 4 + ext_len;
         }
         assert!(saw_key_share && saw_alpn);
+    }
+
+    #[test]
+    fn server_verifies_client_hello_auth() {
+        let hello = build_client_hello("pw", "example.com").unwrap();
+        let users = vec![("u".to_string(), "pw".to_string())];
+        assert_eq!(verify_client_hello(&hello, &users), Some(0));
+        let wrong = vec![("u".to_string(), "nope".to_string())];
+        assert_eq!(verify_client_hello(&hello, &wrong), None);
+        assert_eq!(extract_server_name(&hello).as_deref(), Some("example.com"));
     }
 
     #[test]

@@ -59,7 +59,7 @@
 
 | 协议 / 传输 | 入站（Inbound） | 出站（Outbound） | 备注 |
 |---|:---:|:---:|---|
-| **SOCKS5** | ✅ | ✅ | 入站 TCP + UDP Associate；出站仅 TCP（UDP ASSOCIATE 未实现） |
+| **SOCKS5** | ✅ | ✅ | 入站 TCP + UDP Associate；出站 TCP + **UDP ASSOCIATE**（`connect_udp_session`，复用控制连接、`BND.ADDR=0` 回落 peer IP） |
 | **HTTP / Mixed** | ✅ | ✅ | HTTP CONNECT / absolute-form；Mixed 首字节分流 |
 | **Direct / Block** | ✅（direct） | ✅ | 固定目标转发 / 规则拒绝 |
 | **Shadowsocks** | ✅ | ✅ | 经典 AEAD（`aes-128/256-gcm`、`chacha20-ietf-poly1305`）+ **SS-2022**（`2022-blake3-*`）+ **SIP003**（`v2ray-plugin` / `obfs-local`），TCP + UDP |
@@ -67,10 +67,10 @@
 | **VLESS** | ✅ | ✅ | TLS + UUID，支持 **`xtls-rprx-vision`**、**XUDP（`CMD_MUX`）**、**`tls.reality`（Xray 兼容实现，未实机互通验证）+ `tls.utls`** 与多传输层 |
 | **VMess** | ✅ | ✅ | AEAD（`aes-128-gcm` / `chacha20-poly1305` / `none` / `zero`，`alter_id=0`），TCP + UDP；请求头/KDF/分块长度对齐 V2Fly 规范，并与 sing-vmess 官方服务端对拍 |
 | **Naive** | ✅ | ✅ | HTTP/2 CONNECT over TLS + Basic 鉴权 |
-| **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证；入站单会话多流，出站每连接单流（未复用会话） |
+| **AnyTLS** | ✅ | ✅ | TLS + SHA-256 认证 + **完整 padding scheme**（默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING`）；入站单会话多流，出站每连接单流（未复用会话） |
 | **Hysteria2** | ✅ | ✅ | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` + UDP datagram + **端口跳跃（`server_ports` / `hop_interval`）** |
 | **TUIC v5** | ✅ | ✅ | QUIC + TLS exporter 认证 + TCP + native/UoT/`udp_over_stream` + **`zero_rtt_handshake`（0-RTT）** |
-| **ShadowTLS v3** | ⏳ | ✅ | 出站支持 v3 握手与记录层，可经 `detour` 作 VLESS/Trojan 内层传输；decoy `hmacIgnore` 未实现；入站为 `PLANNED` |
+| **ShadowTLS v3** | ✅ | ✅ | v3 握手与记录层双向可用；出站可经 `detour` 作 VLESS/Trojan 内层传输；**decoy `hmacIgnore` 已实现**；入站支持 `wildcard_sni`（off/authed/all）、`handshake` 与 loopback `detour` 桥 |
 | **SSH** | ⏳ | ✅ | 出站支持 `direct-tcpip`（密码/私钥/host key 固定）；入站为 `PLANNED` |
 | **WireGuard** | — | ✅ | 标准 BLAKE2s/MAC1/cookie 握手 + ChaCha20-Poly1305；**数据面应用字节流隧道，不封装 IP，不能与 wg-quick/Cloudflare 边缘互通** |
 | **Cloudflare WARP** | — | ✅ | 设备注册/密钥轮换 + 端点候选 + 复用上述 WireGuard 数据面；WebUI 可生成配置 |
@@ -188,10 +188,11 @@ anovex takeover --simulate
 ## 已知边界
 
 - **跨平台范围**：工作区支持在 **Linux 与 Windows** 上完整编译与测试（CI 包含 `windows-portability` 任务）；Linux 专属能力（真内核 TUN、`redirect` / `tproxy` netfilter、`/etc/resolv.conf` 接管、`/proc` 进程匹配、ICMP ping socket）在非 Linux 平台会显式返回 `Unsupported`，不静默降级。
-- **尚未实现的入站**：`shadowtls` 与 `ssh` 入站在矩阵中标记为 `PLANNED`。
+- **尚未实现的入站**：`ssh` 入站标记为 `PLANNED`（上游 sing-box 亦无 ssh 入站，属自研项）。
 - **透明代理入站**：`redirect` / `tproxy` 已实现（TCP 走 `SO_ORIGINAL_DST` / TPROXY 本地地址恢复目标，UDP 走 `IP_RECVORIGDSTADDR`），但**内核转发规则需另行安装**（`anovex_platform::transparent::plan_rules` 生成 iptables/nft 命令）；TPROXY 需要内核 `xt_TPROXY` 模块，部分 nftables 环境下 REDIRECT UDP 无法恢复原始目标。非 Linux 平台显式返回 `Unsupported`。
 - **REALITY 兼容性**：`vless.tls.reality` 认证 tag 采用自定义 HMAC 扩展（仅 SHA-256 套件），与 Xray 原生 AES-GCM 封口不完全互通，且尚无真实 Xray 服务端 e2e；独立 `type = "reality"` 出站校验期拒绝。
-- **出站 UDP 缺口**：SOCKS5 出站 UDP ASSOCIATE 未实现（仅入站可用）；HTTP/Naive/AnyTLS/ShadowTLS/SSH 出站无 UDP。
+- **出站 UDP 缺口**：SOCKS5 出站 UDP ASSOCIATE 已实现；HTTP/Naive/AnyTLS/ShadowTLS/SSH 出站无 UDP（与上游一致）。
+- **AnyTLS 会话复用**：客户端仍未实现多 stream 共享 TLS 会话与空闲会话池，每目标连接一条流（TD-029）。
 - **出站 detour**：本地 TCP bridge，支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP；UDP 仅 VLESS/Trojan/VMess；单跳，组/QUIC/UDP-原生协议校验期拒绝。
 - **Geo 分流数据库由内核托管**：`[route.geoip]` / `[route.geosite]` 可只写 `path`（相对路径按配置文件目录解析），内核在文件缺失时自动下载：先尝试 `download_url` / `download_urls`（可配置稳定加速源），再按内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 顺序回退；响应经 protobuf 解析校验后原子替换，失败逐源告警但不阻断启动。默认每 24h 刷新磁盘文件（`update_interval` 可改，配置重载后生效）；下载走直连，不经系统代理或 `download_detour`。仍缺库时规则不命中并落入 `final`，启动告警 `geo rules are configured but no GeoIP/GeoSite database is loaded`。
 - **Fake-IP 已退役**：引擎只返回真实 IP；导入配置中的 legacy `fakeip` 服务器/规则会被跳过并告警，不再参与分流。

@@ -120,11 +120,11 @@ sequenceDiagram
 | 基础 | direct / block / socks / http |
 | 加密协议 | shadowsocks / vmess / vless / trojan / naive / anytls |
 | QUIC 系 | hysteria2 / tuic v5（native datagram + UoT 单向流） |
-| TLS 混淆 | shadowtls v3（出站，decoy `hmacIgnore` 未实现） / `vless.tls.reality` + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证，未与 Xray 实机互通验证） |
+| TLS 混淆 | shadowtls v3（入站 + 出站，含 decoy `hmacIgnore` 忽略链、`wildcard_sni`、loopback `detour` 桥） / `vless.tls.reality` + uTLS（Chrome/Firefox/Safari 三指纹 ClientHello + 握手认证，未与 Xray 实机互通验证） |
 | 隧道 | ssh（direct-tcpip） / tor（SocksPort + .onion 透传） / wireguard（标准 Noise_IKpsk2 + BLAKE2s/MAC1 握手，但数据面是应用字节流隧道而非 IP 封装） / warp（Cloudflare 设备注册 + 复用未封装 IP 的 wireguard 数据面） |
 | 传输 | tcp / ws / httpupgrade / http / grpc / http2 CONNECT / quic（v2rayquic） |
 | TUN 数据面 | tun2socks userspace 栈（LinuxTunDevice + MemoryTunDevice），IPv4/IPv6 TCP 终止 + UDP session 桥接 |
-| UDP | UoT（VLESS/Trojan/VMess）、SS UDP、native datagram（Hysteria2/TUIC）；SOCKS5 出站 UDP ASSOCIATE、HTTP、Naive/AnyTLS/ShadowTLS/SSH/tor/wireguard 显式不支持 |
+| UDP | UoT（VLESS/Trojan/VMess）、SS UDP、SOCKS5 出站 UDP ASSOCIATE、native datagram（Hysteria2/TUIC）；HTTP/Naive/AnyTLS/ShadowTLS/SSH/tor/wireguard 显式不支持 |
 | 出站 detour | 本地 TCP bridge（`anovex-runtime/detour.rs`）：Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP；UDP 仅 VLESS/Trojan/VMess；单跳，组/QUIC/UDP-原生协议拒绝 |
 
 ### 4.0 出站 `detour` 的本地 TCP bridge

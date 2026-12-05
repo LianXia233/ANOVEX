@@ -14,12 +14,13 @@
 | 入站 | hysteria | — | — | NOT_SUPPORTED（hysteria v1 已被上游移除） |
 | 入站 | naive | 是 | HTTP/2 CONNECT over TLS + Basic auth | IMPLEMENTED / TESTED |
 | 入站 | anytls | 是 | TLS + SHA-256 口令 + 多路复用流会话 | IMPLEMENTED / TESTED |
-| 入站 | shadowtls / ssh | 否 | 无 | PLANNED（shadowtls v3 / ssh 仅出站已实现） |
+| 入站 | shadowtls v3 | 是 | TLS1.3 服务端（手写 ClientHello 解析 + SNI 提取）：session_id 尾 4B HMAC-SHA1 认证；未认证流量按 decoy 透传到 `handshake`/`detour`（`hmacIgnore` 链重打标签 + XOR 还原）；认证后记录层 HMAC 链（`S`/`C`）+ XOR；`wildcard_sni` off/authed/all | IMPLEMENTED / TESTED（7 单测 + 全链路 relay e2e + 错密码拒绝 + 配置校验拒绝） |
+| 入站 | ssh | 否 | 无 | PLANNED（ssh 仅出站实现；上游 sing-box 亦无 ssh 入站，属自研项） |
 | 入站 | direct | 是 | 固定目标转发 | IMPLEMENTED |
 | 入站 | tun | 是（配置） | tun2socks userspace 栈：IPv4/IPv6 TCP 终止 + UDP OutboundUdp session；LinuxTunDevice/MemoryTunDevice；非阻塞读、逐帧写、按 MTU 推导 TCP MSS 与 UDP 载荷上限（默认 1500 → IPv4 MSS 1460 / IPv6 1440）、进程内 rtnetlink `fwmark` 策略路由（`auto_route` 默认开启） | IMPLEMENTED / TESTED（MemoryTunDevice IPv4/IPv6 TCP 握手 + UDP 往返 e2e；aarch64 实机 IPv4 真内核 TCP/UDP；IPv6 平台地址/路由已有代码与单测，未实机复测；真内核 TUN 需 CAP_NET_ADMIN，非 Linux 显式 Unsupported） |
 | 入站 | redirect / tproxy | 是（配置） | 透明代理监听：REDIRECT 用 SO_ORIGINAL_DST 恢复 TCP 目标，TPROXY 用 IP_TRANSPARENT + IP_RECVORIGDSTADDR；转发到 router 后与所有出站一致 | IMPLEMENTED / TESTED（redirect TCP 真 iptables REDIRECT 端到端验证；tproxy IP_TRANSPARENT 绑定验证；netfilter 规则由 `anovex_platform::transparent::plan_rules` 生成且单测覆盖。边界：TPROXY 需内核 xt_TPROXY 模块，REDIRECT UDP 在部分内核/nftables 组合下目标恢复不可用） |
 | 出站 | direct / block | 是 | TCP/UDP、拒绝 | IMPLEMENTED / TESTED |
-| 出站 | socks / http | 是 | SOCKS5 / HTTP CONNECT 客户端（TCP）；SOCKS 出站 UDP ASSOCIATE 未实现，HTTP 出站无 UDP | IMPLEMENTED / TESTED（TCP 链路；UDP 显式 `NotSupported`） |
+| 出站 | socks / http | 是 | SOCKS5 / HTTP CONNECT 客户端（TCP）+ **SOCKS5 UDP ASSOCIATE**（`connect_udp_session()`，独立 UDP socket + 复用控制连接，FRAG≠0/畸形包丢弃）；HTTP 出站无 UDP | IMPLEMENTED / TESTED（TCP 链路；UDP 编解码单测 + 双 runtime e2e，含关联内多目标与不可达目标不摧毁关联） |
 | 出站 | shadowsocks | 是 | 经典 AEAD + **Shadowsocks-2022**（`2022-blake3-*`）TCP/UDP + **SIP003**（`v2ray-plugin` / `obfs-local`） | IMPLEMENTED / TESTED |
 | 出站 | trojan | 是 | TLS + 口令头 + UoT + 多传输层 | IMPLEMENTED / TESTED |
 | 出站 | vless | 是 | TLS + UUID 头 + **`xtls-rprx-vision`** + **XUDP（`CMD_MUX`）** + **`tls.reality`（Xray 兼容实现，未实机互通）+ `tls.utls`** | IMPLEMENTED / TESTED |

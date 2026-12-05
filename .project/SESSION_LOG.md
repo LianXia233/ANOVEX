@@ -2,6 +2,16 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 协议细节对照 sing-box 复刻（SOCKS5 UDP / ShadowTLS v3 入站 / AnyTLS padding）
+
+- 基准：`sagernet/sing-box` 源码与官方中文文档（`sing-box.sagernet.org/zh/`）。逐项比对 ANOVEX 与上游的协议语义差异，挑出「已声明支持但语义不完整」的三处做补齐，并顺带修掉一个长期假失败测试。
+- `TD-011` SOCKS5 出站 UDP ASSOCIATE：`Socks5Outbound::connect` 的 greeting/auth 抽为 `handshake()`；新增 `encode_udp_datagram` / `decode_udp_datagram` / `read_socks_reply` 与 `Socks5UdpSession`（实现 `OutboundUdp`），经 `connect_udp_session()` 暴露。行为对齐上游：独立 UDP socket + 复用原控制连接；应答 `BND.ADDR` 为 0.0.0.0/:: 时用控制连接 peer IP（不再重解析域名）；FRAG≠0 与畸形包丢弃而不摧毁整个关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 项编解码单测 + 2 项双 runtime e2e（一个关联跑两个目标 / 不可达目标不摧毁关联）。
+- `PROTO-011` + `TD-014`/`TD-023` ShadowTLS v3 入站与 decoy `hmacIgnore`：`shadowtls.rs` 新增 `extract_server_name`（手写 SNI 解析）、`verify_client_hello`、取消安全的 `FrameDecoder`、`ShadowTlsServerStream<R,W>`、`accept_v3()`；新增 `inbound/shadowtls.rs` 把认证后的明文流交给 `detour` 指定入站（对应上游 detour 语义，经 loopback bridge）。三条 HMAC 链语义按上游 `sing-shadowtls` 源码对齐：无后缀链用于 decoy app-data 重打标签 + XOR（客户端侧即 ignore 链）、`S` 链服务端→客户端、`C` 链客户端→服务端。配置层新增 `ShadowTlsInboundOptions` / `ShadowTlsUser` / `ShadowTlsHandshakeOptions`、`wildcard_sni`（off/authed/all）、完整校验（仅 v3、users 非空且密码唯一、detour 不得为自身/tun/redirect/tproxy/嵌套 shadowtls、handshake 必填）。测试：7 单测 + 3 e2e（全链路 relay / 错密码必须失败 / 配置校验拒绝）。
+- `TD-029`（部分）AnyTLS padding scheme：删除旧占位 scheme，改为上游默认 `stop=8 / 0=30-30 / 1=100-400 / 2=400-500,c,500-1000×4 / 3=9-9,500-1000 / 4..7=500-1000`，md5 `75cff2ad89aadf5e257059ee571ebe11`；`PaddingScheme` 支持 `stop`（负数 → u32::MAX）与 `c`（check-mark 哨兵）；`writer_task` 每帧前推进计数并按需写 waste 帧（≤65535 分片），认证块 padding 用 packet-0 尺寸并填随机字节；settings 帧携带 `padding-md5`，服务端 MD5 不一致则下发 `CMD_UPDATE_PADDING`(6)，客户端握手/读循环均处理该指令。测试：5 项单测（含上游 md5 常量比对、check-mark、stop、非法文本、waste 帧写入）。
+- 修掉长期假失败测试 `cache::tests::concurrent_inserts_and_lookups_are_consistent`：原用例在 512 容量下并发写入 1600 键，却断言「刚插入即可读」，LRU 淘汰下该断言本身不成立（2 核跑全量时必现）。改为容量留 5x 余量、断言「无淘汰 → 插入必可读 + 命中值正确」，并新增 `concurrent_eviction_never_exceeds_capacity` 在真实压力下验证容量上界、不返回错值、确有淘汰。
+- 刻意未做（如实记录）：AnyTLS 客户端会话复用（多 stream 共享 TLS 会话 + 空闲会话池）、Naive padding、SSH 入站（上游亦无）、MATCH-004 接口/网络类型数据源、WireGuard IP 封装（TD-022）、ShadowTLS 与真实 sing-box 客户端（uTLS 真握手）互通实测。
+- 门禁：`cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿。
+
 ## 2026-12-06 outbound detour 落地（本地 TCP bridge）
 - 背景：`outbound.detour` 此前在校验期被整体拒绝，导致 ShadowTLS 只能单独使用、无法作为 VLESS/Trojan 的内层传输（TD-031）。
 - 实现：新增 `crates/anovex-runtime/src/detour.rs`，为每个带 detour 的出站绑定 `127.0.0.1:0` 监听；协议拨号器把 configured server 替换为该桥地址，桥用 detour 出站 `connect(target)` 后 `copy_bidirectional`。构建分三阶段：先建无 detour 的普通出站 → 再建 detour 出站（目标已存在）→ 最后建组；`Runtime::shutdown` 通过 `CancellationToken` 关闭桥。

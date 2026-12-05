@@ -8,13 +8,13 @@
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
 - TD-009 ~~代理链无环检测缺失~~ 已解决：`validate.rs::check_detour_cycles` 对出站 detour/group 边做三色 DFS，配置期拒绝环；`outbound_detour` 覆盖全部 21 种出站类型
 - TD-010 ~~urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟~~ 已解决：`UrlTestGroup` 配置 `url` 后经各成员出站隧道真实发起 HTTP 探测并计算端到端 RTT
-- TD-011（部分解决）：OutboundUdp 抽象、Shadowsocks TCP/UDP、VLESS/Trojan/VMess 的 UDP-over-TCP（UoT/XUDP）均已实现并有 e2e；**SOCKS5 出站 UDP ASSOCIATE 仍未实现**（`Socks5Outbound::connect_udp` 返回 `NotSupported`，只有 SOCKS 入站 UDP 可用），HTTP 出站无 UDP。
+- TD-011 ~~SOCKS5 出站 UDP ASSOCIATE 缺失~~ 已关闭：`Socks5Outbound` 抽出 `handshake()`，新增 `Socks5UdpSession`（实现 `OutboundUdp`）经 `connect_udp_session()` 暴露，独立 UDP socket + 复用控制连接；BND.ADDR 为 unspecified 时回落到控制连接 peer IP（避免域名重解析）；FRAG≠0 与畸形包丢弃而不摧毁关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 编解码单测 + 2 双 runtime e2e（单关联两目标 / 不可达目标不摧毁关联）。HTTP 出站无 UDP（对齐上游）。
 - TD-012 ~~字节统计（bytes_up/down）未接入 relay~~ 已复核关闭：`inbound/mod.rs::dial_via_router` 统一用 `TrackedStream` 包裹 TCP 数据流，`poll_read/poll_write` 经 `add_down/add_up` 计入连接与全局 Counters
 - TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
 
 - TD-013 WireGuard 仅消费对端 cookie reply，本端不主动生成 cookie reply（抗 DoS 的 cookie 机制未实现）；普通握手与互操作不受影响。
-- TD-014 入站 shadowtls / ssh 未实现（PROTOCOL_MATRIX 标为 PLANNED）；入站 hysteria2 / tuic v5 与出站方向均已实现并 e2e。
+- TD-014（部分解决）入站 shadowtls v3 已实现（见 TD-023）；ssh **入站**仍未实现（上游 sing-box 亦无 ssh 入站，属 PROTO-012 自研项，保持 PLANNED）；入站 hysteria2 / tuic v5 与出站方向均已实现并 e2e。
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
 - TD-016（已解决，见 TD-026）DoH 服务端已通过 axum `ConnectInfo` 填充客户端 IP，`source_ip_cidr` 对 DoH 入站生效；UDP/TCP/DoT 同样支持。
 - TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（DoQ/DoH3/DoH(reqwest) 已复用）。
@@ -72,13 +72,13 @@
 ### 仍未解决（诚实遗留，禁止按“已支持”使用）
 
 - TD-022 WireGuard/WARP 数据面（未解决）：握手/MAC1/cookie/注册是真实标准实现，但数据面是“应用字节流直接作为 WG payload 的私有单流隧道”，不封装 IP，**无法与 wg-quick / Cloudflare WARP 边缘互通**。要么实现 netstack（smoltcp IP 封装 + 内部 TCP/DNS/ARP），要么明确保持“仅 anovex 自有对端实验”定位。
-- TD-023 ShadowTLS v3（部分解决）：出站 `detour` 已通过本地 TCP bridge 打通（见 TD-031），可与自建 v3 服务端及内层 VLESS/Trojan 组合；但 decoy `hmacIgnore` 链仍未实现，**不能伪装成真实目标站点**。生产使用需自行保证服务端链路。
+- TD-023 ~~ShadowTLS v3 decoy `hmacIgnore` 未实现~~ 已关闭：出站忽略链（`ignore_armed` + 无后缀链 `verify_no_update`）与服务端侧 decoy app-data 重打标签 + XOR 均已按上游 `shadowtls` 库语义实现；同时补齐 **v3 入站**（ClientHello 解析/SNI 提取、`wildcard_sni` off/authed/all、未认证流量 decoy 透传、`S`/`C` 链记录层、`handshake` + loopback `detour` 桥、取消安全的 `FrameDecoder`）。测试：7 单测 + 3 e2e。**遗留**：未与真实 sing-box 客户端（uTLS 真 TLS 握手）互通实测，当前为 anovex↔anovex 语义验证。
 - TD-024（已解决）VMess 入站 chunk masking/global padding：`0x04`/`0x08`（以及 `0x01/0x05/0x09/0x0d` 组合）已按 VMess AEAD 语义接入 SHAKE128 长度掩码与随机 padding；单测 `chunk_masking_matches_reference_vector` / `masked_padding_roundtrip` 覆盖参考向量与回环。
 - TD-025（已解决）DNS 未知 RR 压缩指针：新增 `DNAME/KX/RP/AFSDB/RT/PX/NAPTR` 解析并在重编码时重新压缩，未知类型保留原始 RDATA；单测 `compressed_unknown_tests` 覆盖压缩指针重写。
 - TD-026（已解决）DoH 入站客户端 IP：axum 路由改用 `into_make_service_with_connect_info`，`source_ip_cidr` 规则对 DoH 入站生效；e2e 覆盖。
 - TD-027（已解决）DNS 接管自环：核心出站 socket 统一 `SO_MARK=0x1a2b`，nft `meta mark 0x1a2b accept` 与 iptables mark ACCEPT 规则排除自身上游；测试断言 3 条规则。
 - TD-028（已解决）`[testing]` 未消费旋钮与 API 端口冲突：`enabled/interval/test_url` 作为 urltest 默认值消费；其余 `test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 在配置校验期显式拒绝；`experimental.api` 与 `clash_api` 端口冲突校验并测试。
-- TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS 客户端仍未实现会话复用/padding scheme，Naive padding 仍未实现。
+- TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收。AnyTLS **padding scheme 已实现**（完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧写入与认证块 padding，5 单测含上游 md5 常量比对）；**仍未实现**：AnyTLS 客户端会话复用（多 stream 共享 TLS 会话 + 空闲会话池）、Naive padding。
 - TD-030（已解决）TUN IPv6/MTU：平台层安装 `fd00:99::1/126` 地址与 v4/v6 策略路由（`AF_UNSPEC` fwmark），TUN 桥按配置 MTU 推导 TCP MSS/UDP 上限；MemoryTunDevice IPv6 TCP/UDP e2e + aarch64 实机 IPv4 真内核 TCP/UDP 已验证；**IPv6 平台接线已有代码与单测，但尚未在实机复测**。
 - TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP 拨号；UDP 仅 VLESS/Trojan/VMess 可用（其 UDP 封装在到服务器的 TCP 隧道内），Socks/HTTP 出站本身无 UDP，Naive/AnyTLS/ShadowTLS/SSH 无 UDP。Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
 - TD-032（已解决）DoH detour 连接复用：`HttpsDetourTransport` 复用 TLS+h2 连接（失效重建、响应体 65535 上限）；DoQ/DoH3 endpoint 按目标地址族创建；DoT/TCP keep-alive 配置仍未暴露（不构成功能缺失）。

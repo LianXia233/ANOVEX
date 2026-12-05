@@ -103,21 +103,30 @@
 ---
 
 ## 📋 Remaining (`PLANNED`)
-- [ ] `PROTO-011` 入站 `shadowtls` v3（镜像出站 v3 状态机并 E2E）
+- [x] `PROTO-011` 入站 `shadowtls` v3（ClientHello 认证 + decoy 透传 + `S`/`C` 链 + `wildcard_sni` + `handshake`/`detour` 桥；7 单测 + 3 e2e）
 - [ ] `PROTO-012` 入站 `ssh`（`russh` server `direct-tcpip`/session）
 - [ ] `MATCH-004` 接口名 / 网络类型（Wi-Fi / Cellular）路由匹配数据源
 
 
+## 2026-12-06 协议细节优化（对照 sing-box 源码与官方文档）
+
+- [x] `TD-011` SOCKS5 出站 UDP ASSOCIATE：`connect_udp_session()` + `Socks5UdpSession`（OutboundUdp），复用控制连接、BND.ADDR unspecified 回落 peer IP、FRAG≠0 丢弃不摧毁关联；3 编解码单测 + 2 双 runtime e2e。
+- [x] `PROTO-011` / `TD-014` 入站 `shadowtls` v3 + `TD-023` hmacIgnore：手写 ClientHello/SNI 解析、`wildcard_sni` 三态、decoy 透传与重打标签、`S`/`C` 链记录层、loopback `detour` 桥、取消安全帧解码；配置校验拒自身/tun/redirect/tproxy/嵌套。
+- [x] `TD-029`（部分）AnyTLS padding scheme：上游完整默认 scheme、`padding-md5` 协商、`CMD_UPDATE_PADDING` 下发、waste 帧与认证块 padding；md5 `75cff2ad...` 常量比对单测。
+- [x] 质量门禁：`cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。
+- [ ] `TD-029` 剩余：AnyTLS 客户端会话复用（多 stream 共享 TLS 会话 + 空闲池）、Naive padding。
+- [ ] `TD-023` 剩余：与真实 sing-box 客户端（uTLS TLS 握手）互通实测。
+
 ## 2026-12-06 审计后剩余任务
 
 - [ ] `TD-022` WireGuard/WARP：实现 smoltcp IP 封装数据面，或永久保持“仅自有对端实验”定位并在文档/校验中禁止标准 WG 预期。
-- [ ] `TD-023` ShadowTLS v3：decoy `hmacIgnore` 链仍未实现（内层 `detour` 已由本地 TCP bridge 打通）；保持“不可生产使用”标注。
+- [x] `TD-023` ShadowTLS v3：decoy `hmacIgnore` 链已实现（出站忽略链 + 服务端重打标签/XOR），入站 v3 同步落地；遗留仅“未与真实 sing-box 客户端互通实测”。
 - [x] `TD-024` VMess 入站 SHAKE128 chunk masking + global padding 已实现（参考向量单测）。
 - [x] `TD-025` DNS Unknown RDATA 已覆盖 DNAME/KX/RP/AFSDB/RT/PX/NAPTR 去压缩与重编码。
 - [x] `TD-026` DoH 服务端已接入 `ConnectInfo`，`source_ip_cidr` 对 DoH 生效。
 - [x] `TD-027` DNS 接管已用 `SO_MARK=0x1a2b` + nft/iptables mark ACCEPT 排除自身上游。
 - [x] `TD-028` `[testing] enabled/interval/test_url` 已消费，其余旋钮校验期拒绝；API 端口冲突已校验。
-- [ ] `TD-029`（部分）Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS 会话复用/padding、Naive padding 仍未实现。
+- [ ] `TD-029`（部分）Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS padding scheme 已实现（md5 协商 + `CMD_UPDATE_PADDING`）；**仍未实现**：AnyTLS 客户端会话复用、Naive padding。
 - [x] `TD-030` TUN IPv6 地址/路由与按 MTU 计算 MSS/UDP 上限已实现（MemoryTunDevice IPv6 e2e；实机 IPv6 未复测）。
 - [x] `TD-031` 出站 `detour` 已用本地 TCP bridge 实现（单跳，TCP 承载协议），见 `anovex-runtime/src/detour.rs` 与 `detour_e2e`。
 - [x] `TD-032` DoH detour 已复用 TLS+h2，DoQ/DoH3 endpoint 按地址族创建；DoT/TCP keep-alive 仍未暴露。

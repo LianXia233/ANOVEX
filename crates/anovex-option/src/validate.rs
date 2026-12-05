@@ -179,6 +179,162 @@ impl Config {
                         &inbound.tag,
                     )?;
                 }
+                InboundKind::ShadowTls(o) => {
+                    require_port(o.listen_port, &inbound.tag)?;
+                    register_listener(
+                        &mut listeners,
+                        o.listen.as_deref(),
+                        o.listen_port,
+                        "tcp",
+                        &inbound.tag,
+                    )?;
+                    let version = o.version.unwrap_or(3);
+                    if version != 3 {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].version", inbound.tag),
+                            format!("shadowtls version {version} is not implemented (only v3)"),
+                        ));
+                    }
+                    if let Some(password) = o.password.as_deref() {
+                        if !password.is_empty() {
+                            return Err(ConfigError::unsupported(
+                                format!("inbounds[{}].password", inbound.tag),
+                                "shadowtls v3 authenticates per user; put credentials in `users`",
+                            ));
+                        }
+                    }
+                    if o.users.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].users", inbound.tag),
+                            "shadowtls v3 requires at least one user with a password",
+                        ));
+                    }
+                    let mut seen = HashSet::new();
+                    for user in &o.users {
+                        if user.password.is_empty() {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users", inbound.tag),
+                                "shadowtls user password must not be empty",
+                            ));
+                        }
+                        if !seen.insert(user.password.clone()) {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].users", inbound.tag),
+                                "duplicate shadowtls password; each user needs a distinct one",
+                            ));
+                        }
+                    }
+                    let wildcard = match o.wildcard_sni.as_deref().unwrap_or("off") {
+                        "" | "off" => 0u8,
+                        "authed" => 1,
+                        "all" => 2,
+                        other => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].wildcard_sni", inbound.tag),
+                                format!("unknown wildcard_sni `{other}` (expected off/authed/all)"),
+                            ))
+                        }
+                    };
+                    match &o.handshake {
+                        Some(handshake) => {
+                            if handshake.server.trim().is_empty() {
+                                return Err(ConfigError::invalid(
+                                    format!("inbounds[{}].handshake.server", inbound.tag),
+                                    "shadowtls handshake server must not be empty",
+                                ));
+                            }
+                            if let Some(detour) = handshake.detour.as_deref() {
+                                if !detour.is_empty() {
+                                    return Err(ConfigError::unsupported(
+                                        format!(
+                                            "inbounds[{}].handshake.detour",
+                                            inbound.tag
+                                        ),
+                                        "dialing the decoy through an outbound is not implemented; use a direct handshake server",
+                                    ));
+                                }
+                            }
+                            for (sni, entry) in o
+                                .handshake_for_server_name
+                                .as_ref()
+                                .map(|m| m.iter().collect::<Vec<_>>())
+                                .unwrap_or_default()
+                            {
+                                if sni.trim().is_empty() || entry.server.trim().is_empty() {
+                                    return Err(ConfigError::invalid(
+                                        format!(
+                                            "inbounds[{}].handshake_for_server_name",
+                                            inbound.tag
+                                        ),
+                                        "handshake_for_server_name entries need a non-empty SNI and server",
+                                    ));
+                                }
+                            }
+                        }
+                        None if wildcard != 0 => {}
+                        None => {
+                            return Err(ConfigError::invalid(
+                                format!("inbounds[{}].handshake", inbound.tag),
+                                "shadowtls requires a handshake (decoy) server unless wildcard_sni is set",
+                            ))
+                        }
+                    }
+                    let detour_tag = o.detour.as_deref().unwrap_or_default();
+                    if detour_tag.is_empty() {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            "shadowtls requires `detour` to name the inbound that consumes the decrypted stream",
+                        ));
+                    }
+                    if detour_tag == inbound.tag {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            "a shadowtls inbound cannot detour into itself",
+                        ));
+                    }
+                    let target = self
+                        .inbounds
+                        .iter()
+                        .find(|candidate| candidate.tag == detour_tag)
+                        .ok_or_else(|| {
+                            ConfigError::invalid(
+                                format!("inbounds[{}].detour", inbound.tag),
+                                format!("unknown inbound `{detour_tag}`"),
+                            )
+                        })?;
+                    // The detour target must be a plain-TCP proxy inbound listening on an
+                    // address; otherwise the loopback bridge has nowhere to connect.
+                    let (target_listen, target_port) = target.listen_addr().ok_or_else(|| {
+                        ConfigError::invalid(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            format!("inbound `{detour_tag}` does not expose a TCP listener"),
+                        )
+                    })?;
+                    if target_port == 0 {
+                        return Err(ConfigError::invalid(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            format!("inbound `{detour_tag}` needs an explicit listen_port"),
+                        ));
+                    }
+                    let _ = target_listen;
+                    if matches!(target.kind, InboundKind::ShadowTls(_)) {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            "nested shadowtls detours are not implemented (one bridge hop)",
+                        ));
+                    }
+                    if matches!(
+                        target.kind,
+                        InboundKind::Tun(_) | InboundKind::Redirect(_) | InboundKind::Tproxy(_)
+                    ) {
+                        return Err(ConfigError::unsupported(
+                            format!("inbounds[{}].detour", inbound.tag),
+                            format!(
+                                "inbound `{detour_tag}` is not a TCP proxy listener and cannot receive a decrypted stream"
+                            ),
+                        ));
+                    }
+                }
                 InboundKind::Vless(o) => {
                     require_port(o.listen_port, &inbound.tag)?;
                     if o.users.is_empty() {
@@ -604,15 +760,22 @@ impl Config {
             if let InboundKind::Socks(o) = &inbound.kind {
                 validate_users(&o.users, &inbound.tag)?;
             }
-            reject_ignored_fields(
-                &inbound.raw,
-                &format!("inbounds[{}]", inbound.tag),
+            // `detour` is only consumed by the shadowtls inbound (the stream is handed to
+            // another inbound); everywhere else it stays an explicit rejection.
+            let ignored_fields: &[&str] = if matches!(inbound.kind, InboundKind::ShadowTls(_)) {
+                &["domain_strategy", "tcp_fast_open", "tcp_multi_path"]
+            } else {
                 &[
                     "domain_strategy",
                     "tcp_fast_open",
                     "tcp_multi_path",
                     "detour",
-                ],
+                ]
+            };
+            reject_ignored_fields(
+                &inbound.raw,
+                &format!("inbounds[{}]", inbound.tag),
+                ignored_fields,
             )?;
         }
         if self.route.auto_detect_interface {
