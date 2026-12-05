@@ -56,6 +56,22 @@ impl StatsRegistry {
             .fetch_add(delta, Ordering::Relaxed);
     }
 
+    /// Returns a stable handle to a named counter, creating it on first touch.
+    ///
+    /// Hot data-path callers resolve the handle once at setup (cold path) and then increment the
+    /// returned `AtomicU64` directly, avoiding a `RwLock` acquisition and a `String` hash lookup
+    /// on every read/write. The handle stays valid across `query(reset=true)`: reset swaps the
+    /// value to zero but never removes the entry, so all clones still point at the same counter.
+    pub fn counter_handle(&self, name: &str) -> Arc<AtomicU64> {
+        // Fast path: existing entry under a shared read lock.
+        if let Some(counter) = self.counters.read().get(name) {
+            return Arc::clone(counter);
+        }
+        // Slow path: insert, racing other first-touch writers.
+        let mut map = self.counters.write();
+        Arc::clone(map.entry(name.to_string()).or_default())
+    }
+
     /// Sets a named counter to `value` (used for gauges like active connections).
     pub fn set(&self, name: &str, value: u64) {
         let mut map = self.counters.write();
@@ -154,6 +170,24 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].name, traffic_name("inbound", "a", "uplink"));
         assert!(r.query("[", false).is_err());
+    }
+
+    #[test]
+    fn counter_handle_survives_reset_and_shares_value() {
+        let r = StatsRegistry::new();
+        let h = r.counter_handle("inbound>>>x>>>traffic>>>uplink");
+        h.fetch_add(10, Ordering::Relaxed);
+        assert_eq!(r.get("inbound>>>x>>>traffic>>>uplink", false), 10);
+        // Direct handle increments are visible through the registry query API.
+        assert_eq!(r.query("uplink", false).unwrap()[0].value, 10);
+        // Reset swaps the value in place; the cached handle must still target the same counter.
+        assert_eq!(r.get("inbound>>>x>>>traffic>>>uplink", true), 10);
+        h.fetch_add(3, Ordering::Relaxed);
+        assert_eq!(r.get("inbound>>>x>>>traffic>>>uplink", false), 3);
+        // A second handle resolves to the same underlying counter.
+        let h2 = r.counter_handle("inbound>>>x>>>traffic>>>uplink");
+        h2.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(r.get("inbound>>>x>>>traffic>>>uplink", false), 5);
     }
 
     #[test]

@@ -122,27 +122,32 @@ struct ConnInner {
     download: AtomicU64,
     cancel: CancellationToken,
     closed: AtomicBool,
-    /// Optional named-counter registry shared with the v2ray StatsService API.
-    stats: Option<Arc<StatsRegistry>>,
-    /// Precomputed v2ray stat names for this connection's inbound/outbound tags.
+    /// Pre-resolved named-counter handles for this connection's inbound/outbound tags.
+    /// `None` when no StatsRegistry is attached.
     names: Option<StatNames>,
 }
 
+/// Pre-resolved named-counter handles for one connection's hot data path.
+///
+/// Resolved once at connection setup via `StatsRegistry::counter_handle`; the data plane then
+/// does a plain `fetch_add` per read/write instead of taking the registry's `RwLock` and hashing
+/// the name on every chunk. Reset (`query(reset=true)`) swaps values in place, so these handles
+/// remain valid and keep pointing at the same counters.
 #[derive(Debug)]
 struct StatNames {
-    in_up: String,
-    in_down: String,
-    out_up: String,
-    out_down: String,
+    in_up: Arc<std::sync::atomic::AtomicU64>,
+    in_down: Arc<std::sync::atomic::AtomicU64>,
+    out_up: Arc<std::sync::atomic::AtomicU64>,
+    out_down: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TrackedConnection {
     fn new_with_stats(meta: ConnectionMeta, stats: Option<Arc<StatsRegistry>>) -> Self {
-        let names = stats.as_ref().map(|_| StatNames {
-            in_up: traffic_name("inbound", &meta.inbound, "uplink"),
-            in_down: traffic_name("inbound", &meta.inbound, "downlink"),
-            out_up: traffic_name("outbound", &meta.outbound, "uplink"),
-            out_down: traffic_name("outbound", &meta.outbound, "downlink"),
+        let names = stats.as_ref().map(|stats| StatNames {
+            in_up: stats.counter_handle(&traffic_name("inbound", &meta.inbound, "uplink")),
+            in_down: stats.counter_handle(&traffic_name("inbound", &meta.inbound, "downlink")),
+            out_up: stats.counter_handle(&traffic_name("outbound", &meta.outbound, "uplink")),
+            out_down: stats.counter_handle(&traffic_name("outbound", &meta.outbound, "downlink")),
         });
         Self {
             inner: Arc::new(ConnInner {
@@ -153,7 +158,6 @@ impl TrackedConnection {
                 download: AtomicU64::new(0),
                 cancel: CancellationToken::new(),
                 closed: AtomicBool::new(false),
-                stats,
                 names,
             }),
         }
@@ -165,17 +169,18 @@ impl TrackedConnection {
 
     pub fn add_up(&self, n: u64) {
         self.inner.upload.fetch_add(n, Ordering::Relaxed);
-        if let (Some(stats), Some(names)) = (&self.inner.stats, &self.inner.names) {
-            stats.add(&names.in_up, n);
-            stats.add(&names.out_up, n);
+        // Hot path: direct atomic increments on pre-resolved handles. No RwLock, no name hashing.
+        if let Some(names) = &self.inner.names {
+            names.in_up.fetch_add(n, Ordering::Relaxed);
+            names.out_up.fetch_add(n, Ordering::Relaxed);
         }
     }
 
     pub fn add_down(&self, n: u64) {
         self.inner.download.fetch_add(n, Ordering::Relaxed);
-        if let (Some(stats), Some(names)) = (&self.inner.stats, &self.inner.names) {
-            stats.add(&names.in_down, n);
-            stats.add(&names.out_down, n);
+        if let Some(names) = &self.inner.names {
+            names.in_down.fetch_add(n, Ordering::Relaxed);
+            names.out_down.fetch_add(n, Ordering::Relaxed);
         }
     }
 

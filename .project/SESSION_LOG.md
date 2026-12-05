@@ -404,3 +404,11 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 修复 spawned task `Send` 错误：`&TrackedStream<Box<dyn>>` 非 Send，把 downcast 隔离到同步 helper，只让 `&TcpStream` + `ZeroCopyAccountant`（Send）跨 await；splice 绕过 poll hook 的字节统计由 accountant 精确补偿。
 - 新增 4 项单测（downcast 正/反例 + splice 双向/256KB）；fmt/clippy `-D warnings`/check 全绿；全量测试除 `vmess_interop`（外部参考服务 ConnectionRefused，既有环境依赖）外通过。
 - 关键教训：性能优化必须确认真正接入热路径（dead code 的 splice = 零收益），且 trait object downcast 与 `Send` 约束要在 spawned async 场景下验证。
+
+### 2026-12-05（第七轮）— VPP 理念：把锁与哈希移出热路径
+
+- 发现 `TrackedConnection::add_up/add_down` 每 chunk 都调 `StatsRegistry::add`（RwLock 读锁 + String 哈希 + HashMap 查找），这是每连接每读写的高频路径。
+- 新增 `StatsRegistry::counter_handle(name)` 冷路径一次性解析为 `Arc<AtomicU64>`；`StatNames` 改为缓存 4 个句柄，`ConnInner` 移除冗余 `stats` 字段；热路径改为直接 `fetch_add`。
+- 正确性：reset（`query(reset=true)`）用 `swap(0)` 原地清零不删条目，缓存句柄持续指向同一计数器；新增单测验证句柄在 reset 前后共享值与重置语义。
+- 先排除了两个低价值方向：recvmmsg/sendmmsg 批处理（Tokio 每 UDP session 独立 task，重构事件循环风险过高）、Counters false sharing（bytes_up/down 实际不在该单例高频更新，真正热路径是 ConnectionTracker）。体现「先定位真热点再动手」。
+- 验证：common 20 项 + protocol 93 项单测全绿，clippy `-D warnings` 全绿；证据等级标注为代码层确定性优化（未做 microbenchmark，避免引入 criterion 新依赖）。

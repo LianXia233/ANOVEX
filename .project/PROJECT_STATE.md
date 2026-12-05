@@ -25,4 +25,5 @@
 - 最近更新日期：2026-12-05
 - 2026-12-05 审计修复：TUIC UoT 会话表泄漏 + unbounded 队列修复（改 parking_lot 同步锁 + bounded channel/try_send）；WebUI MIME 静态映射消除 Box::leak 并移除 mime_guess；TUN relay 读缓冲循环外复用；transparent CMSG 长度校验修正；FFI SAFETY 契约 11→30；清理 `_peer` 占位与未用 tempfile；复核关闭 TD-001/009/012。fmt/clippy/check 通过，protocol 单测 91 项全绿。
 - 2026-12-05 数据面性能优化：DNS 缓存 16 分片（8 线程并发 3.0x）；Linux TCP `splice(2)` 零拷贝 relay 接入透明代理数据面（修正两级 as_any 穿透 + spawned-task Send 约束 + 字节统计补偿），非 Linux/framed 流自动降级；新增 4 项单测，fmt/clippy/check 全绿。
+- 2026-12-05 统计热路径优化：StatsRegistry 预解析计数器句柄（冷路径），TrackedConnection 字节统计热路径从 RwLock+哈希改为直接原子加；reset 语义不变（单测验证），common 20 项 + protocol 93 项全绿。
 - 下一步开发方向：入站 shadowtls v3 → 入站 ssh → 接口/网络类型匹配数据源；按需补齐 Geo 数据自动发现；splice 真机吞吐 A/B 实测（当前仅 benchmark/单测证据）
