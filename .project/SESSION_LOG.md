@@ -439,3 +439,10 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 开关改为「左标签 + 右开关」的行式字段，处在同一 640px 栏内，不再飘到卡片最右。
 - dns-native 的 `row()` 统一产出表单块，字段间用细分隔线，页面从"标签/控件左右分栏"变为可读的纵向表单。
 - 实机 md5 c030b04f…，页面 200、/dns/raw 正常、内网解析正常。
+
+### 2026-12-05（第七轮）— 后端/WebUI 对齐审计 + P0 修复
+
+- 审计全部 REST 路由与配置字段，产出 docs/WEBUI_ALIGNMENT.md（P0×5 / P1×12+ / P2×6）。
+- 修复 DNS 原生保存 null 报 400（后端跳过 null，前端剔除空值）。
+- 修复 TUN 协议栈：值域收敛 gvisor/userspace、写入 tun 入站、无 TUN 时 warning、默认回读 userspace、前端不再留空。
+- 实机 md5 6d3fa9bd…，UI/API/内网解析/LAN 均正常。
