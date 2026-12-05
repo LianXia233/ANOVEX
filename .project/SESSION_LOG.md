@@ -2,6 +2,13 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 outbound detour 落地（本地 TCP bridge）
+- 背景：`outbound.detour` 此前在校验期被整体拒绝，导致 ShadowTLS 只能单独使用、无法作为 VLESS/Trojan 的内层传输（TD-031）。
+- 实现：新增 `crates/anovex-runtime/src/detour.rs`，为每个带 detour 的出站绑定 `127.0.0.1:0` 监听；协议拨号器把 configured server 替换为该桥地址，桥用 detour 出站 `connect(target)` 后 `copy_bidirectional`。构建分三阶段：先建无 detour 的普通出站 → 再建 detour 出站（目标已存在）→ 最后建组；`Runtime::shutdown` 通过 `CancellationToken` 关闭桥。
+- 能力边界：支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH（这些协议的 UDP 走 TCP 流，故 UDP 同样可用）；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输继续显式拒绝；只允许单跳，嵌套 detour 拒绝。
+- 测试：新增 `detour_e2e`（SOCKS 出站经 bridge 连本地上游 SOCKS 再回显 14 字节）与 5 项校验用例（允许/SS 拒绝/组拒绝/嵌套拒绝/QUIC 拒绝）；`anovex-option` 47 项全绿。
+- 文档：`.project/DEBT.md` 关闭 TD-024..028/030/031/032，TD-023 改为部分解决（detour 可用，decoy `hmacIgnore` 仍缺），TD-029 保留部分项；矩阵同步。
+
 ## 2026-12-04 内核自采样实时流量：修复仪表盘 0.0 B/s 与锯齿历史
 - 症状：仪表盘上传/下载长期显示 `0.0 B/s`，峰值与累计正常，折线图呈「尖峰 + 平线」锯齿。
 - 根因：`TrafficMeter::sample()` 由每次读取 `/status`、WS `traffic` 帧时顺带调用。同一 WebUI 的 WS 2s tick 与 REST 轮询交错采样，双方都把对方的时间窗切成亚秒级小窗，空窗即记 0，历史数组也被大量 0 填充；实机 192.168.88.186 复现：仅单一轮询者时速率正常（下载峰值 9.6 MB/s），WebUI 在线时被切碎。

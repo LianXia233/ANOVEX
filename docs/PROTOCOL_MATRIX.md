@@ -29,7 +29,7 @@
 | 出站 | anytls | 是 | TLS + 会话帧（单流/连接） | IMPLEMENTED / TESTED |
 | 出站 | hysteria2 | 是 | QUIC + HTTP/3 认证（status 233）+ TCP `0x401` / UDP datagram（分片 + 连接级 demux）+ **Salamander obfs** + **端口跳跃（`server_ports` / `hop_interval`）** | IMPLEMENTED / TESTED（含 obfs 参考向量；aarch64 实机 TCP/UDP） |
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native / UoT（`udp_relay_mode=quic` / `udp_over_stream`）+ 连接级 assoc demux + 分片 + **`zero_rtt_handshake`** | IMPLEMENTED / TESTED（aarch64 实机 TCP/native/UoT UDP） |
-| 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | 有限实现：ClientHello 已修正为严格可解析；decoy `hmacIgnore` 链与 `detour` 内层协议**未实现**，仅在自建 ShadowTLS 对端 + 无 detour 的测试形态可用，不可视为生产可用 |
+| 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | 有限实现：ClientHello 严格可解析；出站 `detour` 已通过本地 TCP bridge 打通，可作 VLESS/Trojan 内层链的传输；decoy `hmacIgnore` 链**未实现**，不能伪装成真实目标站点，生产需自建服务端链路 |
 | 出站 | ssh | 是 | russh direct-tcpip channel 复用（password/private-key 认证、host key 固定、client_version），UDP 不支持 | IMPLEMENTED / TESTED（真 SSH server e2e） |
 | 出站 | wireguard (endpoint) / warp / tor | 是 | wireguard: 标准 BLAKE2s/MAC1/cookie 握手 + ChaCha20-Poly1305 **私有单流载荷隧道（非 IP 封装，不与 wg-quick/Cloudflare 边缘互通）**；warp: Cloudflare 设备注册/密钥轮换 + 复用上述数据面；tor: SOCKS5→Tor SocksPort + .onion 透传 | 握手/注册真实实现；数据面为私有语义，**禁止按标准 WireGuard 预期使用**（详见 DEBT TD-022）；tor TCP 实机可用，UDP 显式拒绝 |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |

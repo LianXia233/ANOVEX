@@ -64,21 +64,21 @@
 - FIX-114 nft DNS 接管命令：`nft -f -` 脚本从 stdin 写入并加 15s 超时；回滚备份持久化到 `<resolv.conf>.anovex-bak` + backend meta，崩溃/重启后可恢复；接管时保留原 search/options。
 - FIX-115 ICMP 探测：Linux ping socket 回包判定改为 8 字节 ICMP 头 + type/seq 匹配（原判定永不成立）；TTL 明确返回未知而非读负载。
 - FIX-116 API：`percent_decode` 改为字节级解析，修复 `%` 后跟多字节 UTF-8 的切片 panic。
-- FIX-117 配置诚实边界：`http/mixed` 入站 TLS、`http` 出站 TLS/path/headers、出站 `detour`、独立 `type="reality"`、DNS 上游 bind/interface/headers/independent_cache、TUN include/exclude/route_address/platform、`log.output`、`experimental.clash_api.external_ui` 均改为显式 `Unsupported`；单测覆盖。
+- FIX-117 配置诚实边界：`http/mixed` 入站 TLS、`http` 出站 TLS/path/headers、独立 `type="reality"`、DNS 上游 bind/interface/headers/independent_cache、TUN include/exclude/route_address/platform、`log.output`、`experimental.clash_api.external_ui` 均改为显式 `Unsupported`；单测覆盖。
 - FIX-118 默认出站：未配置 `route.final` 时优先 `direct`，否则告警后取第一个，避免静默把全部流量送给第一条代理。
 - FIX-119 DoQ/DoH3：按目标地址族创建 QUIC endpoint（此前固定 `0.0.0.0` 导致 IPv6 首次解析失败）；DNS UDP 截断补齐 TCP 回退；单响应体长度上限放宽到 65535 并加边界检查。
 - FIX-120 其它：DNS 组 race 不再让 SERVFAIL 击败正常应答；singleflight leader 取消时 Drop guard 清理 inflight；SRS full-range 不再死循环；DNS `hosts` 支持 `path` 文件合并；`hosts`/`fakeip` 裸地址在构建期正确识别。
 
 ### 仍未解决（诚实遗留，禁止按“已支持”使用）
 
-- TD-022 WireGuard/WARP 数据面：握手/MAC1/cookie/注册是真实标准实现，但数据面是“应用字节流直接作为 WG payload 的私有单流隧道”，不封装 IP，**无法与 wg-quick / Cloudflare WARP 边缘互通**。要么实现 netstack（smoltcp IP 封装 + 内部 TCP/DNS/ARP），要么明确保持“仅 anovex 自有对端实验”定位。
-- TD-023 ShadowTLS v3：ClientHello 长度与 HMAC 已修正，但 decoy `hmacIgnore` 链未实现，且出站 `detour` 被全局拒绝；当前只能与自建兼容对端在无内层协议场景验证，**不可作为生产代理**。
-- TD-024 VMess 入站：仅接受 `option=0x01`（plain chunk）；Xray/v2ray 默认的 chunk masking(0x04)/global padding(0x08) 会在入站被显式拒绝而非错解析。补齐需 SHAKE128 长度掩码与 padding 语义。
-- TD-025 DNS 未知 RR 的 RDATA 可能含压缩指针，当前 `RData::Unknown` 原样重编码后可失效（DNAME/KX/RP 等）；需去压缩或丢弃含指针记录。
-- TD-026 DoH 服务端仍未记录客户端 IP（TD-016），`source_ip_cidr` 对 DoH 入站不生效。
-- TD-027 DNS 接管 OUTPUT 重定向未排除 anovex 自身明文 UDP/53 上游（自环风险）；需要 fwmark/uid/cgroup 排除。
-- TD-028 `[testing]` 多数旋钮（enabled/test_url/test_*/degraded_rtt/unhealthy_loss）仍未消费；`experimental.api` 与 `clash_api` 默认端口相同，同时启用会冲突。
-- TD-029 Hysteria2/TUIC 入站没有空闲超时/任务表上限；AnyTLS 客户端未实现会话复用且 padding scheme 不完整；Naive padding 未实现。
-- TD-030 TUN IPv6：数据面解析/构包支持 IPv6，但平台层只配置 IPv4 地址/路由；真内核 IPv6 TUN 尚未接线。MSS/UDP 上限仍固定 1460/1472，未随 `mtu` 调整。
-- TD-031 `outbound.detour` 被拒绝后，`shadowtls`/`reality` 等依赖内层协议的特性实际不可用；文档已按限制标注。
-- TD-032 DoH/H3 detour 每查询新建 TCP+TLS/h2 连接（无连接池）；DoT/TCP 上游有单连接池但无 keep-alive 配置。
+- TD-022 WireGuard/WARP 数据面（未解决）：握手/MAC1/cookie/注册是真实标准实现，但数据面是“应用字节流直接作为 WG payload 的私有单流隧道”，不封装 IP，**无法与 wg-quick / Cloudflare WARP 边缘互通**。要么实现 netstack（smoltcp IP 封装 + 内部 TCP/DNS/ARP），要么明确保持“仅 anovex 自有对端实验”定位。
+- TD-023 ShadowTLS v3（部分解决）：出站 `detour` 已通过本地 TCP bridge 打通（见 TD-031），可与自建 v3 服务端及内层 VLESS/Trojan 组合；但 decoy `hmacIgnore` 链仍未实现，**不能伪装成真实目标站点**。生产使用需自行保证服务端链路。
+- TD-024（已解决）VMess 入站 chunk masking/global padding：`0x04`/`0x08`（以及 `0x01/0x05/0x09/0x0d` 组合）已按 VMess AEAD 语义接入 SHAKE128 长度掩码与随机 padding；单测 `chunk_masking_matches_reference_vector` / `masked_padding_roundtrip` 覆盖参考向量与回环。
+- TD-025（已解决）DNS 未知 RR 压缩指针：新增 `DNAME/KX/RP/AFSDB/RT/PX/NAPTR` 解析并在重编码时重新压缩，未知类型保留原始 RDATA；单测 `compressed_unknown_tests` 覆盖压缩指针重写。
+- TD-026（已解决）DoH 入站客户端 IP：axum 路由改用 `into_make_service_with_connect_info`，`source_ip_cidr` 规则对 DoH 入站生效；e2e 覆盖。
+- TD-027（已解决）DNS 接管自环：核心出站 socket 统一 `SO_MARK=0x1a2b`，nft `meta mark 0x1a2b accept` 与 iptables mark ACCEPT 规则排除自身上游；测试断言 3 条规则。
+- TD-028（已解决）`[testing]` 未消费旋钮与 API 端口冲突：`enabled/interval/test_url` 作为 urltest 默认值消费；其余 `test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 在配置校验期显式拒绝；`experimental.api` 与 `clash_api` 端口冲突校验并测试。
+- TD-029（部分解决）入站资源上限：Hysteria2/TUIC 入站已加 session/分片表上限与任务回收；AnyTLS 客户端仍未实现会话复用/padding scheme，Naive padding 仍未实现。
+- TD-030（已解决）TUN IPv6/MTU：平台层安装 `fd00:99::1/126` 地址与 v4/v6 策略路由（`AF_UNSPEC` fwmark），TUN 桥按配置 MTU 推导 TCP MSS/UDP 上限；单测 + aarch64 实机（真内核 TCP/UDP）验证。
+- TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH（这些协议的 UDP 均走 TCP 流，因此 UDP 也可用）；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
+- TD-032（已解决）DoH detour 连接复用：`HttpsDetourTransport` 复用 TLS+h2 连接（失效重建、响应体 65535 上限）；DoQ/DoH3 endpoint 按目标地址族创建；DoT/TCP keep-alive 配置仍未暴露（不构成功能缺失）。

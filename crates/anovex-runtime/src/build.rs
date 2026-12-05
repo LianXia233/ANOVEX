@@ -37,6 +37,7 @@ use anovex_route::outbound::{Outbound, OutboundRegistry};
 use anovex_route::router::RouterBuilder;
 use anovex_route::Router;
 use parking_lot::RwLock;
+use tokio_util::sync::CancellationToken;
 
 /// Converts typed VLESS transport options into the protocol layer's WebSocket config.
 /// Callers must have validated that the transport type is `ws`.
@@ -177,6 +178,8 @@ pub struct Built {
     pub urltest_refresh: Option<Arc<RefreshHandle>>,
     /// `[dns.prewarm]` requery job: (domains, interval); spawned with the runtime token.
     pub prewarm: Option<(Vec<String>, Duration)>,
+    /// Cancels the loopback listeners that implement outbound `detour`.
+    pub detour_cancel: CancellationToken,
 }
 
 pub struct RefreshHandle {
@@ -285,14 +288,15 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
     }
 
     let mut urltest_refresh = None;
-    let (outbounds, router, outbound_tags, outbound_registry) = build_route(
+    let (outbounds, router, outbound_tags, outbound_registry, detour_cancel) = build_route(
         config,
         rule_sets.clone(),
         &probe,
         &mut urltest_refresh,
         psn_resolver,
         Arc::clone(&geo),
-    )?;
+    )
+    .await?;
     let _ = outbounds;
 
     let (dns, dns_server, dns_listen) = build_dns(
@@ -711,6 +715,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         urltest_refresh,
         prewarm,
         inbound_sniff,
+        detour_cancel,
     })
 }
 
@@ -1589,9 +1594,10 @@ type RouteBuild = (
     Arc<Router>,
     Vec<String>,
     OutboundRegistry,
+    CancellationToken,
 );
 
-fn build_route(
+async fn build_route(
     config: &Config,
     rule_sets: Arc<RuleSetTable>,
     probe: &Arc<ProbeEngine>,
@@ -1604,9 +1610,22 @@ fn build_route(
     let mut all: Vec<Arc<dyn Outbound>> = Vec::new();
     let mut tags = Vec::new();
 
-    // Pass 1: non-group outbounds.
-    for outbound in &config.outbounds {
-        let object: Arc<dyn Outbound> = match &outbound.kind {
+    // Builds one non-group outbound. `dial` replaces the configured server address with the
+    // loopback detour bridge when the outbound declares a `detour`.
+    let build_simple = |outbound: &anovex_option::outbound::Outbound,
+                        dial: Option<&SocksAddr>|
+     -> Result<Arc<dyn Outbound>, BuildError> {
+        let server_at = |host: &str, port: u16| -> SocksAddr {
+            match dial {
+                Some(addr) => addr.clone(),
+                None => parse_host_addr(host, port),
+            }
+        };
+        // The bridge replaces the dial address with loopback; TLS SNI must keep using the
+        // configured host, otherwise certificate verification sees 127.0.0.1.
+        let default_sni =
+            |host: &str| -> Option<String> { dial.is_some().then(|| host.to_string()) };
+        Ok(match &outbound.kind {
             OutboundKind::Direct(opts) => Arc::new(
                 DirectOutbound::new(outbound.tag.clone(), None)
                     .with_override(opts.override_address.clone(), opts.override_port)
@@ -1618,7 +1637,7 @@ fn build_route(
                 Arc::new(
                     Socks5Outbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, port),
+                        server_at(&opts.server, port),
                         None,
                         opts.username.clone(),
                         opts.password.clone(),
@@ -1631,7 +1650,7 @@ fn build_route(
                 Arc::new(
                     HttpOutbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, port),
+                        server_at(&opts.server, port),
                         opts.username.clone(),
                         opts.password.clone(),
                         Duration::from_secs(10),
@@ -1690,21 +1709,27 @@ fn build_route(
             }
             OutboundKind::Trojan(opts) => {
                 let tls = opts.tls.as_ref();
-                let server_name = tls.and_then(|t| t.server_name.clone());
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .or_else(|| default_sni(&opts.server));
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
-                let server_addr = parse_host_addr(&opts.server, port);
+                let server_addr = server_at(&opts.server, port);
                 let timeout = Duration::from_secs(10);
-                let quic = quic_client(
-                    opts.transport.as_ref(),
-                    &server_addr,
-                    server_name.clone(),
-                    alpn.clone(),
-                    insecure,
-                    timeout,
-                    psn_resolver.clone(),
-                )?;
+                let quic = if dial.is_some() {
+                    None
+                } else {
+                    quic_client(
+                        opts.transport.as_ref(),
+                        &server_addr,
+                        server_name.clone(),
+                        alpn.clone(),
+                        insecure,
+                        timeout,
+                        psn_resolver.clone(),
+                    )?
+                };
                 let trojan = anovex_protocol::trojan::TrojanOutbound::new(
                     outbound.tag.clone(),
                     server_addr,
@@ -1733,21 +1758,27 @@ fn build_route(
                     BuildError::Config(format!("outbound `{}` vless uuid: {e}", outbound.tag))
                 })?;
                 let tls = opts.tls.as_ref();
-                let server_name = tls.and_then(|t| t.server_name.clone());
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .or_else(|| default_sni(&opts.server));
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
-                let server_addr = parse_host_addr(&opts.server, port);
+                let server_addr = server_at(&opts.server, port);
                 let timeout = Duration::from_secs(10);
-                let quic = quic_client(
-                    opts.transport.as_ref(),
-                    &server_addr,
-                    server_name.clone(),
-                    alpn.clone(),
-                    insecure,
-                    timeout,
-                    psn_resolver.clone(),
-                )?;
+                let quic = if dial.is_some() {
+                    None
+                } else {
+                    quic_client(
+                        opts.transport.as_ref(),
+                        &server_addr,
+                        server_name.clone(),
+                        alpn.clone(),
+                        insecure,
+                        timeout,
+                        psn_resolver.clone(),
+                    )?
+                };
                 let reality_opts = tls
                     .and_then(|t| t.reality.as_ref())
                     .filter(|r| r.enabled)
@@ -1797,7 +1828,9 @@ fn build_route(
                 })?;
                 let tls = opts.tls.as_ref();
                 let tls_enabled = tls.map(|t| t.enabled).unwrap_or(false);
-                let server_name = tls.and_then(|t| t.server_name.clone());
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .or_else(|| default_sni(&opts.server));
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 let port = opts.server_port.unwrap_or(443);
@@ -1807,7 +1840,7 @@ fn build_route(
                 Arc::new(
                     anovex_protocol::vmess::VmessOutbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, port),
+                        server_at(&opts.server, port),
                         uuid,
                         tls_enabled,
                         server_name,
@@ -1827,13 +1860,15 @@ fn build_route(
                         outbound.tag
                     )));
                 }
-                let server_name = tls.and_then(|t| t.server_name.clone());
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .or_else(|| default_sni(&opts.server));
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 Arc::new(
                     anovex_protocol::naive::NaiveOutbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        server_at(&opts.server, opts.server_port.unwrap_or(443)),
                         opts.username.clone(),
                         opts.password.clone(),
                         server_name,
@@ -1852,13 +1887,15 @@ fn build_route(
                         outbound.tag
                     )));
                 }
-                let server_name = tls.and_then(|t| t.server_name.clone());
+                let server_name = tls
+                    .and_then(|t| t.server_name.clone())
+                    .or_else(|| default_sni(&opts.server));
                 let insecure = tls.map(|t| t.insecure).unwrap_or(false);
                 let alpn = tls.and_then(|t| t.alpn.clone()).unwrap_or_default();
                 Arc::new(
                     anovex_protocol::anytls::AnyTlsOutbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        server_at(&opts.server, opts.server_port.unwrap_or(443)),
                         opts.password.clone(),
                         server_name,
                         insecure,
@@ -1974,7 +2011,7 @@ fn build_route(
                 Arc::new(
                     anovex_protocol::shadowtls::ShadowTlsOutbound::new(
                         outbound.tag.clone(),
-                        parse_host_addr(&opts.server, opts.server_port.unwrap_or(443)),
+                        server_at(&opts.server, opts.server_port.unwrap_or(443)),
                         opts.password.clone(),
                         server_name,
                         opts.strict_mode,
@@ -1991,7 +2028,7 @@ fn build_route(
                     .unwrap_or_else(|| Duration::from_secs(10));
                 let ssh = anovex_protocol::ssh::SshOutbound::new(
                     outbound.tag.clone(),
-                    parse_host_addr(&opts.server, port),
+                    server_at(&opts.server, port),
                     opts,
                     timeout,
                 )
@@ -2064,8 +2101,58 @@ fn build_route(
             OutboundKind::Selector(_)
             | OutboundKind::UrlTest(_)
             | OutboundKind::Fallback(_)
-            | OutboundKind::LoadBalance(_) => continue,
+            | OutboundKind::LoadBalance(_) => {
+                return Err(BuildError::Config(format!(
+                    "group outbound `{}` must be built in the group pass",
+                    outbound.tag
+                )))
+            }
+        })
+    };
+
+    // Pass 1: non-group outbounds without a detour, so detour targets already exist below.
+    for outbound in &config.outbounds {
+        if is_group(outbound) || outbound_detour(outbound).is_some() {
+            continue;
+        }
+        let object = build_simple(outbound, None)?;
+        registry
+            .write()
+            .insert(outbound.tag.clone(), Arc::clone(&object));
+        tags.push(outbound.tag.clone());
+        simple.push(Arc::clone(&object));
+    }
+
+    // Pass 1b: detour outbounds. Their configured server is replaced by a loopback bridge that
+    // opens the real connection through the detour outbound. Validation only allows TCP-carried
+    // protocols and a single, detour-free target, so the target is guaranteed to exist here.
+    let detour_cancel = CancellationToken::new();
+    for outbound in &config.outbounds {
+        let Some(detour) = outbound_detour(outbound) else {
+            continue;
         };
+        let detour_outbound = registry.read().get(detour).cloned().ok_or_else(|| {
+            BuildError::Config(format!(
+                "outbound `{}` detour `{detour}` was not built (must be a non-group outbound)",
+                outbound.tag
+            ))
+        })?;
+        let (host, port) = outbound_server_addr(outbound).ok_or_else(|| {
+            BuildError::Config(format!(
+                "outbound `{}` has a detour but no dialable server",
+                outbound.tag
+            ))
+        })?;
+        let bridge = crate::detour::start(
+            format!("{} -> {detour}", outbound.tag),
+            detour_outbound,
+            parse_host_addr(&host, port),
+            Duration::from_secs(10),
+            detour_cancel.clone(),
+        )
+        .await?;
+        let dial = SocksAddr::new_ip(bridge.ip(), bridge.port());
+        let object = build_simple(outbound, Some(&dial))?;
         registry
             .write()
             .insert(outbound.tag.clone(), Arc::clone(&object));
@@ -2189,7 +2276,59 @@ fn build_route(
             .map_err(|e| BuildError::Route(e.to_string()))?,
     );
     *urltest_refresh = refresh;
-    Ok((Vec::new(), router, tags, registry))
+    Ok((Vec::new(), router, tags, registry, detour_cancel))
+}
+
+fn is_group(outbound: &anovex_option::outbound::Outbound) -> bool {
+    matches!(
+        &outbound.kind,
+        OutboundKind::Selector(_)
+            | OutboundKind::UrlTest(_)
+            | OutboundKind::Fallback(_)
+            | OutboundKind::LoadBalance(_)
+    )
+}
+
+fn outbound_detour(outbound: &anovex_option::outbound::Outbound) -> Option<&str> {
+    match &outbound.kind {
+        OutboundKind::Direct(o) => o.detour.as_deref(),
+        OutboundKind::Socks(o) => o.detour.as_deref(),
+        OutboundKind::Http(o) => o.detour.as_deref(),
+        OutboundKind::Shadowsocks(o) => o.detour.as_deref(),
+        OutboundKind::Vmess(o) => o.detour.as_deref(),
+        OutboundKind::Naive(o) => o.detour.as_deref(),
+        OutboundKind::AnyTls(o) => o.detour.as_deref(),
+        OutboundKind::Hysteria2(o) => o.detour.as_deref(),
+        OutboundKind::Tuic(o) => o.detour.as_deref(),
+        OutboundKind::ShadowTls(o) => o.detour.as_deref(),
+        OutboundKind::Vless(o) => o.detour.as_deref(),
+        OutboundKind::Trojan(o) => o.detour.as_deref(),
+        OutboundKind::Ssh(o) => o.detour.as_deref(),
+        OutboundKind::Tor(o) => o.detour.as_deref(),
+        OutboundKind::WireGuard(o) => o.detour.as_deref(),
+        OutboundKind::Warp(o) => o.detour.as_deref(),
+        OutboundKind::Reality(o) => o.detour.as_deref(),
+        OutboundKind::Selector(o) | OutboundKind::Fallback(o) => o.detour.as_deref(),
+        OutboundKind::UrlTest(o) => o.detour.as_deref(),
+        OutboundKind::LoadBalance(o) => o.detour.as_deref(),
+        OutboundKind::Block => None,
+    }
+}
+
+/// Server address a detour bridge should connect to, before the protocol's own TLS/WS layer.
+fn outbound_server_addr(outbound: &anovex_option::outbound::Outbound) -> Option<(String, u16)> {
+    match &outbound.kind {
+        OutboundKind::Socks(o) => Some((o.server.clone(), o.server_port.unwrap_or(1080))),
+        OutboundKind::Http(o) => Some((o.server.clone(), o.server_port.unwrap_or(8080))),
+        OutboundKind::Vless(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::Trojan(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::Vmess(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::Naive(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::AnyTls(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::ShadowTls(o) => Some((o.server.clone(), o.server_port.unwrap_or(443))),
+        OutboundKind::Ssh(o) => Some((o.server.clone(), o.server_port.unwrap_or(22))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

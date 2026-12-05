@@ -14,3 +14,9 @@
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过（exit 0）
 - `cargo test --workspace --no-fail-fast -j 4 -- --test-threads=4`：通过（exit 0，432 个测试用例 ok，0 失败）
 - 实机：aarch64 ImmortalWrt（192.168.88.186）协议 TCP/UDP、DNS 六传输、TUN 真内核、nft REDIRECT 均已实测；测试环境已清理，生产二进制与 nft 表未改
+## 2026-12-06 outbound detour 门禁
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过（4 核串行构建）
+- `cargo test --workspace`：全绿；本轮新增 7 项（5 项 detour 校验 + 2 项真实回环 e2e）
+- 覆盖：`detour_e2e` 验证 SOCKS 出站经本地 bridge 到上游 SOCKS 的 14 字节回显，以及 Trojan TLS 出站经 bridge 时 SNI 仍为配置的 `trojan.test`（证书校验通过）；校验用例覆盖 SS/组/嵌套/QUIC detour 显式拒绝

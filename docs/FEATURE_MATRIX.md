@@ -86,7 +86,7 @@
 | anytls（TLS + 多路复用） | protocol/anytls.rs | anovex-protocol | IMPLEMENTED | TESTED（lib + e2e） |
 | hysteria2 | protocol/hysteria2 | anovex-protocol/hysteria2.rs | IMPLEMENTED | TESTED（真 h3 认证 + TCPRequest 隧道 e2e） | 完整 | quinn+h3；ALPN hysteria；POST /auth status 233；TCP 裸 bi stream 0x401；UDP datagram UDPMessage；支持 `server_ports`/`hop_interval` 端口跳跃 |
 | tuic v5 | protocol/tuic | anovex-protocol/tuic.rs | IMPLEMENTED | TESTED（真 QUIC server 认证 + TCP bi stream + UDP datagram/native + UoT e2e） | 完整 | TUIC v5 SPEC：QUIC ALPN tuic-v5；TLS exporter 认证（label=UUID, context=password, 32B）；TCP `[05 01 ADDR]` bi stream；UDP native datagram + UoT（`udp_relay_mode=quic` / `udp_over_stream`）；心跳 `[05 04]`；cubic/new_reno/bbr 拥塞控制；支持 `zero_rtt_handshake`（0-RTT） |
-| shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；detour 内层协议链为全局待办 |
+| shadowtls v3（出站） | protocol/shadowtls | anovex-protocol/shadowtls.rs | IMPLEMENTED | TESTED（5 单测 + 真实 v3 server e2e：ClientHello HMAC/ServerHello KDF/XOR/HMAC 链回环） | v3 出站 | 手写 TLS1.3 ClientHello（session_id 尾 4B HMAC-SHA1 标签）；server_random 提取 + strict TLS1.3 检测；SHA256 KDF + XOR 混淆；双向 HMAC-SHA1 链记录层（replay-resistant）；仅 v3，v1/v2 显式拒绝；出站 `detour` 已打通，可作 VLESS/Trojan 内层链传输；decoy `hmacIgnore` 仍为待办 |
 | ssh（出站） | protocol/ssh | anovex-protocol/ssh.rs | IMPLEMENTED | TESTED（真 SSH server + SOCKS→ssh-out→direct-tcpip→origin e2e） | russh 0.65；password/private-key 认证、host key 固定、client_version；direct-tcpip channel 复用；UDP 显式不支持（对齐 sing-box） |
 | tor（出站） | outbound/tor | anovex-protocol/tor.rs | IMPLEMENTED | TESTED（mock Tor SocksPort：.onion 域名逐字透传 + TCP 桥接 + UDP 显式拒绝） | sing-box outbound/tor 语义：SOCKS5 到 Tor SocksPort（默认 9050），域名不在本地解析、交 Tor 端到端处理；executable_path/torrc 等字段配置对齐，进程监管交外部 supervisor |
 | wireguard（出站） | outbound/wireguard | anovex-protocol/wireguard.rs | IMPLEMENTED | TESTED（含独立实现生成的字节级握手向量：initiation/response/chain key/transport keys 全匹配；另有完整握手回环与 runtime 装配 e2e） | 标准 WireGuard 线格式：BLAKE2s-256/HMAC-BLAKE2s KDF、148B initiation + 92B response、MAC1（keyed BLAKE2s-128）与 MAC2/cookie reply 消费、零 psk2 语义；纯 Rust X25519 + ChaCha20-Poly1305 传输；与原生 peer 不互通的限制已消除；UDP 出站语义仍为单流隧道（sing-box 已移除 wireguard outbound） |
@@ -121,15 +121,16 @@
 | Clash 兼容 API + 内置 WebUI | adapter/clashapi + luci-app-anovex webui | anovex-api/clash + anovex-common/connection | IMPLEMENTED | TESTED（5 项 e2e：REST/鉴权/selector/连接追踪强关/WS + 系统端点真语义 + 浏览器实测） | 核心监控/控制真实数据；系统端点已赋真语义：POST /auth/refresh 轮换 secret 使旧 token 失效、/configs/backup 导出真配置、/mixin 覆盖合并入 backup、/core 报告唯一 anovex 核心并校验切换、PATCH /config 真实改运行 mode、/profiles CRUD 配置快照、/acl 规则可强关匹配活连接；WS hello/auth/subscribe/traffic/status/proxies/connections；DNS 引擎观测视图「DNS 引擎」接线 /dns/upstreams（上游统计+热门域名排名）与 /dns/queries（查询日志，视图形状对齐） |
 | 连接级观测（字节/生命周期/强关） | adapter/trafficcontrol | anovex-common/connection + route/TrackedUdpSession | IMPLEMENTED | TESTED（追踪真实 SOCKS 流量、字节计数、API 强关） | TrackedStream/TrackedUdpSession 统一接入 open_tcp/open_udp_session |
 | v2ray StatsService gRPC API | experimental/v2ray_api | anovex-api/v2ray + anovex-common/stats_registry | IMPLEMENTED | TESTED（gRPC client e2e：GetStats/QueryStats/ListStats/reset + 真实流量喂数） | 标准 StatsService（GetStats/QueryStats/ListStats），手写 protobuf over h2（无 tonic/prost/protoc）；按 inbound/outbound tag 累计 `>>>traffic>>>uplink/downlink`；reset/regex 语义 |
+| 出站 detour | outbounds[].detour | anovex-runtime/detour.rs + build.rs + anovex-option/validate.rs | IMPLEMENTED | TESTED（SOCKS 出站经 bridge 到本地上游 SOCKS 的真实回环 e2e；允许/拒绝/嵌套/QUIC 校验用例） | 本地 TCP bridge，支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH；单跳；组、QUIC 与 UDP-原生协议显式拒绝 |
 | CLI | cmd/ | IMPLEMENTED（run/check/convert/import/probe/takeover） |
 
 ## 2026-12-05 审计后的诚实边界（新增/变更）
 
 - `http` / `mixed` 入站的 `tls` 字段被校验接受但数据面没有 TLS acceptor，已改为校验期显式 `Unsupported`；`http` 出站 `tls/path/headers` 同样改为拒绝。
-- 出站 `detour`（除 DNS 自己的 `dns.servers[].detour`）在运行时没有 Dialer 支持，已改为校验期拒绝；依赖它的 `shadowtls`/`reality` 内层链因此不可用。
+- 出站 `detour` 已实现为本地 TCP bridge：协议拨号器连 `127.0.0.1` 桥，桥用 detour 出站连真实服务器，再由协议完成 TLS/WS/上层握手。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH（含其 TCP 承载的 UDP）；Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组及 QUIC 传输在校验期显式拒绝；仅单跳，嵌套 detour 拒绝。
 - 独立 `type = "reality"` 出站已拒绝；`vless.tls.reality` 的 TLS1.3 记录层 AAD/transcript 已修正，但仍无真实 Xray 服务端互通 e2e，uTLS 指纹为近似。
 - WireGuard/WARP 握手与注册为真实实现，但数据面是私有应用字节流隧道，不封装 IP，不能与 wg-quick / Cloudflare 边缘互通（TD-022）。
 - 出站 TLS 的 `certificate/certificate_path/client_certificate*/client_key*/min_version/max_version` 未接入协议栈，已改为显式拒绝（REALITY 强制 1.3 时版本字段除外）。
 - DNS 上游 `bind_interface/inet4_bind_address/inet6_bind_address/interface/headers`、全局 `independent_cache`、`log.output`、`experimental.clash_api.external_ui` 均显式拒绝。
-- `[testing]` 仍只有 `parallelism/timeout/history_capacity` 生效；`test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 未接线（TD-028）。
+- `[testing]` 的 `enabled/interval/test_url` 作为 urltest 默认值消费；`test_*`/`degraded_rtt_ms`/`unhealthy_loss_ratio` 无实现，已在校验期显式拒绝（TD-028 已关闭）。
 - 配置热加载没有组件级重建：任何真实变更都要求重启，ReloadConfig 不再对“软应用”报告成功。

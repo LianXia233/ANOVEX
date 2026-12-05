@@ -2,6 +2,7 @@
 //! configuration, then owns their lifecycle and graceful shutdown.
 
 pub mod build;
+mod detour;
 pub mod geo;
 pub mod recovery;
 
@@ -24,6 +25,14 @@ pub struct Runtime {
     recovery: Option<Arc<anovex_recovery::RecoveryEngine>>,
     shutdown: CancellationToken,
     tasks: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // Detached accept loops must not outlive a runtime that was never shut down explicitly
+        // (tests, reload paths).
+        self.built.detour_cancel.cancel();
+    }
 }
 
 impl std::fmt::Debug for Runtime {
@@ -431,6 +440,7 @@ impl Runtime {
     }
 
     pub fn shutdown(&self) {
+        self.built.detour_cancel.cancel();
         self.shutdown.cancel();
     }
 

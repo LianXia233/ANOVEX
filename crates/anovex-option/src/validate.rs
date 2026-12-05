@@ -1097,16 +1097,80 @@ impl Config {
                 }
             }
             if let Some(detour) = outbound_detour(outbound) {
-                // The runtime dialers return concrete `TcpStream`s, so an outbound detour cannot
-                // be honoured without a full stream-typed dialer refactor. Server-side chaining
-                // previously looked accepted but every outbound dialed directly.
-                return Err(ConfigError::unsupported(
-                    format!("outbounds[{}].detour", outbound.tag),
-                    format!(
-                        "outbound detour `{detour}` is not implemented in this build; \
-                         remove it or use a routing rule/selector instead"
-                    ),
-                ));
+                // The runtime dialers return concrete `TcpStream`s, so a detour is implemented by
+                // a loopback bridge that dials the real server through the detour outbound.
+                // Protocols whose UDP/QUIC paths bypass a byte stream (Shadowsocks, Hysteria2,
+                // TUIC, WireGuard/WARP, REALITY) cannot be tunnelled that way and stay rejected.
+                let tcp_carried = matches!(
+                    &outbound.kind,
+                    OutboundKind::Socks(_)
+                        | OutboundKind::Http(_)
+                        | OutboundKind::Vless(_)
+                        | OutboundKind::Trojan(_)
+                        | OutboundKind::Vmess(_)
+                        | OutboundKind::Naive(_)
+                        | OutboundKind::AnyTls(_)
+                        | OutboundKind::ShadowTls(_)
+                        | OutboundKind::Ssh(_)
+                );
+                if !tcp_carried {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}].detour", outbound.tag),
+                        format!(
+                            "outbound detour `{detour}` is only implemented for TCP-carried \
+                             protocols (socks/http/vless/trojan/vmess/naive/anytls/shadowtls/ssh); \
+                             use a routing rule or selector instead"
+                        ),
+                    ));
+                }
+                if matches!(
+                    &outbound.kind,
+                    OutboundKind::Vless(o)
+                        if o.transport
+                            .as_ref()
+                            .is_some_and(|t| t.transport_type == "quic")
+                ) || matches!(
+                    &outbound.kind,
+                    OutboundKind::Trojan(o)
+                        if o.transport
+                            .as_ref()
+                            .is_some_and(|t| t.transport_type == "quic")
+                ) {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}].detour", outbound.tag),
+                        "QUIC transport cannot be tunnelled through a TCP detour bridge",
+                    ));
+                }
+                let target = self
+                    .outbounds
+                    .iter()
+                    .find(|o| o.tag == detour)
+                    .ok_or_else(|| {
+                        ConfigError::invalid(
+                            format!("outbounds[{}].detour", outbound.tag),
+                            format!("unknown outbound `{detour}`"),
+                        )
+                    })?;
+                if matches!(
+                    &target.kind,
+                    OutboundKind::Selector(_)
+                        | OutboundKind::UrlTest(_)
+                        | OutboundKind::Fallback(_)
+                        | OutboundKind::LoadBalance(_)
+                ) {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}].detour", outbound.tag),
+                        format!(
+                            "detour target `{detour}` is a group; groups have no dialable server"
+                        ),
+                    ));
+                }
+                if outbound_detour(target).is_some() {
+                    return Err(ConfigError::unsupported(
+                        format!("outbounds[{}].detour", outbound.tag),
+                        "nested outbound detours are not implemented (only one bridge hop)",
+                    ));
+                }
             }
             let ignored_list: &[&str] = if matches!(&outbound.kind, OutboundKind::Vless(_)) {
                 &[
@@ -2734,7 +2798,7 @@ final = "direct"
     }
 
     #[test]
-    fn outbound_detour_is_rejected() {
+    fn outbound_detour_is_accepted() {
         let toml = r#"
 [[outbounds]]
 tag = "proxy"
@@ -2752,7 +2816,7 @@ type = "direct"
 [route]
 final = "direct"
 "#;
-        assert_eq!(unsupported_context(toml), "outbounds[proxy].detour");
+        Config::parse_str(toml).expect("TCP-carried outbound detour is supported");
     }
     #[test]
     fn rest_api_and_clash_api_ports_must_not_collide() {
@@ -2818,5 +2882,118 @@ final = "direct"
             Err(other) => panic!("expected Invalid, got {other:?}"),
             Ok(_) => panic!("tiny TUN MTU must be rejected"),
         }
+    }
+    #[test]
+    fn tcp_carried_outbound_detour_is_accepted() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "up"
+type = "http"
+server = "127.0.0.1"
+server_port = 8080
+detour = "direct"
+
+[route]
+final = "up"
+"#;
+        Config::parse_str(toml).expect("HTTP detour through a TCP outbound is supported");
+    }
+
+    #[test]
+    fn udp_outbound_detour_is_still_rejected() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "ss"
+type = "shadowsocks"
+server = "127.0.0.1"
+server_port = 8388
+method = "aes-256-gcm"
+password = "secret"
+detour = "direct"
+
+[route]
+final = "ss"
+"#;
+        assert_eq!(unsupported_context(toml), "outbounds[ss].detour");
+    }
+
+    #[test]
+    fn group_detour_target_is_rejected() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "sel"
+type = "selector"
+outbounds = ["direct"]
+detour = "direct"
+
+[route]
+final = "sel"
+"#;
+        assert_eq!(unsupported_context(toml), "outbounds[sel].detour");
+    }
+
+    #[test]
+    fn nested_outbound_detour_is_rejected() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "middle"
+type = "http"
+server = "127.0.0.1"
+server_port = 8080
+detour = "direct"
+
+[[outbounds]]
+tag = "outer"
+type = "http"
+server = "127.0.0.1"
+server_port = 8081
+detour = "middle"
+
+[route]
+final = "outer"
+"#;
+        assert_eq!(unsupported_context(toml), "outbounds[outer].detour");
+    }
+
+    #[test]
+    fn quic_transport_detour_is_rejected() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[outbounds]]
+tag = "trojan"
+type = "trojan"
+server = "127.0.0.1"
+server_port = 443
+password = "secret"
+detour = "direct"
+tls.enabled = true
+tls.insecure = true
+
+[outbounds.transport]
+type = "quic"
+
+[route]
+final = "trojan"
+"#;
+        assert_eq!(unsupported_context(toml), "outbounds[trojan].detour");
     }
 }

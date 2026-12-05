@@ -119,5 +119,5 @@
 - [ ] `TD-028` 接通 `[testing]` 其余旋钮；解决 `experimental.api` 与 `clash_api` 默认端口冲突。
 - [ ] `TD-029` Hysteria2/TUIC 入站会话超时与任务上限；AnyTLS 会话复用/padding；Naive padding。
 - [ ] `TD-030` TUN IPv6 平台地址/路由与按 mtu 计算 MSS/UDP 上限。
-- [ ] `TD-031` 出站 `detour` 的流式 Dialer 重构（当前显式拒绝）。
+- [x] `TD-031` 出站 `detour` 已用本地 TCP bridge 实现（单跳，TCP 承载协议），见 `anovex-runtime/src/detour.rs` 与 `detour_e2e`。
 - [ ] `TD-032` DoH/H3 detour 连接复用、DoT/TCP keep-alive。
