@@ -38,8 +38,10 @@ use anovex_route::outbound::{
 };
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
+use parking_lot::Mutex as SyncMutex;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Mutex};
 
 pub(crate) const TUIC_ALPN: &str = "tuic-v5";
@@ -192,7 +194,9 @@ struct TuicSession {
     conn: Connection,
     /// UoT mode only: routes server-initiated unidirectional streams (each carrying one
     /// UDP packet) to the association that owns the matching ASSOC_ID.
-    udp_stream_dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>>,
+    // Synchronous mutex: every critical section is a short map get/insert/remove with no
+    // `.await`, and it must be cleared from `Drop` (which cannot await a tokio Mutex).
+    udp_stream_dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -440,8 +444,8 @@ impl TuicOutbound {
         // In UoT (`udp_relay_mode=quic`) the server delivers UDP packets over
         // server-initiated unidirectional streams instead of datagrams. Spawn a demultiplexer
         // that reads each such stream and routes the packet to the association by ASSOC_ID.
-        let udp_stream_dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let udp_stream_dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>> =
+            Arc::new(SyncMutex::new(HashMap::new()));
         if self.udp_relay_mode == "quic" {
             let uot_conn = conn.clone();
             let uot_dispatch = Arc::clone(&udp_stream_dispatch);
@@ -464,11 +468,21 @@ impl TuicOutbound {
                         }
                         let assoc_id = u16::from_be_bytes([bytes[2], bytes[3]]);
                         let sender = {
-                            let map = dispatch.lock().await;
+                            let map = dispatch.lock();
                             map.get(&assoc_id).cloned()
                         };
                         if let Some(sender) = sender {
-                            let _ = sender.send(Bytes::from(bytes));
+                            // Drop the newest datagram on a full queue instead of blocking
+                            // the connection-wide demultiplexer or growing without bound.
+                            match sender.try_send(Bytes::from(bytes)) {
+                                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    tracing::debug!(
+                                        assoc_id,
+                                        "tuic UoT udp queue full, dropping datagram"
+                                    );
+                                }
+                            }
                         }
                     });
                 }
@@ -569,12 +583,11 @@ impl Outbound for TuicOutbound {
         let session = self.session().await?;
         let assoc_id = rand::random::<u16>();
         if self.udp_relay_mode == "quic" {
-            let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
-            session
-                .udp_stream_dispatch
-                .lock()
-                .await
-                .insert(assoc_id, tx);
+            // Bounded queue: UDP datagrams are lossy by nature, so dropping the newest
+            // packet under backpressure is preferable to unbounded memory growth when a
+            // consumer stalls. Capacity 256 buffers bursts without a heap time bomb.
+            let (tx, rx) = mpsc::channel::<Bytes>(256);
+            session.udp_stream_dispatch.lock().insert(assoc_id, tx);
             return Ok(Box::new(TuicUdpStreamSession {
                 conn: session.conn.clone(),
                 assoc_id,
@@ -745,17 +758,18 @@ struct TuicUdpStreamSession {
     assoc_id: u16,
     packet_id: AtomicU16,
     /// Per-association queue populated by the session's uni-stream demultiplexer.
-    rx: Mutex<mpsc::UnboundedReceiver<Bytes>>,
+    rx: Mutex<mpsc::Receiver<Bytes>>,
     fragments: Mutex<HashMap<u16, Fragment>>,
-    dispatch: Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<Bytes>>>>,
+    dispatch: Arc<SyncMutex<HashMap<u16, mpsc::Sender<Bytes>>>>,
 }
 
 impl Drop for TuicUdpStreamSession {
     fn drop(&mut self) {
         // Deregister this association so late packets are dropped rather than queued forever.
-        if let Ok(mut map) = self.dispatch.try_lock() {
-            map.remove(&self.assoc_id);
-        }
+        // A synchronous lock is used here (not `try_lock`) so a contended lock can never
+        // silently skip the removal, which previously leaked the assoc id and let late
+        // packets queue unboundedly on a sender with no consumer.
+        self.dispatch.lock().remove(&self.assoc_id);
         // TUIC Dissociate must travel over a uni stream in UoT mode (not a datagram). fire-and-forget.
         let mut msg = Vec::with_capacity(4);
         msg.put_u8(VERSION);

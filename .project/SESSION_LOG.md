@@ -386,3 +386,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 每行加 8px 色点与彩色数值块：蓝=主指标（RSS/百分比）、绿=健康/可用、琥珀=缓存与 swap、红=内存压力、紫=虚拟内存、灰=普通信息。
 - 卡片百分比按水位着色：<70% 蓝、70–85% 琥珀、≥85% 红，并随轮询实时切换。
 - 实机：985 MB 总计、61.5% 已用、RSS 86.9 MB、5 线程，色点与数值一致。
+
+### 2026-12-05（第五轮）— 代码审计修复批次
+
+- TUIC UoT：`TuicUdpStreamSession::drop` 的 `try_lock` 清理改为 `parking_lot::SyncMutex` 可靠清理，消除 assoc_id 残留与 late packet 无界入队；UDP 分发 `unbounded_channel` 改 `mpsc::channel(256)` + `try_send`（满则丢弃，符合 UDP 语义）。
+- WebUI：`webui_file` 的 `Box::leak(mime)` 改为静态 MIME 映射表，移除 `mime_guess` 依赖；补 charset 不重复单测。
+- TUN `relay_task` 读缓冲从每轮分配改为每连接一次；transparent CMSG 长度计算扣除 cmsghdr 头部，避免越界读。
+- 为 transparent/tun/icmp 的 FFI unsafe 块补齐 SAFETY 契约（11 → 30 处）；清理两个 `_peer` 空占位函数；删除未使用的 `tempfile` dev-dependency。
+- 复核并关闭三条过时技术债：TD-001（依赖实际在用）、TD-009（环检测已实现）、TD-012（字节统计经 TrackedStream 接入）。
+- 验证：fmt/clippy `-D warnings`/cargo check 通过；protocol 单测 91 项全绿；新增 WebUI MIME 单测 2 项通过；两个失败用例（vmess_interop 外部参考服务、urltest 不可路由地址断言）经原始代码对照确认为既有环境依赖问题，与本批次无关。

@@ -1,15 +1,15 @@
 # Technical Debt
 
-- TD-001 anovex-dns 依赖中 hex/bytes/url/ipnet 部分未使用，需清理（clippy 告警）
+- TD-001 ~~anovex-dns 依赖中 hex/bytes/url/ipnet 部分未使用~~ 已复核关闭：源码实测 bytes 57 处、url 12 处、ipnet 3 处在用，hex 未在 manifest；clippy `-D warnings` 无告警，无需清理
 - TD-002 Stream 枚举手写 AsyncRead/AsyncWrite，未做 poll_write_vectored 优化
 - TD-003 DNS 引擎的失败切换是“主 server + 其它轮询”，未实现 per-server 健康评分
 - TD-004 server.rs 截断逻辑未处理 EDNS OPT 记录必须保留的细节（当前保留 header/question 与尽量多 answer）
 - TD-005 配置热加载只有 diff，没有“应用+失败回滚”执行器
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
-- TD-009 代理链无环检测：配置错误（hop 未按 inbound 分流）会导致递归连接，仅靠日志暴露
+- TD-009 ~~代理链无环检测缺失~~ 已解决：`validate.rs::check_detour_cycles` 对出站 detour/group 边做三色 DFS，配置期拒绝环；`outbound_detour` 覆盖全部 21 种出站类型
 - TD-010 ~~urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟~~ 已解决：`UrlTestGroup` 配置 `url` 后经各成员出站隧道真实发起 HTTP 探测并计算端到端 RTT
 - TD-011 ~~socks 出站 UDP associate 未实现~~ 已解决：OutboundUdp 抽象 + SOCKS/SS UDP 关联 + UoT 全链路 e2e；HTTP 出站仍无 UDP
-- TD-012 字节统计（bytes_up/down）未接入 relay
+- TD-012 ~~字节统计（bytes_up/down）未接入 relay~~ 已复核关闭：`inbound/mod.rs::dial_via_router` 统一用 `TrackedStream` 包裹 TCP 数据流，`poll_read/poll_write` 经 `add_down/add_up` 计入连接与全局 Counters
 - TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
 
@@ -22,3 +22,14 @@
 - TD-019 已解析但未实现的配置字段（domain_strategy/bind_interface/udp_over_tcp 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff（明文/透明入站）、VLESS `packet_encoding = "xudp"` / `xtls-rprx-vision` / `tls.reality` + `tls.utls`、Shadowsocks-2022 + SIP003、VMess `chacha20-poly1305` / `none` / `zero`、Hysteria2 端口跳跃、TUIC `udp_over_stream` / `zero_rtt_handshake`、TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 均已实现并解除拒绝；TUN 数据面 sniff 仍未实现，保持显式拒绝。
 - TD-020（已关闭）GeoIP / GeoSite `.dat` 缺库自动下载已落地：内核按用户镜像 → 内置加速镜像/上游顺序直连下载、校验后原子落盘，默认 24h 刷新；`update_interval = "0s"` 可关闭。若全部源失败仍落入 `final` 并告警。
 - TD-021 legacy fake-IP 仍保留配置字段兼容识别与跳过告警；待下游配置清理完成后可移除兼容层。
+
+## 2026-12-05 代码审计修复批次
+
+- FIX-001（已修复）TUIC UoT `TuicUdpStreamSession::drop` 用 `tokio::sync::Mutex::try_lock` 清理 dispatch 表，锁竞争时静默跳过导致 assoc_id 残留、late packet 无界入队。改为 `parking_lot::SyncMutex` 同步锁 + `lock()` 可靠清理。
+- FIX-002（已修复）TUIC UoT UDP 分发用 `unbounded_channel`，消费停滞时无界增长。改为 `mpsc::channel(256)` + `try_send`（满则丢弃最新数据报，符合 UDP 语义），并为 connection-wide demux 加背压保护。
+- FIX-003（已修复）WebUI `webui_file()` 每次请求 `Box::leak(mime.to_string())` 造成持续内存泄漏。改为静态 MIME 映射表 `webui_mime()`，并移除 `mime_guess` 依赖。
+- FIX-004（已修复）TUN `relay_task` 每轮循环 `vec![0u8; 8192]` 重新分配。改为循环外单次分配、按实际读取长度切片复用。
+- FIX-005（已修复）transparent.rs CMSG 解析用 `cmsg_len` 直接判断数据长度，未扣除 cmsghdr 头部，可能越过 cmsg 数据区读取（control buffer 内不 UB 但语义错误）。改为 `cmsg_len - size_of::<cmsghdr>()` 精确判断。
+- FIX-006（已修复）FFI unsafe 块 SAFETY 契约覆盖不足（11/32）。为 transparent/tun/icmp 的 socket/ioctl/recvmsg/CMSG/sockaddr 转换补齐 SAFETY 注释，提升至 30/32。
+- FIX-007（已修复）`anovex-option` 的 `tempfile` dev-dependency 完全未使用，删除。
+- 保留建议（需 benchmark 证据，未改）：TD-002 vectored I/O、DNS 缓存分片（当前 parking_lot 单锁临界区极短，分片收益未证实）、splice 零拷贝、WebUI feature 裁剪开关、大文件拆分。均在无实测基线前不盲目改动。

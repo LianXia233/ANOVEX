@@ -1,8 +1,6 @@
 //! HTTP proxy inbound: CONNECT tunnels and absolute-form forwarding (HTTP/1.1).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anovex_common::addr::SocksAddr;
 use async_trait::async_trait;
@@ -256,6 +254,3 @@ fn host_to_socks(host: &str, port: u16) -> SocksAddr {
         Err(_) => SocksAddr::new_domain(host, port),
     }
 }
-
-#[allow(dead_code)]
-fn _peer(_: SocketAddr, _: Duration) {}

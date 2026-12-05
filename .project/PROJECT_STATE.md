@@ -22,5 +22,6 @@
   - 路由规则、selector/urltest/loadbalance/fallback（含 UDP session 委托）、Geo 缺库告警、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
 - 当前主要缺陷：入站 shadowtls/ssh 未实现（PLANNED）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard 不主动发 cookie reply（仅消费）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 全部下载源不可用时规则不命中并落入 final（已逐源告警）
-- 最近更新日期：2026-12-04
+- 最近更新日期：2026-12-05
+- 2026-12-05 审计修复：TUIC UoT 会话表泄漏 + unbounded 队列修复（改 parking_lot 同步锁 + bounded channel/try_send）；WebUI MIME 静态映射消除 Box::leak 并移除 mime_guess；TUN relay 读缓冲循环外复用；transparent CMSG 长度校验修正；FFI SAFETY 契约 11→30；清理 `_peer` 占位与未用 tempfile；复核关闭 TD-001/009/012。fmt/clippy/check 通过，protocol 单测 91 项全绿。
 - 下一步开发方向：入站 shadowtls v3 → 入站 ssh → 接口/网络类型匹配数据源；按需补齐 Geo 数据自动发现

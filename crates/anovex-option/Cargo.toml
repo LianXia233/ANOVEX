@@ -15,6 +15,3 @@ thiserror.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 url.workspace = true
-
-[dev-dependencies]
-tempfile = "3"

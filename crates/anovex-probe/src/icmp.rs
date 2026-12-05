@@ -103,6 +103,9 @@ pub async fn ping(
 fn recv_raw(socket: &Socket, buf: &mut [u8]) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
     let fd = socket.as_raw_fd();
+    // SAFETY: `fd` is a live raw ICMP socket owned by `socket`, which outlives this call.
+    // `buf` is a valid writable slice and we pass its exact length, so recv writes only
+    // within its bounds; the returned byte count is at most buf.len().
     let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
     if n < 0 {
         Err(io::Error::last_os_error())

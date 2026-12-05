@@ -756,6 +756,10 @@ async fn relay_task(
             return;
         }
     };
+    // Allocate the read buffer once per connection instead of once per loop iteration.
+    // The `read` future is cancelled by `select!` when the write side wins, but the
+    // backing buffer is borrowed (not moved) and remains valid across iterations.
+    let mut read_buf = vec![0u8; 8192];
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -768,15 +772,15 @@ async fn relay_task(
                 }
             }
             result = async {
-                let mut buf = vec![0u8; 8192];
-                match stream.read(&mut buf).await {
-                    Ok(n) => Ok(buf[..n].to_vec()),
+                match stream.read(&mut read_buf).await {
+                    Ok(n) => Ok(n),
                     Err(e) => Err(e),
                 }
             } => {
                 match result {
-                    Ok(chunk) if !chunk.is_empty() => {
-                        if from_tx.send(chunk).await.is_err() { break; }
+                    Ok(n) if n > 0 => {
+                        // Copy only the bytes actually read into the channel payload.
+                        if from_tx.send(read_buf[..n].to_vec()).await.is_err() { break; }
                     }
                     _ => break,
                 }

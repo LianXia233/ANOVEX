@@ -247,6 +247,10 @@ impl TransparentInbound {
 fn set_transparent(socket: &Socket) -> bool {
     // IP_TRANSPARENT=19 on Linux; use the universal setsockopt via libc.
     let one: libc::c_int = 1;
+    // SAFETY: `socket.as_raw_fd()` is a valid, owned socket fd for the duration of this
+    // call. `&one` points to a live `c_int` with the exact optlen we pass, and
+    // IP_TRANSPARENT's value is a `c_int` on Linux, so the kernel reads exactly the
+    // initialized bytes we provide. setsockopt does not retain the pointer.
     let rc = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -268,6 +272,10 @@ fn set_transparent(_socket: &Socket) -> bool {
 fn enable_orig_dst(socket: &Socket) {
     // IP_RECVORIGDSTADDR=20 (IPv4), IPV6_RECVORIGDSTADDR=74 on Linux.
     let one: libc::c_int = 1;
+    // SAFETY: valid owned socket fd; `&one` is a live `c_int` of exactly optlen bytes and
+    // IP_RECVORIGDSTADDR expects a `c_int` flag. The kernel copies the value and does not
+    // retain the pointer. A non-zero return is intentionally ignored: the destination is
+    // optional and callers fall back gracefully when no cmsg arrives.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -294,12 +302,16 @@ fn recv_from_orig_dst(
     use std::os::fd::AsFd;
 
     let mut buf = [0u8; 64 * 1024];
+    // SAFETY: `sockaddr_storage` is a plain-old-data C struct; all-zero bytes are a valid
+    // initialized value (sa_family=AF_UNSPEC). It is fully overwritten by recvmsg before use.
     let mut addr_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut control = [0u8; 256];
     let mut iov = [libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     }];
+    // SAFETY: `msghdr` is POD; zeroed is a valid initialized value. All pointer fields are
+    // set to live locals below before recvmsg reads them, and the locals outlive the call.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut addr_storage as *mut _ as *mut libc::c_void;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -308,6 +320,9 @@ fn recv_from_orig_dst(
     msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
     msg.msg_controllen = control.len() as _;
 
+    // SAFETY: the fd is a live UDP socket; `msg` points to a fully initialized header whose
+    // msg_name/msg_iov/msg_control reference live buffers of the advertised lengths. recvmsg
+    // writes only within those buffers and returns the received byte count.
     let n = unsafe { libc::recvmsg(socket.as_fd().as_raw_fd(), &mut msg, 0) };
     if n < 0 {
         return Err(std::io::Error::last_os_error());
@@ -320,14 +335,28 @@ fn recv_from_orig_dst(
     })?;
 
     // Walk control messages for the original destination.
+    // SAFETY for the CMSG walk: `msg` was filled by the recvmsg call above; its
+    // msg_control points at the live, initialized `control` buffer of `msg_controllen`
+    // bytes. CMSG_FIRSTHDR/CMSG_NXTHDR only ever return pointers into that buffer (or
+    // null), so dereferencing a non-null header reads initialized kernel-written data.
     let mut original = None;
     let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     while !cmsg.is_null() {
+        // SAFETY: non-null cmsg points to a valid cmsghdr inside `control`, as guaranteed
+        // by CMSG_FIRSTHDR/NXTHDR operating on the just-received msghdr.
         let c = unsafe { &*cmsg };
+        // SAFETY: CMSG_DATA returns a pointer to this cmsg's payload within `control`.
         let data = unsafe { libc::CMSG_DATA(cmsg) };
+        // `cmsg_len` includes the cmsghdr; subtract it to get the real payload length
+        // before reading. Using cmsg_len directly could read past this cmsg's payload.
+        let payload_len =
+            (c.cmsg_len as usize).saturating_sub(std::mem::size_of::<libc::cmsghdr>());
         if c.cmsg_level == libc::SOL_IP && c.cmsg_type == 20 {
             // struct in_addr + sin_port laid out as sockaddr_in without family.
-            if c.cmsg_len as usize >= std::mem::size_of::<libc::in_addr>() + 2 {
+            // SAFETY: payload_len >= 6 guarantees data[0..6] is inside this cmsg's
+            // kernel-written payload; `octets` is a live 4-byte destination and the
+            // source range is non-overlapping with it.
+            if payload_len >= std::mem::size_of::<libc::in_addr>() + 2 {
                 let port = u16::from_be_bytes(unsafe { [*(data), *(data.add(1))] });
                 let mut octets = [0u8; 4];
                 unsafe { std::ptr::copy_nonoverlapping(data.add(2), octets.as_mut_ptr(), 4) };
@@ -336,14 +365,18 @@ fn recv_from_orig_dst(
             }
         } else if c.cmsg_level == libc::SOL_IPV6
             && c.cmsg_type == 74
-            && c.cmsg_len as usize >= std::mem::size_of::<libc::in6_addr>() + 2
+            && payload_len >= std::mem::size_of::<libc::in6_addr>() + 2
         {
+            // SAFETY: payload_len >= 18 guarantees data[0..18] is inside this cmsg's
+            // kernel-written payload; `octets` is a live, non-overlapping 16-byte dest.
             let port = u16::from_be_bytes(unsafe { [*(data), *(data.add(1))] });
             let mut octets = [0u8; 16];
             unsafe { std::ptr::copy_nonoverlapping(data.add(2), octets.as_mut_ptr(), 16) };
             let ip = std::net::Ipv6Addr::from(octets);
             original = Some(SocketAddr::from((ip, port)));
         }
+        // SAFETY: cmsg is a valid header returned by CMSG_FIRSTHDR/NXTHDR for `msg`;
+        // NXTHDR advances within the same control buffer or returns null.
         cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
     }
 
@@ -373,11 +406,17 @@ fn recv_from_orig_dst(
 fn sockaddr_to_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
     match storage.ss_family as libc::c_int {
         libc::AF_INET => {
+            // SAFETY: ss_family == AF_INET means recvmsg wrote a sockaddr_in into this
+            // sockaddr_storage. sockaddr_in is smaller and no stricter aligned than
+            // sockaddr_storage, and the reference is used only within this scope.
             let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
             let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
             Some(SocketAddr::from((ip, u16::from_be(sin.sin_port))))
         }
         libc::AF_INET6 => {
+            // SAFETY: ss_family == AF_INET6 means recvmsg wrote a sockaddr_in6 into this
+            // sockaddr_storage. sockaddr_in6 is no larger or stricter-aligned than
+            // sockaddr_storage, and the reference is used only within this scope.
             let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
             let ip = std::net::Ipv6Addr::from(sin.sin6_addr.s6_addr);
             Some(SocketAddr::from((ip, u16::from_be(sin.sin6_port))))

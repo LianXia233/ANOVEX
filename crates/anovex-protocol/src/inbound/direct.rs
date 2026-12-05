@@ -97,6 +97,3 @@ impl DirectInbound {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _peer(_: std::net::SocketAddr) {}

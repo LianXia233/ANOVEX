@@ -27,7 +27,6 @@ tracing.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 include_dir = "0.7"
-mime_guess = "2"
 h2.workspace = true
 http.workspace = true
 bytes.workspace = true

@@ -113,6 +113,8 @@ mod linux {
     /// Natively configure interface MTU, 10.99.0.1/30 IPv4 address, and IFF_UP via ioctl
     /// so the TUN device is immediately usable without calling external `ip` commands.
     fn configure_interface(name: &str, mtu: usize) {
+        // SAFETY: plain socket(2) with constant AF_INET/SOCK_DGRAM/0 arguments; the
+        // returned fd is owned by this function and closed on every exit path below.
         let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if sock < 0 {
             return;
@@ -123,6 +125,9 @@ mod linux {
         }
 
         // 1. Set MTU (SIOCSIFMTU = 0x8922)
+        // SAFETY: `ifr` is a zeroed, fully initialized ifreq whose ifr_name is a NUL-padded
+        // interface name and ifru_mtu is initialized. `sock` is the live socket owned above.
+        // ioctl reads/writes only within `ifr` and does not retain the pointer.
         unsafe {
             let mut ifr: libc::ifreq = std::mem::zeroed();
             ifr.ifr_name = req_name;
@@ -131,6 +136,9 @@ mod linux {
         }
 
         // 2. Set IPv4 address 10.99.0.1 (SIOCSIFADDR = 0x8916)
+        // SAFETY: `ifr` is a zeroed ifreq with a valid ifr_name; we write an initialized
+        // sockaddr_in into its ifru_addr union slot via the sockaddr pointer cast, which
+        // is exactly the layout the kernel expects for SIOCSIFADDR. `sa` outlives the write.
         unsafe {
             let mut ifr: libc::ifreq = std::mem::zeroed();
             ifr.ifr_name = req_name;
@@ -145,6 +153,8 @@ mod linux {
         }
 
         // 3. Set IPv4 netmask 255.255.255.252 (/30) (SIOCSIFNETMASK = 0x891c)
+        // SAFETY: same as above — `ifr` is a zeroed ifreq with valid ifr_name and we write
+        // an initialized sockaddr_in into ifru_netmask, the layout SIOCSIFNETMASK expects.
         unsafe {
             let mut ifr: libc::ifreq = std::mem::zeroed();
             ifr.ifr_name = req_name;
@@ -159,6 +169,9 @@ mod linux {
         }
 
         // 4. Bring interface UP + RUNNING (SIOCGIFFLAGS / SIOCSIFFLAGS)
+        // SAFETY: `ifr` is a zeroed, live ifreq with valid ifr_name; SIOCGIFFLAGS fills its
+        // flag slot, we OR in IFF_UP|IFF_RUNNING, and SIOCSIFFLAGS writes it back. `sock`
+        // is the owned live socket; close(sock) runs exactly once at the end of this block.
         unsafe {
             let mut ifr: libc::ifreq = std::mem::zeroed();
             ifr.ifr_name = req_name;

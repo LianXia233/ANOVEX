@@ -186,13 +186,35 @@ pub async fn serve(
 /// Embedded ANOVEX WebUI assets, compiled into the binary for a self-contained core.
 static WEBUI: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/webui");
 
+/// Returns the MIME type for a known WebUI asset extension.
+///
+/// The embedded asset set is fixed and tiny; a static table avoids both a runtime
+/// dependency on `mime_guess` and the per-request heap allocation (previously leaked
+/// via `Box::leak`) needed to turn its result into a `&'static str`.
+fn webui_mime(path: &str) -> &'static str {
+    let ext = path.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "map" => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Serves a single embedded WebUI asset by its relative path.
 fn webui_file(path: &str) -> Option<(&'static [u8], &'static str)> {
     let file = WEBUI.get_file(path)?;
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    // Leak the mime string to obtain a 'static str; the set is tiny and fixed.
-    let mime: &'static str = Box::leak(mime.essence_str().to_string().into_boxed_str());
-    Some((file.contents(), mime))
+    Some((file.contents(), webui_mime(path)))
 }
 
 /// Serves the WebUI index document.
@@ -237,7 +259,7 @@ pub fn clash_router(state: Arc<clash::ClashState>) -> axum::Router {
                     .into_response();
             }
             match webui_file(clean) {
-                Some((bytes, mime)) => with_content_type(bytes, &format!("{mime}; charset=utf-8")),
+                Some((bytes, mime)) => with_content_type(bytes, mime),
                 None => (StatusCode::NOT_FOUND, "not found").into_response(),
             }
         },
@@ -271,4 +293,35 @@ pub async fn serve_clash(
     axum::serve(listener, clash_router(state))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webui_mime_maps_known_assets_without_allocation() {
+        assert!(webui_mime("app.js").starts_with("application/javascript"));
+        assert!(webui_mime("style.css").starts_with("text/css"));
+        assert!(webui_mime("index.html").starts_with("text/html"));
+        assert_eq!(webui_mime("favicon.png"), "image/png");
+        assert_eq!(webui_mime("font.woff2"), "font/woff2");
+        assert_eq!(webui_mime("data.SVG"), "image/svg+xml");
+        assert_eq!(webui_mime("unknown.bin"), "application/octet-stream");
+        assert_eq!(webui_mime("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn webui_mime_never_duplicates_charset() {
+        // The handler passes the returned value directly to the Content-Type header, so
+        // the string must already be a complete header value (no caller-side appending).
+        for path in ["app.js", "style.css", "index.html", "data.json"] {
+            let mime = webui_mime(path);
+            assert_eq!(
+                mime.matches("charset=").count(),
+                1,
+                "path={path}, mime={mime}"
+            );
+        }
+    }
 }
