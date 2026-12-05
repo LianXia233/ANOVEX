@@ -1,9 +1,10 @@
 //! DNS over HTTPS server (RFC 8484): GET `?dns=` and POST `application/dns-message`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -27,7 +28,7 @@ struct DohGet {
     dns: String,
 }
 
-async fn answer(state: &DohState, body: &[u8]) -> Response {
+async fn answer(state: &DohState, body: &[u8], client: Option<SocketAddr>) -> Response {
     let query = match Message::parse(body) {
         Ok(query) => query,
         Err(e) => {
@@ -39,7 +40,8 @@ async fn answer(state: &DohState, body: &[u8]) -> Response {
         inbound: Some(state.inbound_tag.as_str()),
         network: Some("https"),
         query_type: query.question().map(|q| q.qtype.code()),
-        ..Default::default()
+        source_ip: client.map(|a| a.ip()),
+        source_port: client.map(|a| a.port()),
     };
     let response = state.engine.handle(&query, &meta).await;
     let bytes = response.to_bytes();
@@ -51,19 +53,27 @@ async fn answer(state: &DohState, body: &[u8]) -> Response {
     res
 }
 
-async fn get_query(State(state): State<Arc<DohState>>, Query(params): Query<DohGet>) -> Response {
+async fn get_query(
+    State(state): State<Arc<DohState>>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    Query(params): Query<DohGet>,
+) -> Response {
     let decoded = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(params.dns) {
         Ok(bytes) => bytes,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid base64url").into_response(),
     };
-    answer(&state, &decoded).await
+    answer(&state, &decoded, Some(client)).await
 }
 
-async fn post_query(State(state): State<Arc<DohState>>, body: Bytes) -> Response {
+async fn post_query(
+    State(state): State<Arc<DohState>>,
+    ConnectInfo(client): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Response {
     if body.len() > 65535 {
         return (StatusCode::PAYLOAD_TOO_LARGE, "dns message too large").into_response();
     }
-    answer(&state, &body).await
+    answer(&state, &body, Some(client)).await
 }
 
 pub fn router(state: Arc<DohState>, path: &str) -> Router {
@@ -85,7 +95,10 @@ pub async fn serve(
         engine,
         inbound_tag,
     });
-    axum::serve(listener, router(state, &path))
-        .with_graceful_shutdown(async move { shutdown.cancelled().await })
-        .await
+    axum::serve(
+        listener,
+        router(state, &path).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+    .await
 }

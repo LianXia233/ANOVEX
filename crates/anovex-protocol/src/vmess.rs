@@ -26,6 +26,8 @@ use anovex_route::outbound::{
 use async_trait::async_trait;
 use md5::Md5;
 use sha2::{Digest, Sha256};
+use sha3::digest::{ExtendableOutput, XofReader};
+use sha3::{Shake128, Shake128Reader};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -903,6 +905,39 @@ impl AsyncWrite for ChunkWriter {
 }
 
 /// Chunk reader for the other direction.
+/// Xray/v2ray chunk-size mask + global padding generator (`SHAKE128(bodyIV)` stream).
+struct ShakeSizeParser {
+    reader: Shake128Reader,
+}
+
+impl ShakeSizeParser {
+    fn new(seed: &[u8; 16]) -> Self {
+        let mut hasher = Shake128::default();
+        sha3::digest::Update::update(&mut hasher, seed);
+        Self {
+            reader: hasher.finalize_xof(),
+        }
+    }
+
+    fn next(&mut self) -> u16 {
+        let mut buf = [0u8; 2];
+        self.reader.read(&mut buf);
+        u16::from_be_bytes(buf)
+    }
+
+    fn padding_len(&mut self) -> usize {
+        self.next() as usize % 64
+    }
+
+    fn decode(&mut self, masked: [u8; 2]) -> u16 {
+        self.next() ^ u16::from_be_bytes(masked)
+    }
+
+    fn encode(&mut self, size: u16) -> [u8; 2] {
+        (self.next() ^ size).to_be_bytes()
+    }
+}
+
 pub struct ChunkReader {
     inner: OwnedReadHalf,
     key: [u8; 16],
@@ -1472,6 +1507,10 @@ pub struct SplitChunkReader<R> {
     /// See [`ChunkReader::pending_len`].
     pending_len: [u8; 2],
     pending_len_filled: usize,
+    mask: Option<ShakeSizeParser>,
+    padding: bool,
+    /// Decoded (total length, padding length) for the current pending length field.
+    decoded: Option<(usize, usize)>,
 }
 
 impl<R> SplitChunkReader<R> {
@@ -1494,7 +1533,18 @@ impl<R> SplitChunkReader<R> {
             pending_filled: 0,
             pending_len: [0u8; 2],
             pending_len_filled: 0,
+            mask: None,
+            padding: false,
+            decoded: None,
         }
+    }
+
+    /// Enables Xray-compatible chunk masking (0x04) and global padding (0x08). `seed` is the
+    /// request body IV for the request direction / response body IV for the response direction.
+    pub fn with_masking(mut self, seed: &[u8; 16], padding: bool) -> Self {
+        self.mask = Some(ShakeSizeParser::new(seed));
+        self.padding = padding;
+        self
     }
 
     /// Makes this reader consume the VMess response header before the first chunk.
@@ -1513,6 +1563,8 @@ pub struct SplitChunkWriter<W> {
     out: Vec<u8>,
     /// Bytes accepted by a poll_write that returned Pending; the retry only drains them.
     pending: Option<usize>,
+    mask: Option<ShakeSizeParser>,
+    padding: bool,
 }
 
 impl<W> SplitChunkWriter<W> {
@@ -1529,7 +1581,16 @@ impl<W> SplitChunkWriter<W> {
             counter: 0,
             out: Vec::new(),
             pending: None,
+            mask: None,
+            padding: false,
         }
+    }
+
+    /// Enables Xray-compatible chunk masking/global padding for this write direction.
+    pub fn with_masking(mut self, seed: &[u8; 16], padding: bool) -> Self {
+        self.mask = Some(ShakeSizeParser::new(seed));
+        self.padding = padding;
+        self
     }
 }
 
@@ -1599,22 +1660,44 @@ where
             // NOTE: `pending_len_filled` is reset only after the chunk body is fully consumed.
             // Resetting it here would make a `Poll::Pending` during the body read re-enter this
             // loop and consume the *next* chunk's length, desynchronising the stream.
-            let len_buf = this.pending_len;
-            // Sealed length: plaintext + AEAD tag.
-            let len = u16::from_be_bytes(len_buf) as usize;
-            if len == 0 {
+            // Padding is generated before the size mask (same order as v2ray's readSize).
+            let (total, padding) = if let Some(cached) = this.decoded {
+                cached
+            } else {
+                let padding = if this.padding {
+                    this.mask
+                        .as_mut()
+                        .expect("padding requires a size parser")
+                        .padding_len()
+                } else {
+                    0
+                };
+                let len = match this.mask.as_mut() {
+                    Some(mask) => mask.decode(this.pending_len) as usize,
+                    None => u16::from_be_bytes(this.pending_len) as usize,
+                };
+                this.decoded = Some((len, padding));
+                (len, padding)
+            };
+            let tag = this.cipher.tag_len();
+            if total == 0 || (this.mask.is_some() && total == tag + padding) {
                 this.eof = true;
                 return Poll::Ready(Ok(()));
             }
-            // The length field carries the *sealed* size (plaintext + AEAD tag), so a peer that
-            // fills a full 2^14 plaintext chunk legitimately sends MAX_CHUNK + tag bytes.
-            if len > MAX_CHUNK + this.cipher.tag_len() {
+            if padding > total || total < tag + padding {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vmess chunk shorter than padding/tag",
+                )));
+            }
+            // The length field carries sealed payload + clear-text padding.
+            if total > MAX_CHUNK + tag + 64 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "vmess chunk too large",
                 )));
             }
-            let total = len;
+            let cipher_len = total - padding;
             if this.pending_sealed.len() != total {
                 this.pending_sealed = vec![0u8; total];
                 this.pending_filled = 0;
@@ -1637,10 +1720,11 @@ where
             let sealed = std::mem::take(&mut this.pending_sealed);
             this.pending_filled = 0;
             this.pending_len_filled = 0;
+            this.decoded = None;
             let mut nonce = [0u8; 12];
             nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
             nonce[2..].copy_from_slice(&this.iv[2..12]);
-            let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed)?;
+            let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed[..cipher_len])?;
             this.counter = this.counter.wrapping_add(1);
             this.plain = plain;
             this.pos = 0;
@@ -1677,10 +1761,28 @@ where
         nonce[2..].copy_from_slice(&this.iv[2..12]);
         let sealed = seal_chunk(this.cipher, &this.key, &nonce, &buf[..take])?;
         this.counter = this.counter.wrapping_add(1);
-        // Length field carries the sealed length (plaintext + AEAD tag).
-        this.out
-            .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
+        // v2ray's writer draws the padding length first, then masks (sealed + padding).
+        let padding_len = if this.padding {
+            this.mask
+                .as_mut()
+                .expect("padding requires a size parser")
+                .padding_len()
+        } else {
+            0
+        };
+        let total = sealed.len() + padding_len;
+        let size_bytes = match this.mask.as_mut() {
+            Some(mask) => mask.encode(total as u16),
+            None => (total as u16).to_be_bytes(),
+        };
+        this.out.extend_from_slice(&size_bytes);
         this.out.extend_from_slice(&sealed);
+        if padding_len > 0 {
+            let mut padding = vec![0u8; padding_len];
+            use rand::RngCore;
+            rand::thread_rng().fill_bytes(&mut padding);
+            this.out.extend_from_slice(&padding);
+        }
         this.pending = Some(take);
         match self.as_mut().poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
@@ -1706,12 +1808,32 @@ where
             }
         }
         let this = self.as_mut().get_mut();
-        match Pin::new(&mut this.inner).poll_write(cx, &[0u8, 0u8]) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(_)) => {}
+        // EOF chunk: size = tag length + padding (no payload); padding is sent in clear.
+        let padding_len = if this.padding {
+            this.mask
+                .as_mut()
+                .expect("padding requires a size parser")
+                .padding_len()
+        } else {
+            0
+        };
+        let eof_size = this.cipher.tag_len() + padding_len;
+        let size_bytes = match this.mask.as_mut() {
+            Some(mask) => mask.encode(eof_size as u16),
+            None => (eof_size as u16).to_be_bytes(),
+        };
+        this.out.extend_from_slice(&size_bytes);
+        if padding_len > 0 {
+            let mut padding = vec![0u8; padding_len];
+            use rand::RngCore;
+            rand::thread_rng().fill_bytes(&mut padding);
+            this.out.extend_from_slice(&padding);
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        match self.as_mut().poll_drain(cx)? {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(()) => {}
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -1954,5 +2076,58 @@ mod tests {
     fn checksum_and_fnv() {
         assert_eq!(fnv1a(b""), 0x811c9dc5);
         assert_eq!(crc32(b"123456789"), 0xcbf43926);
+    }
+    #[tokio::test]
+    async fn chunk_masking_matches_reference_vector() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (read_half, write_half) = tokio::io::split(client);
+        drop(read_half);
+        let mut writer =
+            SplitChunkWriter::with_cipher(write_half, [0u8; 16], [0u8; 16], VmessCipher::None)
+                .with_masking(&[0u8; 16], false);
+        let task = tokio::spawn(async move {
+            writer.write_all(b"abc").await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut wire = Vec::new();
+        server.read_to_end(&mut wire).await.unwrap();
+        task.await.unwrap();
+        // SHAKE128(16 zero bytes) stream: 8f8e 4f61; sizes are XOR-masked.
+        assert_eq!(
+            wire,
+            hex_bytes("8f8d6162634f61"),
+            "masked chunk framing must match the v2ray wire layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn masked_padding_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, sw) = tokio::io::split(server);
+        drop((cr, sw));
+        let mut writer = SplitChunkWriter::with_cipher(cw, [7u8; 16], [9u8; 16], VmessCipher::None)
+            .with_masking(&[3u8; 16], true);
+        let mut reader = SplitChunkReader::with_cipher(sr, [7u8; 16], [9u8; 16], VmessCipher::None)
+            .with_masking(&[3u8; 16], true);
+        let payload: Vec<u8> = (0..200).map(|i| i as u8).collect();
+        let expected = payload.clone();
+        let task = tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 }

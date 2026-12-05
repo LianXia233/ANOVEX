@@ -239,6 +239,12 @@ mod linux {
                 return Err(TunError::Ioctl(io::Error::last_os_error()));
             }
             configure_interface(&config.name, config.mtu);
+            // Stable ULA for the IPv6 side of the userspace stack. Kernel routes for it are
+            // installed by the policy-route step below; failure only means IPv6 is unavailable.
+            let v6: [u8; 16] = std::net::Ipv6Addr::new(0xfd00, 0x99, 0, 0, 0, 0, 0, 1).octets();
+            if let Err(e) = crate::netlink::add_ipv6_address(&config.name, v6, 126) {
+                tracing::debug!(interface = %config.name, error = %e, "tun ipv6 address setup failed");
+            }
             if let Some(route) = config.policy_route {
                 // Reverse-path filtering would drop packets the stack injects for addresses that no
                 // other interface owns; sing-tun relaxes it for the same reason.

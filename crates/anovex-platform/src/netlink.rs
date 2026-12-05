@@ -22,11 +22,16 @@ const NLMSG_DONE: u16 = 0x0003;
 const NLMSGHDR_LEN: usize = 16;
 
 const RTM_NEWROUTE: u16 = 24;
+const RTM_NEWADDR: u16 = 20;
 const RTM_NEWRULE: u16 = 32;
 const RTM_DELRULE: u16 = 33;
 
 const RTA_OIF: u16 = 4;
 const RTA_TABLE: u16 = 15;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFA_FLAGS: u16 = 8;
+const IFA_F_PERMANENT: u32 = 0x80;
 
 const FRA_PRIORITY: u16 = 6;
 const FRA_FWMARK: u16 = 10;
@@ -193,6 +198,39 @@ fn request(
     ))
 }
 
+fn route_payload_v6(ifindex: u32, table: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(40);
+    payload.push(libc::AF_INET6 as u8);
+    payload.push(0); // rtm_dst_len: default route
+    payload.push(0);
+    payload.push(0);
+    payload.push(if table <= 255 {
+        table as u8
+    } else {
+        RT_TABLE_COMPAT
+    });
+    payload.push(RTPROT_BOOT);
+    payload.push(RT_SCOPE_UNIVERSE);
+    payload.push(RTN_UNICAST);
+    payload.extend_from_slice(&0u32.to_ne_bytes());
+    push_attr(&mut payload, RTA_TABLE, &table.to_ne_bytes());
+    push_attr(&mut payload, RTA_OIF, &ifindex.to_ne_bytes());
+    payload
+}
+
+fn addr_payload_v6(ifindex: u32, addr: &[u8; 16], prefix_len: u8) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(48);
+    payload.push(libc::AF_INET6 as u8); // ifa_family
+    payload.push(prefix_len); // ifa_prefixlen
+    payload.push(0); // ifa_flags
+    payload.push(0); // ifa_scope
+    payload.extend_from_slice(&ifindex.to_ne_bytes());
+    push_attr(&mut payload, IFA_LOCAL, addr);
+    push_attr(&mut payload, IFA_ADDRESS, addr);
+    push_attr(&mut payload, IFA_FLAGS, &IFA_F_PERMANENT.to_ne_bytes());
+    payload
+}
+
 fn route_payload(ifindex: u32, table: u32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(40);
     payload.push(libc::AF_INET as u8); // rtm_family
@@ -217,7 +255,8 @@ fn rule_payload(route: &PolicyRoute) -> Vec<u8> {
     // struct fib_rule_hdr: family/dst_len/src_len/tos, then `table` as a single byte, res1/res2,
     // action, and `__u32 flags` at offset 8. Tables above 255 travel in FRA_TABLE instead.
     let mut payload = Vec::with_capacity(48);
-    payload.push(libc::AF_INET as u8);
+    // AF_UNSPEC makes the fwmark rule match both IPv4 and IPv6 (same as `ip rule add fwmark`).
+    payload.push(libc::AF_UNSPEC as u8);
     payload.push(0); // dst_len
     payload.push(0); // src_len
     payload.push(0); // tos
@@ -236,6 +275,19 @@ fn rule_payload(route: &PolicyRoute) -> Vec<u8> {
     payload
 }
 
+/// Assigns an IPv6 address to the TUN device. Idempotent (EEXIST is success).
+pub fn add_ipv6_address(ifname: &str, addr: [u8; 16], prefix_len: u8) -> io::Result<()> {
+    let index = ifindex(ifname)?;
+    let sock = Socket::open()?;
+    request(
+        &sock,
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        &addr_payload_v6(index, &addr, prefix_len),
+        &[libc::EEXIST],
+    )
+}
+
 /// Install `default dev <ifname> table <table>` plus the `fwmark` rule that selects the table.
 ///
 /// Both operations are idempotent: the route uses `NLM_F_REPLACE`, and an existing rule reports
@@ -249,6 +301,14 @@ pub fn install_policy_route(ifname: &str, route: &PolicyRoute) -> io::Result<()>
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
         &route_payload(index, route.table),
         &[],
+    )?;
+    // IPv6 route in the same policy table; kernels without IPv6 report EAFNOSUPPORT.
+    request(
+        &sock,
+        RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+        &route_payload_v6(index, route.table),
+        &[libc::EAFNOSUPPORT, libc::EEXIST],
     )?;
     request(
         &sock,
@@ -361,5 +421,26 @@ mod tests {
             u32::from_ne_bytes(payload[16..20].try_into().unwrap()),
             1000
         );
+    }
+    #[test]
+    fn ipv6_route_and_address_payloads_are_well_formed() {
+        let route = route_payload_v6(7, 105);
+        assert_eq!(route.len() % NLMSG_ALIGNTO, 0);
+        assert_eq!(route[0], libc::AF_INET6 as u8);
+        assert_eq!(route[4], 105);
+        assert_eq!(route[7], RTN_UNICAST);
+
+        let addr = [0xfd, 0x00, 0x00, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let payload = addr_payload_v6(7, &addr, 126);
+        assert_eq!(payload.len() % NLMSG_ALIGNTO, 0);
+        assert_eq!(payload[0], libc::AF_INET6 as u8);
+        assert_eq!(payload[1], 126);
+        assert_eq!(u32::from_ne_bytes(payload[4..8].try_into().unwrap()), 7);
+        // IFA_LOCAL is the first attribute after the 8-byte ifaddrmsg.
+        assert_eq!(
+            u16::from_ne_bytes(payload[10..12].try_into().unwrap()),
+            IFA_LOCAL
+        );
+        assert_eq!(&payload[12..28], &addr);
     }
 }

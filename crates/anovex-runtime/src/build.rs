@@ -2113,6 +2113,12 @@ fn build_route(
                 opts.outbounds.clone(),
             )),
             OutboundKind::UrlTest(opts) => {
+                // `[testing] enabled/interval/test_url` act as profile-wide defaults for
+                // urltest groups that do not specify their own URL/interval.
+                let test_url = opts.url.clone().or_else(|| {
+                    (config.testing.enabled && !config.testing.test_url.is_empty())
+                        .then(|| config.testing.test_url.clone())
+                });
                 let group = Arc::new(
                     UrlTestGroup::new(
                         outbound.tag.clone(),
@@ -2121,11 +2127,17 @@ fn build_route(
                         Arc::clone(probe),
                         opts.tolerance.unwrap_or(50) as f64,
                     )
-                    .with_test_url(opts.url.clone()),
+                    .with_test_url(test_url),
                 );
                 let period = opts
                     .interval
                     .map(|v| v.get())
+                    .or_else(|| {
+                        config
+                            .testing
+                            .enabled
+                            .then(|| config.testing.interval.get())
+                    })
                     .unwrap_or_else(|| Duration::from_secs(60));
                 refresh = Some(Arc::new(RefreshHandle {
                     group: Arc::clone(&group),

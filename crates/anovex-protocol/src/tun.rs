@@ -32,15 +32,6 @@ use smoltcp::wire::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Largest TCP payload emitted in one segment. Matches the MSS advertised in our SYN-ACK and keeps
-/// every frame inside a 1500-byte LAN MTU; emitting more would produce a DF packet the kernel drops
-/// on the way to the client.
-const MAX_TCP_SEGMENT_PAYLOAD: usize = 1460;
-
-/// Largest UDP payload emitted in one datagram (1500 - 20 IP - 8 UDP). Oversized replies are dropped
-/// rather than emitted as a frame the kernel cannot deliver.
-const MAX_UDP_PAYLOAD: usize = 1472;
-
 /// Tun2socks configuration.
 #[derive(Debug, Clone)]
 pub struct TunBridgeConfig {
@@ -50,6 +41,8 @@ pub struct TunBridgeConfig {
     pub poll_interval: Duration,
     /// TCP receive window advertised to local apps.
     pub window: u16,
+    /// Interface MTU; MSS and UDP payload caps are derived from it.
+    pub mtu: usize,
 }
 
 impl Default for TunBridgeConfig {
@@ -58,6 +51,7 @@ impl Default for TunBridgeConfig {
             gateway: Ipv4Addr::new(10, 0, 0, 1),
             poll_interval: Duration::from_millis(1),
             window: 65535,
+            mtu: 1500,
         }
     }
 }
@@ -202,7 +196,18 @@ where
                 let window = self.config.window;
                 let stats = &self.stats;
                 let outbound = &self.outbound;
-                rx.consume(|raw| handle_packet(raw, flows, udp_flows, isn, window, outbound, stats))
+                rx.consume(|raw| {
+                    handle_packet(
+                        raw,
+                        flows,
+                        udp_flows,
+                        isn,
+                        window,
+                        self.config.mtu,
+                        outbound,
+                        stats,
+                    )
+                })
             };
             budget -= 1;
             for response in &responses {
@@ -222,7 +227,8 @@ where
                 // Segment to the MSS advertised in our SYN-ACK. A single oversized frame carries the
                 // DF bit, so the kernel drops it on any path with a smaller MTU (the LAN is 1500
                 // while the tunnel is 9000) and the client never sees the payload.
-                for segment in chunk.chunks(MAX_TCP_SEGMENT_PAYLOAD) {
+                let mss = tcp_mss(flow_key_dst(key), self.config.mtu) as usize;
+                for segment in chunk.chunks(mss) {
                     let seg = build_tcp_ip(
                         flow_key_dst(key),
                         key.src_ip,
@@ -233,6 +239,7 @@ where
                         Some(flow.ack),
                         self.config.window,
                         segment,
+                        None,
                     );
                     flow.seq = TcpSeqNumber(flow.seq.0.wrapping_add(segment.len() as i32));
                     self.write_raw(&seg);
@@ -257,7 +264,7 @@ where
                 if payload.is_empty() {
                     continue;
                 }
-                if payload.len() > MAX_UDP_PAYLOAD {
+                if payload.len() > udp_max_payload(remote.ip(), self.config.mtu) {
                     tracing::debug!(
                         len = payload.len(),
                         "tun2socks dropping oversized UDP reply"
@@ -289,6 +296,7 @@ fn handle_packet(
     udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
@@ -296,8 +304,8 @@ fn handle_packet(
         return Vec::new();
     }
     match raw[0] >> 4 {
-        4 => handle_ipv4(raw, flows, udp_flows, isn, window, outbound, stats),
-        6 => handle_ipv6(raw, flows, udp_flows, isn, window, outbound, stats),
+        4 => handle_ipv4(raw, flows, udp_flows, isn, window, mtu, outbound, stats),
+        6 => handle_ipv6(raw, flows, udp_flows, isn, window, mtu, outbound, stats),
         _ => Vec::new(),
     }
 }
@@ -309,6 +317,7 @@ fn handle_ipv4(
     udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
@@ -329,6 +338,7 @@ fn handle_ipv4(
         udp_flows,
         isn,
         window,
+        mtu,
         outbound,
         stats,
     )
@@ -341,6 +351,7 @@ fn handle_ipv6(
     udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
@@ -361,6 +372,7 @@ fn handle_ipv6(
         udp_flows,
         isn,
         window,
+        mtu,
         outbound,
         stats,
     )
@@ -376,11 +388,12 @@ fn dispatch_transport(
     udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     isn: &mut i32,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
     match proto {
-        IpProtocol::Tcp => handle_tcp(payload, src, dst, flows, isn, window, outbound, stats),
+        IpProtocol::Tcp => handle_tcp(payload, src, dst, flows, isn, window, mtu, outbound, stats),
         IpProtocol::Udp => handle_udp(payload, src, dst, udp_flows, outbound, stats),
         _ => {
             stats.lock().unwrap().udp_dropped += 1;
@@ -398,6 +411,7 @@ fn handle_tcp(
     flows: &mut HashMap<FlowKey, Flow>,
     isn: &mut i32,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
@@ -430,6 +444,7 @@ fn handle_tcp(
             isn,
             flows,
             window,
+            mtu,
             outbound,
             stats,
         );
@@ -446,6 +461,7 @@ fn handle_tcp(
             None,
             window,
             &[],
+            None,
         )];
     };
 
@@ -492,6 +508,7 @@ fn handle_tcp(
             Some(flow.ack),
             window,
             &[],
+            None,
         ));
     }
 
@@ -508,6 +525,7 @@ fn handle_tcp(
             Some(flow.ack),
             window,
             &[],
+            None,
         ));
     }
     responses
@@ -525,6 +543,7 @@ fn on_syn(
     isn: &mut i32,
     flows: &mut HashMap<FlowKey, Flow>,
     window: u16,
+    mtu: usize,
     outbound: &Arc<dyn Outbound>,
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
@@ -565,6 +584,7 @@ fn on_syn(
         Some(our_ack),
         window,
         &[],
+        Some(tcp_mss(dst, mtu)),
     )]
 }
 
@@ -805,6 +825,18 @@ async fn relay_task(
     }
 }
 
+fn tcp_mss(remote: IpAddr, mtu: usize) -> u16 {
+    // IPv4 header 20 + TCP header 20; IPv6 header 40 + TCP header 20.
+    let overhead = if remote.is_ipv6() { 60 } else { 40 };
+    mtu.saturating_sub(overhead).clamp(536, 65535) as u16
+}
+
+fn udp_max_payload(remote: IpAddr, mtu: usize) -> usize {
+    // IPv4 20 + UDP 8; IPv6 40 + UDP 8.
+    let overhead = if remote.is_ipv6() { 48 } else { 28 };
+    mtu.saturating_sub(overhead).max(1)
+}
+
 /// Build one complete TCP/IP packet (IPv4 or IPv6) with valid checksums. `remote` is the peer and
 /// `local` the local application address the reply is addressed to.
 #[allow(clippy::too_many_arguments)]
@@ -818,13 +850,14 @@ fn build_tcp_ip(
     ack: Option<TcpSeqNumber>,
     window: u16,
     payload: &[u8],
+    mss: Option<u16>,
 ) -> Vec<u8> {
     let caps = ChecksumCapabilities::default();
     // MSS is a SYN-only option. smoltcp emits `max_seg_size` on *every* segment when it is set, which
     // inflates data frames to 1504 bytes; with DF set the kernel drops them on a 1500-byte LAN path
     // and the client never receives the payload.
     let max_seg_size = if matches!(&control, TcpControl::Syn) {
-        Some(MAX_TCP_SEGMENT_PAYLOAD as u16)
+        mss
     } else {
         None
     };
@@ -918,6 +951,7 @@ mod tests {
             Some(TcpSeqNumber(42)),
             65535,
             &[],
+            None,
         );
         let ip = Ipv4Packet::new_checked(&pkt).expect("valid ipv4");
         assert_eq!(ip.next_header(), IpProtocol::Tcp);
@@ -950,6 +984,7 @@ mod tests {
             Some(TcpSeqNumber(7)),
             65535,
             payload,
+            None,
         );
         let ip = Ipv4Packet::new_checked(&pkt).unwrap();
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
@@ -971,6 +1006,7 @@ mod tests {
             Some(TcpSeqNumber(42)),
             65535,
             b"",
+            None,
         );
         let ip = Ipv6Packet::new_checked(&pkt).expect("valid ipv6");
         assert_eq!(ip.next_header(), IpProtocol::Tcp);

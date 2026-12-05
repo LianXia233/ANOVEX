@@ -351,6 +351,12 @@ impl TuicInbound {
                             _ => SocksAddr::unspecified_v4(0),
                         };
                         drop(map);
+                        // Authenticated clients can mint arbitrary assoc ids; cap the table so a
+                        // single peer cannot exhaust memory or outbound UDP sessions.
+                        const MAX_ASSOCS: usize = 1024;
+                        if assocs.lock().await.len() >= MAX_ASSOCS {
+                            return;
+                        }
                         let Ok(opened) = open_udp_session(ctx, &target_hint, peer).await else {
                             return;
                         };

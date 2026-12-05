@@ -4,10 +4,24 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use crate::addr::SocksAddr;
+
+/// Every socket the core opens carries this mark. The DNS-takeover rules bypass marked packets so
+/// the core's own plaintext UDP/TCP upstream queries are never redirected back into its listener.
+pub const ANOVEX_SOCKET_MARK: u32 = 0x1a2b;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mark_socket<T: std::os::fd::AsFd>(socket: &T) {
+    let sock = socket2::SockRef::from(socket);
+    // Best effort: root is required for SO_MARK; a failure must not break normal dialing.
+    let _ = sock.set_mark(ANOVEX_SOCKET_MARK);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn mark_socket<T>(_socket: &T) {}
 
 /// Resolves a target to one or more socket addresses, honouring a timeout.
 pub async fn resolve_target(
@@ -59,7 +73,13 @@ pub async fn dial_tcp(
     connect_timeout: Duration,
     keepalive: Option<Duration>,
 ) -> io::Result<TcpStream> {
-    let stream = match timeout(connect_timeout, TcpStream::connect(addr)).await {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    mark_socket(&socket);
+    let stream = match timeout(connect_timeout, socket.connect(addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -87,16 +107,18 @@ fn configure_keepalive(stream: &TcpStream, interval: Duration) -> io::Result<()>
 
 /// Binds a UDP socket. Prefers dual-stack when `ipv6` is enabled and no IP is given.
 pub async fn bind_udp(listen: &SocksAddr, ipv6: bool) -> io::Result<UdpSocket> {
-    match listen.as_socket_addr() {
-        Some(addr) => UdpSocket::bind(addr).await,
+    let socket = match listen.as_socket_addr() {
+        Some(addr) => UdpSocket::bind(addr).await?,
         None => {
             if ipv6 {
-                UdpSocket::bind("[::]:0").await
+                UdpSocket::bind("[::]:0").await?
             } else {
-                UdpSocket::bind("0.0.0.0:0").await
+                UdpSocket::bind("0.0.0.0:0").await?
             }
         }
-    }
+    };
+    mark_socket(&socket);
+    Ok(socket)
 }
 
 /// Converts a resolved IP into a socket address with the target port.

@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Mutex;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use h2::client;
@@ -47,6 +49,8 @@ pub struct HttpsDetourTransport {
     tls_name: rustls::pki_types::ServerName<'static>,
     timeout: Duration,
     extra_headers: Arc<BTreeMap<String, String>>,
+    /// Reused h2 connection + its driver task. Rebuilt when the peer closes it.
+    conn: Mutex<Option<(client::SendRequest<Bytes>, tokio::task::JoinHandle<()>)>>,
 }
 
 impl HttpsDetourTransport {
@@ -88,13 +92,21 @@ impl HttpsDetourTransport {
             tls_name,
             timeout: options.timeout,
             extra_headers: Arc::new(options.extra_headers),
+            conn: Mutex::new(None),
         })
     }
 
-    /// Runs one RFC 8484 request over a fresh TLS + h2 connection (the outbound detour supplies
-    /// the underlying TCP stream). A new connection per query keeps the detour path stateless and
-    /// matches the simple, robust semantics of the other DNS transports.
-    async fn request(&self, dns_payload: Vec<u8>) -> Result<Vec<u8>, DnsError> {
+    /// Returns a ready h2 request sender, reusing the existing TLS+h2 connection when possible.
+    /// The detour protocol (and its DNS-over-TCP hop) is expensive, so per-query handshakes made
+    /// high-QPS DNS extremely costly.
+    async fn sender(&self) -> Result<client::SendRequest<Bytes>, DnsError> {
+        let mut guard = self.conn.lock().await;
+        if let Some((sender, _)) = guard.as_ref() {
+            return Ok(sender.clone());
+        }
+        if let Some((_, task)) = guard.take() {
+            task.abort();
+        }
         let tcp = self
             .connector
             .connect(&self.server)
@@ -105,13 +117,27 @@ impl HttpsDetourTransport {
             .connect(self.tls_name.clone(), tcp)
             .await
             .map_err(|e| DnsError::Tls(e.to_string()))?;
-
-        let (mut sender, connection) = client::handshake(tls_stream)
+        let (sender, connection) = client::handshake(tls_stream)
             .await
             .map_err(|e| DnsError::Protocol(format!("h2 handshake: {e}")))?;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let _ = connection.await;
         });
+        *guard = Some((sender.clone(), task));
+        Ok(sender)
+    }
+
+    async fn invalidate(&self) {
+        let mut guard = self.conn.lock().await;
+        if let Some((_, task)) = guard.take() {
+            task.abort();
+        }
+    }
+
+    /// Runs one RFC 8484 request over a reused TLS + h2 connection (the outbound detour supplies
+    /// the underlying TCP stream).
+    async fn request(&self, dns_payload: Vec<u8>) -> Result<Vec<u8>, DnsError> {
+        let mut sender = self.sender().await?;
 
         let uri = Uri::builder()
             .scheme(Scheme::HTTPS)
@@ -154,17 +180,25 @@ impl HttpsDetourTransport {
             .body(())
             .map_err(|e| DnsError::Protocol(format!("DoH request: {e}")))?;
 
-        let (response, mut send) = sender
-            .send_request(request, is_get)
-            .map_err(|e| DnsError::Protocol(format!("h2 send_request: {e}")))?;
+        let (response, mut send) = match sender.send_request(request, is_get) {
+            Ok(v) => v,
+            Err(e) => {
+                self.invalidate().await;
+                return Err(DnsError::Protocol(format!("h2 send_request: {e}")));
+            }
+        };
         if !is_get {
             send_payload(&mut send, Bytes::from(dns_payload))
                 .await
                 .map_err(|e| DnsError::Io(format!("h2 send body: {e}")))?;
         }
-        let response = response
-            .await
-            .map_err(|e| DnsError::Protocol(format!("h2 response: {e}")))?;
+        let response = match response.await {
+            Ok(response) => response,
+            Err(e) => {
+                self.invalidate().await;
+                return Err(DnsError::Protocol(format!("h2 response: {e}")));
+            }
+        };
         if response.status() != StatusCode::OK {
             return Err(DnsError::Protocol(format!(
                 "DoH HTTP status {}",
@@ -175,6 +209,10 @@ impl HttpsDetourTransport {
         let mut out = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.map_err(|e| DnsError::Io(format!("h2 body: {e}")))?;
+            if out.len() + chunk.len() > 65535 {
+                self.invalidate().await;
+                return Err(DnsError::Protocol("DoH response body too large".into()));
+            }
             out.extend_from_slice(&chunk);
         }
         Ok(out)

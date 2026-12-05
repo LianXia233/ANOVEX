@@ -7,6 +7,8 @@ use anovex_runtime::Runtime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+static DOH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -16,6 +18,14 @@ fn free_port() -> u16 {
 }
 
 async fn mock_upstream() -> (u16, tokio::task::JoinHandle<()>) {
+    mock_upstream_answer("127.0.0.1").await
+}
+
+async fn mock_upstream_answer(answer_ip: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    let answer_octets: [u8; 4] = answer_ip
+        .parse::<std::net::Ipv4Addr>()
+        .expect("answer ip")
+        .octets();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
@@ -32,7 +42,22 @@ async fn mock_upstream() -> (u16, tokio::task::JoinHandle<()>) {
             query[3] = 0x80;
             query[7] = 1;
             let answer = [
-                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+                0xC0,
+                0x0C,
+                0x00,
+                0x01,
+                0x00,
+                0x01,
+                0,
+                0,
+                0,
+                60,
+                0,
+                4,
+                answer_octets[0],
+                answer_octets[1],
+                answer_octets[2],
+                answer_octets[3],
             ];
             query.extend_from_slice(&answer);
             let _ = socket.send_to(&query, peer).await;
@@ -51,6 +76,7 @@ async fn http(port: u16, request: Vec<u8>) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn doh_post_and_get() {
+    let _serial = DOH_TEST_LOCK.lock().await;
     let (upstream_port, upstream) = mock_upstream().await;
     let doh_port = free_port();
     let text = format!(
@@ -125,6 +151,83 @@ final = "direct"
     runtime.shutdown();
     runtime.wait().await;
     upstream.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh_source_ip_metadata_reaches_dns_rules() {
+    let _serial = DOH_TEST_LOCK.lock().await;
+    let (up1_port, up1) = mock_upstream_answer("127.0.0.1").await;
+    let (up2_port, up2) = mock_upstream_answer("127.0.0.2").await;
+    let doh_port = free_port();
+    let text = format!(
+        r#"
+[[dns.servers]]
+tag = "up1"
+type = "udp"
+server = "127.0.0.1"
+server_port = {up1_port}
+
+[[dns.servers]]
+tag = "up2"
+type = "udp"
+server = "127.0.0.1"
+server_port = {up2_port}
+
+[[dns.rules]]
+source_ip_cidr = ["127.0.0.1/32"]
+server = "up2"
+
+[dns]
+doh_listen = "127.0.0.1"
+doh_listen_port = {doh_port}
+final = "up1"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#
+    );
+    let cfg = Config::parse_str(&text).expect("config parses");
+    let runtime = Runtime::start(&cfg).await.expect("runtime starts");
+
+    let query = anovex_dns::Message::new_query(
+        11,
+        anovex_dns::Name::parse("example.com").unwrap(),
+        anovex_dns::RecordType::A,
+    );
+    let body = query.to_bytes();
+    let post = http(
+        doh_port,
+        format!(
+            "POST /dns-query HTTP/1.1
+Host: localhost
+Content-Type: application/dns-message
+Content-Length: {}
+Connection: close
+
+",
+            body.len()
+        )
+        .into_bytes()
+        .into_iter()
+        .chain(body)
+        .collect(),
+    )
+    .await;
+    assert!(post.starts_with(b"HTTP/1.1 200"));
+    let parsed = anovex_dns::Message::parse(&http_body(&post)).expect("dns response");
+    assert!(
+        parsed.answer_ips().contains(&"127.0.0.2".parse().unwrap()),
+        "DoH client IP must be visible to source_ip_cidr rules"
+    );
+
+    runtime.shutdown();
+    runtime.wait().await;
+    up1.abort();
+    up2.abort();
 }
 
 #[allow(clippy::while_let_loop)]

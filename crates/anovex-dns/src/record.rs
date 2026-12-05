@@ -205,6 +205,43 @@ pub enum RData {
         tag: String,
         value: String,
     },
+    /// DNAME (39): single domain name.
+    Dname(Name),
+    /// KX (36): preference + exchanger.
+    Kx {
+        preference: u16,
+        exchanger: Name,
+    },
+    /// RP (17): responsible person mailbox + TXT domain.
+    Rp {
+        mailbox: Name,
+        txt: Name,
+    },
+    /// AFSDB (18): subtype + hostname.
+    Afsdb {
+        subtype: u16,
+        hostname: Name,
+    },
+    /// RT (21): preference + intermediate host.
+    Rt {
+        preference: u16,
+        intermediate: Name,
+    },
+    /// PX (26): preference + RFC822 and X.400 mapping domains.
+    Px {
+        preference: u16,
+        map822: Name,
+        mapx400: Name,
+    },
+    /// NAPTR (35): order/preference/flags/service/regexp + replacement domain.
+    Naptr {
+        order: u16,
+        preference: u16,
+        flags: Vec<u8>,
+        service: Vec<u8>,
+        regexp: Vec<u8>,
+        replacement: Name,
+    },
     Unknown {
         code: u16,
         data: Vec<u8>,
@@ -230,6 +267,13 @@ impl RData {
             RData::Dnskey { .. } => RecordType::Dnskey,
             RData::Svcb { .. } => RecordType::Svcb,
             RData::Caa { .. } => RecordType::Caa,
+            RData::Dname(_) => RecordType::from_code(39),
+            RData::Kx { .. } => RecordType::from_code(36),
+            RData::Rp { .. } => RecordType::from_code(17),
+            RData::Afsdb { .. } => RecordType::from_code(18),
+            RData::Rt { .. } => RecordType::from_code(21),
+            RData::Px { .. } => RecordType::from_code(26),
+            RData::Naptr { .. } => RecordType::from_code(35),
             RData::Unknown { code, .. } => RecordType::from_code(*code),
         }
     }
@@ -456,6 +500,85 @@ impl RData {
                 let value = String::from_utf8_lossy(&data[2 + tag_len..]).into_owned();
                 RData::Caa { flags, tag, value }
             }
+            RecordType::Unknown(17) => {
+                let mut pos = start;
+                let mailbox = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                let txt = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Rp { mailbox, txt }
+            }
+            RecordType::Unknown(18) => {
+                need(2)?;
+                let subtype = u16::from_be_bytes([data[0], data[1]]);
+                let mut pos = start + 2;
+                let hostname = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Afsdb { subtype, hostname }
+            }
+            RecordType::Unknown(21) => {
+                need(2)?;
+                let preference = u16::from_be_bytes([data[0], data[1]]);
+                let mut pos = start + 2;
+                let intermediate = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Rt {
+                    preference,
+                    intermediate,
+                }
+            }
+            RecordType::Unknown(26) => {
+                need(2)?;
+                let preference = u16::from_be_bytes([data[0], data[1]]);
+                let mut pos = start + 2;
+                let map822 = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                let mapx400 = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Px {
+                    preference,
+                    map822,
+                    mapx400,
+                }
+            }
+            RecordType::Unknown(35) => {
+                need(4)?;
+                let order = u16::from_be_bytes([data[0], data[1]]);
+                let preference = u16::from_be_bytes([data[2], data[3]]);
+                let mut pos = start + 4;
+                let read_string = |pos: &mut usize| -> Result<Vec<u8>, ParseError> {
+                    let len = *msg.get(*pos).ok_or(ParseError::TruncatedRdata)? as usize;
+                    *pos += 1;
+                    let end = *pos + len;
+                    if end > msg.len() || end > start + data.len() {
+                        return Err(ParseError::TruncatedRdata);
+                    }
+                    let out = msg[*pos..end].to_vec();
+                    *pos = end;
+                    Ok(out)
+                };
+                let flags = read_string(&mut pos)?;
+                let service = read_string(&mut pos)?;
+                let regexp = read_string(&mut pos)?;
+                let replacement = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Naptr {
+                    order,
+                    preference,
+                    flags,
+                    service,
+                    regexp,
+                    replacement,
+                }
+            }
+            RecordType::Unknown(36) => {
+                need(2)?;
+                let preference = u16::from_be_bytes([data[0], data[1]]);
+                let mut pos = start + 2;
+                let exchanger = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Kx {
+                    preference,
+                    exchanger,
+                }
+            }
+            RecordType::Unknown(39) => {
+                let mut pos = start;
+                let name = Name::decode(msg, &mut pos).map_err(ParseError::Name)?;
+                RData::Dname(name)
+            }
             RecordType::Any | RecordType::Unknown(_) => RData::Unknown {
                 code: rtype.code(),
                 data: data.to_vec(),
@@ -618,7 +741,159 @@ impl RData {
                 out.extend_from_slice(tag.as_bytes());
                 out.extend_from_slice(value.as_bytes());
             }
+            RData::Dname(n) => compression.encode_name(n, out, base_offset),
+            RData::Kx {
+                preference,
+                exchanger,
+            } => {
+                out.extend_from_slice(&preference.to_be_bytes());
+                compression.encode_name(exchanger, out, base_offset);
+            }
+            RData::Rp { mailbox, txt } => {
+                compression.encode_name(mailbox, out, base_offset);
+                compression.encode_name(txt, out, base_offset);
+            }
+            RData::Afsdb { subtype, hostname } => {
+                out.extend_from_slice(&subtype.to_be_bytes());
+                compression.encode_name(hostname, out, base_offset);
+            }
+            RData::Rt {
+                preference,
+                intermediate,
+            } => {
+                out.extend_from_slice(&preference.to_be_bytes());
+                compression.encode_name(intermediate, out, base_offset);
+            }
+            RData::Px {
+                preference,
+                map822,
+                mapx400,
+            } => {
+                out.extend_from_slice(&preference.to_be_bytes());
+                compression.encode_name(map822, out, base_offset);
+                compression.encode_name(mapx400, out, base_offset);
+            }
+            RData::Naptr {
+                order,
+                preference,
+                flags,
+                service,
+                regexp,
+                replacement,
+            } => {
+                out.extend_from_slice(&order.to_be_bytes());
+                out.extend_from_slice(&preference.to_be_bytes());
+                for field in [flags, service, regexp] {
+                    out.push(field.len().min(255) as u8);
+                    out.extend_from_slice(&field[..field.len().min(255)]);
+                }
+                compression.encode_name(replacement, out, base_offset);
+            }
             RData::Unknown { data, .. } => out.extend_from_slice(data),
+        }
+    }
+}
+
+#[cfg(test)]
+mod compressed_unknown_tests {
+    use super::*;
+    use crate::message::CompressionMap;
+    use crate::name::Name;
+
+    fn wire_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        Name::parse(name).unwrap().encode(&mut out);
+        out
+    }
+
+    #[test]
+    fn dname_pointer_is_decompressed_and_reencoded_without_stale_offsets() {
+        let mut msg = wire_name("example.com");
+        let start = msg.len();
+        msg.extend_from_slice(&[0xC0, 0x00]);
+        let rd = RData::parse(RecordType::from_code(39), &msg[start..], &msg, start).unwrap();
+        assert_eq!(rd.record_type().code(), 39);
+        assert_eq!(rd, RData::Dname(Name::parse("example.com").unwrap()));
+
+        let mut out = Vec::new();
+        let mut map = CompressionMap::new();
+        rd.encode(&mut out, 0, &mut map);
+        assert_eq!(out, wire_name("example.com"));
+    }
+
+    #[test]
+    fn kx_and_rp_names_follow_compressed_pointers() {
+        let name = wire_name("mail.example.com");
+        let mut kx_msg = name.clone();
+        let kx_start = kx_msg.len();
+        kx_msg.extend_from_slice(&[0x00, 0x0a, 0xC0, 0x00]);
+        let kx = RData::parse(
+            RecordType::from_code(36),
+            &kx_msg[kx_start..],
+            &kx_msg,
+            kx_start,
+        )
+        .unwrap();
+        match kx {
+            RData::Kx {
+                preference,
+                exchanger,
+            } => {
+                assert_eq!(preference, 10);
+                assert_eq!(exchanger, Name::parse("mail.example.com").unwrap());
+            }
+            other => panic!("expected KX, got {other:?}"),
+        }
+
+        let mut rp_msg = name.clone();
+        let rp_start = rp_msg.len();
+        // mailbox -> mail.example.com, txt -> mail.example.com (both compressed).
+        rp_msg.extend_from_slice(&[0xC0, 0x00, 0xC0, 0x00]);
+        let rp = RData::parse(
+            RecordType::from_code(17),
+            &rp_msg[rp_start..],
+            &rp_msg,
+            rp_start,
+        )
+        .unwrap();
+        assert_eq!(
+            rp,
+            RData::Rp {
+                mailbox: Name::parse("mail.example.com").unwrap(),
+                txt: Name::parse("mail.example.com").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn naptr_strings_and_replacement_are_parsed() {
+        let name = wire_name("sip.example.com");
+        let mut msg = name.clone();
+        let start = msg.len();
+        msg.extend_from_slice(&[0, 10, 0, 20]);
+        msg.push(1);
+        msg.push(b'U');
+        msg.push(3);
+        msg.extend_from_slice(b"SIP");
+        msg.push(0);
+        msg.extend_from_slice(&[0xC0, 0x00]);
+        let rd = RData::parse(RecordType::from_code(35), &msg[start..], &msg, start).unwrap();
+        match rd {
+            RData::Naptr {
+                order,
+                preference,
+                flags,
+                service,
+                regexp,
+                replacement,
+            } => {
+                assert_eq!((order, preference), (10, 20));
+                assert_eq!(flags, b"U");
+                assert_eq!(service, b"SIP");
+                assert!(regexp.is_empty());
+                assert_eq!(replacement, Name::parse("sip.example.com").unwrap());
+            }
+            other => panic!("expected NAPTR, got {other:?}"),
         }
     }
 }

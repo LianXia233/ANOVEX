@@ -37,6 +37,28 @@ impl Config {
         self.validate_dns()?;
         self.validate_route()?;
         self.validate_testing_recovery()?;
+        self.validate_api_ports()?;
+        Ok(())
+    }
+
+    fn validate_api_ports(&self) -> Result<(), ConfigError> {
+        if self.experimental.api.enabled {
+            if let Some(clash) = &self.experimental.clash_api {
+                let clash_listen = clash
+                    .external_controller
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or(crate::config::DEFAULT_WEBUI_CONTROLLER);
+                if clash_listen.trim() == self.experimental.api.listen.trim() {
+                    return Err(ConfigError::invalid(
+                        "experimental.api.listen",
+                        format!(
+                            "conflicts with experimental.clash_api.external_controller ({clash_listen})"
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -501,6 +523,14 @@ impl Config {
                             format!("inbounds[{}]", inbound.tag),
                             "tun requires `interface_name`",
                         ));
+                    }
+                    if let Some(mtu) = o.mtu {
+                        if !(576..=65535).contains(&mtu) {
+                            return Err(ConfigError::Invalid {
+                                context: format!("inbounds[{}].mtu", inbound.tag),
+                                message: "TUN MTU must be within 576..=65535".into(),
+                            });
+                        }
                     }
                     if std::env::consts::OS != "linux" {
                         return Err(ConfigError::unsupported(
@@ -1521,6 +1551,31 @@ impl Config {
     }
 
     fn validate_testing_recovery(&self) -> Result<(), ConfigError> {
+        // Only parallelism/timeout/history_capacity are consumed by the probe engine. The rest
+        // of the section describes a scheduled-testing feature that does not exist; rejecting
+        // explicit values is preferable to parsing them and doing nothing.
+        if let Some(table) = self.raw.get("testing").and_then(|v| v.as_table()) {
+            for key in [
+                "test_dns",
+                "test_tcp",
+                "test_tls",
+                "test_http",
+                "test_quic",
+                "test_udp",
+                "test_icmp",
+                "test_download",
+                "degraded_rtt_ms",
+                "unhealthy_loss_ratio",
+            ] {
+                if table.contains_key(key) {
+                    return Err(ConfigError::unsupported(
+                        format!("testing.{key}"),
+                        "scheduled endpoint testing is not implemented; only \
+                         testing.parallelism/timeout/history_capacity are consumed",
+                    ));
+                }
+            }
+        }
         let t = &self.testing;
         if t.enabled {
             if t.parallelism == 0 || t.parallelism > 1024 {
@@ -2698,5 +2753,70 @@ type = "direct"
 final = "direct"
 "#;
         assert_eq!(unsupported_context(toml), "outbounds[proxy].detour");
+    }
+    #[test]
+    fn rest_api_and_clash_api_ports_must_not_collide() {
+        let toml = r#"
+[experimental.api]
+enabled = true
+listen = "127.0.0.1:9090"
+
+[experimental.clash_api]
+external_controller = "127.0.0.1:9090"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        match Config::parse_str(toml) {
+            Err(ConfigError::Invalid { context, .. }) => {
+                assert_eq!(context, "experimental.api.listen")
+            }
+            Err(other) => panic!("expected Invalid, got {other:?}"),
+            Ok(_) => panic!("colliding API listeners must be rejected"),
+        }
+    }
+    #[test]
+    fn unsupported_testing_flags_are_rejected() {
+        let toml = r#"
+[testing]
+test_dns = false
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        assert_eq!(unsupported_context(toml), "testing.test_dns");
+    }
+
+    #[test]
+    fn tun_mtu_range_is_validated() {
+        let toml = r#"
+[[inbounds]]
+tag = "tun-in"
+type = "tun"
+interface_name = "anovex-test0"
+mtu = 100
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+"#;
+        match Config::parse_str(toml) {
+            Err(ConfigError::Invalid { context, .. }) => {
+                assert_eq!(context, "inbounds[tun-in].mtu")
+            }
+            Err(other) => panic!("expected Invalid, got {other:?}"),
+            Ok(_) => panic!("tiny TUN MTU must be rejected"),
+        }
     }
 }

@@ -69,6 +69,7 @@ impl Inbound for TunInbound {
                 gateway: anovex_platform::tun::tun_gateway(),
                 poll_interval: Duration::from_millis(1),
                 window: 65535,
+                mtu: self.mtu,
             },
             outbound,
             device,

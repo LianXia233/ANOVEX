@@ -337,7 +337,16 @@ impl Hysteria2Inbound {
     ) {
         type UdpSessionMap = Arc<Mutex<HashMap<u32, Arc<dyn OutboundUdp>>>>;
         let sessions: UdpSessionMap = Arc::new(Mutex::new(HashMap::new()));
-        let mut tasks = Vec::new();
+        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        // Authenticated clients can mint arbitrary session ids; cap both maps so a single peer
+        // cannot exhaust memory or task slots.
+        const MAX_SESSIONS: usize = 1024;
+        const MAX_FRAGMENT_SETS: usize = 1024;
+        struct Frag {
+            parts: Vec<Option<Vec<u8>>>,
+            updated: std::time::Instant,
+        }
+        let mut fragments: HashMap<(u32, u16), Frag> = HashMap::new();
 
         loop {
             let datagram = tokio::select! {
@@ -352,12 +361,9 @@ impl Hysteria2Inbound {
                 continue;
             }
             let session_id = cursor.get_u32();
-            let _packet_id = cursor.get_u16();
+            let packet_id = cursor.get_u16();
             let frag_id = cursor.get_u8();
             let frag_count = cursor.get_u8();
-            if frag_count != 1 || frag_id != 0 {
-                continue;
-            }
             let Ok(addr_len) = take_varint(&mut cursor) else {
                 continue;
             };
@@ -374,6 +380,52 @@ impl Hysteria2Inbound {
                 continue;
             };
             let payload = cursor;
+            // Reassemble fragmented UDP datagrams (large DNS answers, QUIC, ...) before dispatch.
+            let assembled: Option<Vec<u8>> = if frag_count <= 1 {
+                Some(payload.to_vec())
+            } else {
+                if frag_id >= frag_count {
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                fragments.retain(|_, f| {
+                    now.duration_since(f.updated) < std::time::Duration::from_secs(30)
+                });
+                if fragments.len() > MAX_FRAGMENT_SETS {
+                    fragments.clear();
+                }
+                let entry = fragments
+                    .entry((session_id, packet_id))
+                    .or_insert_with(|| Frag {
+                        parts: vec![None; frag_count as usize],
+                        updated: now,
+                    });
+                if entry.parts.len() != frag_count as usize {
+                    entry.parts = vec![None; frag_count as usize];
+                }
+                entry.parts[frag_id as usize] = Some(payload.to_vec());
+                entry.updated = now;
+                if entry.parts.iter().all(|p| p.is_some()) {
+                    let finished = fragments.remove(&(session_id, packet_id)).unwrap();
+                    let mut joined = Vec::new();
+                    for part in finished.parts.into_iter().flatten() {
+                        joined.extend_from_slice(&part);
+                    }
+                    Some(joined)
+                } else {
+                    None
+                }
+            };
+            let Some(payload) = assembled else {
+                continue;
+            };
+
+            // Drop new session ids once the table is full; existing sessions keep working.
+            if sessions.lock().await.len() >= MAX_SESSIONS
+                && !sessions.lock().await.contains_key(&session_id)
+            {
+                continue;
+            }
 
             let udp_session = {
                 let existing = sessions.lock().await.get(&session_id).cloned();
@@ -426,7 +478,10 @@ impl Hysteria2Inbound {
                 }
             };
 
-            let _ = udp_session.send_to(payload, &target).await;
+            let _ = udp_session.send_to(&payload, &target).await;
+            if tasks.len() > MAX_SESSIONS * 2 {
+                tasks.retain(|t| !t.is_finished());
+            }
         }
 
         for t in tasks {

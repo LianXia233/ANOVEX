@@ -13,6 +13,10 @@ use serde::Serialize;
 
 const MARKER: &str = "# managed by anovex: DNS takeover";
 
+/// Must match `anovex_common::net::ANOVEX_SOCKET_MARK`. Packets carrying it are the core's own
+/// upstream traffic and must bypass the takeover redirect (otherwise a UDP/53 upstream loops).
+const CORE_SOCKET_MARK: &str = "0x1a2b";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FirewallBackend {
     Nftables,
@@ -386,6 +390,8 @@ fn plan_for_backend(config: &TakeoverConfig, backend: FirewallBackend) -> Vec<Fi
     match backend {
         FirewallBackend::Nftables => {
             let mut script = String::from("table inet anovex_dns {\n  chain output {\n    type nat hook output priority -100; policy accept;\n");
+            script.push_str(&format!("    meta mark {CORE_SOCKET_MARK} accept\n"));
+
             if config.redirect_udp {
                 script.push_str(&format!(
                     "    meta l4proto udp th dport 53 redirect to :{port}\n"
@@ -403,7 +409,21 @@ fn plan_for_backend(config: &TakeoverConfig, backend: FirewallBackend) -> Vec<Fi
             }]
         }
         FirewallBackend::Iptables => {
-            let mut commands = Vec::new();
+            let mut commands = vec![FirewallCommand {
+                program: "iptables",
+                args: vec![
+                    "-t".into(),
+                    "nat".into(),
+                    "-A".into(),
+                    "OUTPUT".into(),
+                    "-m".into(),
+                    "mark".into(),
+                    "--mark".into(),
+                    CORE_SOCKET_MARK.into(),
+                    "-j".into(),
+                    "ACCEPT".into(),
+                ],
+            }];
             if config.redirect_udp {
                 commands.push(FirewallCommand {
                     program: "iptables",

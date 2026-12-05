@@ -26,12 +26,14 @@ async fn plan_generates_nft_and_iptables_rules() {
     assert_eq!(nft.len(), 1);
     let script = &nft[0].args[2];
     assert!(script.contains("dport 53 redirect to :5353"));
+    assert!(script.contains("mark 0x1a2b accept"));
     assert!(script.contains("l4proto udp") && script.contains("l4proto tcp"));
 
     let ipt = takeover.plan(FirewallBackend::Iptables);
-    assert_eq!(ipt.len(), 2, "udp + tcp rules");
-    assert!(ipt[0].args.iter().any(|a| a == "REDIRECT"));
-    assert!(ipt[0].args.iter().any(|a| a == "5353"));
+    assert_eq!(ipt.len(), 3, "mark bypass + udp + tcp rules");
+    assert!(ipt[0].args.iter().any(|a| a == "ACCEPT"));
+    assert!(ipt[1].args.iter().any(|a| a == "REDIRECT"));
+    assert!(ipt[1].args.iter().any(|a| a == "5353"));
     let _ = std::fs::remove_file(&path);
 }
 

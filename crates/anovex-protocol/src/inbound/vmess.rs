@@ -144,13 +144,13 @@ impl VmessInbound {
                 header.command
             )));
         }
-        // Chunk masking (0x04) and global padding (0x08) change the length framing. Xray/v2ray
-        // clients enable them by default for AEAD; silently parsing those streams as plain
-        // length-prefixed chunks would corrupt every request, so reject them explicitly.
-        if header.option != crate::vmess::OPT_STANDARD {
+        // Standard(0x01) + chunk masking(0x04) + global padding(0x08) are supported. Anything
+        // else (connection reuse, auth length) changes semantics we do not implement.
+        let masking = header.option & 0x04 != 0;
+        let padding = header.option & 0x08 != 0;
+        if header.option & 0x01 == 0 || header.option & !0x0d != 0 || (padding && !masking) {
             return Err(InboundError::Unsupported(format!(
-                "vmess option 0x{:02x} is not implemented (only 0x01 plain chunk framing); \
-                 disable chunk masking/global padding on the client",
+                "vmess option 0x{:02x} is not implemented (supported: 0x01, 0x05, 0x09, 0x0d)",
                 header.option
             )));
         }
@@ -176,6 +176,8 @@ impl VmessInbound {
                     header.key,
                     header.iv,
                     cipher,
+                    masking,
+                    padding,
                 )
                 .await;
         }
@@ -185,9 +187,13 @@ impl VmessInbound {
         let (read_half, write_half) = tokio::io::split(stream);
         let key = resp_key(&header.key);
         let iv = resp_iv(&header.iv);
-        let reader =
+        let mut reader =
             crate::vmess::SplitChunkReader::with_cipher(read_half, header.key, header.iv, cipher);
-        let writer = crate::vmess::SplitChunkWriter::with_cipher(write_half, key, iv, cipher);
+        let mut writer = crate::vmess::SplitChunkWriter::with_cipher(write_half, key, iv, cipher);
+        if masking {
+            reader = reader.with_masking(&header.iv, padding);
+            writer = writer.with_masking(&iv, padding);
+        }
         let mut vmess = crate::vmess::VmessStreamGeneric::new(reader, writer);
         tokio::io::copy_bidirectional(&mut vmess, &mut remote).await?;
         Ok(())
@@ -205,6 +211,8 @@ impl VmessInbound {
         key: [u8; 16],
         iv: [u8; 16],
         cipher: crate::vmess::VmessCipher,
+        masking: bool,
+        padding: bool,
     ) -> Result<(), InboundError> {
         let session: Arc<Box<dyn OutboundUdp>> =
             match super::open_udp_session(&ctx, &target, peer).await {
@@ -220,12 +228,17 @@ impl VmessInbound {
         // while the writer encrypts with the derived response key (same as TCP mode).
         let (read_half, write_half) = tokio::io::split(stream);
         let mut reader = crate::vmess::SplitChunkReader::with_cipher(read_half, key, iv, cipher);
+        let response_iv = resp_iv(&iv);
         let mut writer = crate::vmess::SplitChunkWriter::with_cipher(
             write_half,
             resp_key(&key),
-            resp_iv(&iv),
+            response_iv,
             cipher,
         );
+        if masking {
+            reader = reader.with_masking(&iv, padding);
+            writer = writer.with_masking(&response_iv, padding);
+        }
 
         let reader_session = Arc::clone(&session);
         let reply_task = tokio::spawn(async move {
