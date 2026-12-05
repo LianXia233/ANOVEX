@@ -535,7 +535,8 @@
     const percent = hasSystem ? (Number(sys.usedPercent) || 0) : 0;
     return '<section class="card is-tappable" data-role="memory">' +
       ui.head('内存信息', { glyph: 'memory', chevron: true }) +
-      '<div class="memory-value"><span data-role="memory-percent">' + (hasSystem ? percent + '%' : '—') +
+      '<div class="memory-value' + (hasSystem ? (percent >= 85 ? ' is-bad' : percent >= 70 ? ' is-warn' : ' is-primary') : '') +
+        '"><span data-role="memory-percent">' + (hasSystem ? percent + '%' : '—') +
         '</span><span class="memory-unit">系统内存</span></div>' +
       '<div class="memory-bar"><span class="memory-seg app" data-role="mem-used" style="width:' + percent + '%"></span></div>' +
       '<div class="memory-legend">' +
@@ -677,31 +678,36 @@
             const proc = (data && data.process) || {};
             const hasSystem = (sys.total || 0) > 0;
             const percent = hasSystem ? (Number(sys.usedPercent) || 0) : 0;
-            const row = function (title, desc, value, tone) {
+            /* 每项一个色点 + 一个色块，颜色承担语义：绿=可用、蓝=主指标、
+             * 黄=需要注意、红=紧张、灰=纯信息。 */
+            const row = function (title, desc, value, chipTone, dotTone) {
               return '<div class="settings-row"><div class="row-copy">' +
-                '<div class="row-title">' + title + '</div>' +
+                '<div class="row-title"><i class="tone-dot' + (dotTone ? ' ' + dotTone : '') + '"></i>' + title + '</div>' +
                 (desc ? '<div class="row-desc">' + desc + '</div>' : '') + '</div>' +
-                '<span class="chip ' + (tone || 'chip-plain') + '">' + value + '</span></div>';
+                '<span class="chip ' + (chipTone || 'chip-plain') + '">' + value + '</span></div>';
             };
             const swap = (sys.swapTotal || 0) > 0
-              ? row('交换分区', '已用 / 总量', ui.bytes(sys.swapUsed || 0) + ' / ' + ui.bytes(sys.swapTotal))
-              : row('交换分区', '本机未启用 swap', '未启用');
+              ? row('交换分区', '已用 / 总量', ui.bytes(sys.swapUsed || 0) + ' / ' + ui.bytes(sys.swapTotal), 'is-warn', 'is-warn')
+              : row('交换分区', '本机未启用 swap', '未启用', 'chip-plain', 'is-muted');
+            /* 本进程排在前面：这是 ANOVEX 自己占的资源，用户最先想知道。 */
             const html =
+              '<div class="settings-group"><div class="settings-title is-process">本进程</div>' +
+                '<div class="settings-card">' +
+                row('常驻内存 RSS', 'anovex 实际占用的物理内存', ui.bytes(proc.rss || 0), 'is-primary', 'is-primary') +
+                row('虚拟内存 VSZ', '地址空间大小，不等于真实占用', ui.bytes(proc.vsz || 0), 'chip-plain', 'is-accent') +
+                row('线程数', 'Tokio 运行时工作线程', String(proc.threads || 1), 'is-ok', 'is-ok') +
+                '</div></div>' +
               '<div class="settings-group"><div class="settings-title">系统内存</div>' +
                 '<div class="settings-card">' +
                 row('已用', '总内存减去可用（含缓存可回收部分）', hasSystem ? percent + '%' : '—',
+                  hasSystem && percent >= 85 ? 'is-bad' : hasSystem && percent >= 70 ? 'is-warn' : 'is-ok',
                   hasSystem && percent >= 85 ? 'is-bad' : hasSystem && percent >= 70 ? 'is-warn' : 'is-ok') +
-                row('可用', '应用可立即申请到的内存', ui.bytes(sys.available || 0)) +
-                row('总计', '物理内存', ui.bytes(sys.total || 0)) +
-                row('空闲', '完全未被使用的内存', ui.bytes(sys.free || 0)) +
-                row('缓存 / 缓冲', 'page cache 与块设备缓冲，可回收', ui.bytes(sys.cached || 0) + ' / ' + ui.bytes(sys.buffers || 0)) +
+                row('可用', '应用可立即申请到的内存', ui.bytes(sys.available || 0), 'is-ok', 'is-ok') +
+                row('总计', '物理内存', ui.bytes(sys.total || 0), 'chip-plain', 'is-muted') +
+                row('空闲', '完全未被使用的内存', ui.bytes(sys.free || 0), 'chip-plain', 'is-muted') +
+                row('缓存 / 缓冲', 'page cache 与块设备缓冲，可回收',
+                  ui.bytes(sys.cached || 0) + ' / ' + ui.bytes(sys.buffers || 0), 'is-warn', 'is-warn') +
                 swap +
-                '</div></div>' +
-              '<div class="settings-group"><div class="settings-title">本进程</div>' +
-                '<div class="settings-card">' +
-                row('常驻内存 RSS', 'anovex 实际占用的物理内存', ui.bytes(proc.rss || 0)) +
-                row('虚拟内存 VSZ', '地址空间大小，不等于真实占用', ui.bytes(proc.vsz || 0)) +
-                row('线程数', 'Tokio 运行时工作线程', String(proc.threads || 1)) +
                 '</div></div>' +
               '<p class="sheet-note">实时读取 /proc/meminfo 与 /proc/self/status；' +
                 '路由器内存长期高于 85% 时建议减少规则集或连接数。</p>';
@@ -1021,7 +1027,12 @@
     const memSys = memory.system || {};
     const memProc = memory.process || { rss: memory.app || 0 };
     const memPercent = ui.$('[data-role="memory-percent"]', node);
-    if (memPercent) memPercent.textContent = (memSys.total || 0) > 0 ? (Number(memSys.usedPercent) || 0) + '%' : '—';
+    if (memPercent) {
+      const pct = Number(memSys.usedPercent) || 0;
+      memPercent.textContent = (memSys.total || 0) > 0 ? pct + '%' : '—';
+      const wrap = memPercent.parentElement;
+      if (wrap) wrap.className = 'memory-value' + ((memSys.total || 0) > 0 ? (pct >= 85 ? ' is-bad' : pct >= 70 ? ' is-warn' : ' is-primary') : '');
+    }
     const memUsed = ui.$('[data-role="mem-used"]', node);
     if (memUsed) memUsed.style.width = ((memSys.total || 0) > 0 ? (Number(memSys.usedPercent) || 0) : 0) + '%';
     const memUsedText = ui.$('[data-role="mem-used-text"]', node);

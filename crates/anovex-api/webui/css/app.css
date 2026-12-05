@@ -1050,12 +1050,28 @@ input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible
 .service-value.is-bad { color: var(--bad); }
 
 /* memory */
-.memory-value { font-size: 26px; font-weight: 800; display: flex; align-items: baseline; gap: 8px; }
+.memory-value { font-size: 26px; font-weight: 800; display: flex; align-items: baseline; gap: 8px; transition: color 0.2s var(--ease); }
+.memory-value.is-primary { color: var(--primary); }
+.memory-value.is-warn { color: var(--warn); }
+.memory-value.is-bad { color: var(--bad); }
 .memory-unit { font-size: 11px; color: var(--muted); font-weight: 700; letter-spacing: 0.06em; }
 .memory-bar { height: 9px; border-radius: 6px; background: var(--tile-deep); overflow: hidden; display: flex; margin: 12px 0 10px; }
 .memory-seg.app { background: var(--primary); }
 .memory-seg.core { background: var(--chart-down); }
 .memory-legend { display: flex; gap: 18px; font-size: 12px; color: var(--muted); }
+/* semantic dots for detail rows: green=healthy, blue=primary metric,
+   amber=cache/warning, red=pressure, grey=plain information. */
+.tone-dot {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--muted); margin-right: 7px; vertical-align: 1px;
+}
+.tone-dot.is-primary { background: var(--primary); }
+.tone-dot.is-ok { background: var(--ok); }
+.tone-dot.is-warn { background: var(--warn); }
+.tone-dot.is-bad { background: var(--bad); }
+.tone-dot.is-accent { background: var(--chart-down); }
+.tone-dot.is-muted { background: var(--line); }
+.settings-title.is-process { color: var(--primary); }
 .memory-foot { margin-top: 8px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .memory-foot span { color: var(--text); font-weight: 600; }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; }
