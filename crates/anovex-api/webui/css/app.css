@@ -590,6 +590,32 @@ html[data-theme='light'] .bottom-item.is-active .nav-label { color: var(--primar
 }
 .row-desc { font-size: 12px; color: var(--muted); }
 
+/* form layout: one label per line, control underneath, sections separated.
+   Replaces the cramped label-left/control-right rows on config pages. */
+.form-stack > .card + .card { margin-top: 16px; }
+.form-field { padding: 13px 0; border-top: 1px solid var(--line); }
+.form-field:first-of-type { border-top: none; padding-top: 2px; }
+.form-field:last-of-type { padding-bottom: 2px; }
+.form-label { font-size: 13.5px; font-weight: 600; color: var(--text); line-height: 1.4; }
+.form-help { margin-top: 3px; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.form-field-body { margin-top: 9px; }
+.form-field-body > .input,
+.form-field-body > .select { width: 100%; max-width: 480px; }
+.form-field-body > .field-group { max-width: 640px; }
+.form-field.is-switch { max-width: 640px; }
+.form-field-body > .code-area { margin: 0; }
+.form-field.is-switch { display: flex; align-items: center; gap: 14px; }
+.form-field.is-switch .form-field-copy { flex: 1 1 auto; min-width: 0; }
+.form-field.is-switch > .switch { flex: 0 0 auto; margin-left: auto; }
+@media (max-width: 560px) {
+  .form-field { padding: 11px 0; }
+  .form-field-body { margin-top: 8px; }
+  .form-field-body > .input,
+  .form-field-body > .select,
+  .form-field-body > .field-group { max-width: none; }
+  .form-field.is-switch { max-width: none; }
+}
+
 /* dense config forms: inline key tokens, mini labelled fields, section jumps,
    and monospace JSON editors. Shared so every config page looks the same. */
 .field-key {

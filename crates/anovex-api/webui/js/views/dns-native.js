@@ -62,16 +62,18 @@
   /* Scalar controls stay on the same line as their label on desktop (the page
    * has ~30 of them) and only stack on phones; JSON editors and field groups
    * always take the full width. */
+  /* Every field is a form block: label (+ raw key) on top, help text, then the
+   * control full width. Switches keep label left / switch right. */
   function row(title, desc, control) {
     const text = String(control || '');
-    const isSwitch = text.indexOf('class="switch"') !== -1;
-    const isWide = text.indexOf('code-area') !== -1 || text.indexOf('field-group') !== -1 ||
-      text.indexOf('switch-pair') !== -1;
-    const cls = isSwitch ? '' : (isWide ? ' is-wrap' : ' is-inline');
-    return '<div class="settings-row' + cls + '">' +
-      '<div class="row-copy"><div class="row-title">' + title + '</div>' +
-      (desc ? '<div class="row-desc">' + desc + '</div>' : '') + '</div>' +
-      (control || '') + '</div>';
+    if (text.indexOf('class="switch"') !== -1) {
+      return '<div class="form-field is-switch"><div class="form-field-copy">' +
+        '<div class="form-label">' + title + '</div>' +
+        (desc ? '<div class="form-help">' + desc + '</div>' : '') + '</div>' + text + '</div>';
+    }
+    return '<div class="form-field"><div class="form-label">' + title + '</div>' +
+      (desc ? '<div class="form-help">' + desc + '</div>' : '') +
+      '<div class="form-field-body">' + text + '</div></div>';
   }
 
   function input(key, placeholder, type) {
@@ -165,7 +167,7 @@
         }).join('') +
       '</nav>' +
 
-      '<div data-role="form">' +
+      '<div class="form-stack" data-role="form">' +
         card('解析策略', 'tune',
           row('地址族策略' + keyTag('strategy'),
             'prefer_ipv4 / prefer_ipv6 / ipv4_only / ipv6_only；留空跟随各服务器设置',
@@ -249,7 +251,7 @@
             codeArea('prewarm', 3, '{"domains": ["example.com"], "interval": "1h"}')), { id: 'sec-optimistic' }) +
       '</div>' +
 
-      '<div data-role="json" style="display:none">' +
+      '<div class="form-stack" data-role="json" style="display:none">' +
         card('原生 DNS 配置（JSON）', 'mixin',
           '<p class="sheet-note">直接编辑完整 <code>[dns]</code> 段的 JSON。保存前内核会用真实解析器校验，' +
           '错误会明确提示且不会写入。</p>' +
