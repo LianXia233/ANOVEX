@@ -766,7 +766,7 @@ pub(crate) fn tun_stack(state: &ClashState) -> String {
                 }
             })
         })
-        .unwrap_or_else(|| "mixed".to_string())
+        .unwrap_or_else(|| "userspace".to_string())
 }
 
 pub(crate) fn allow_lan(state: &ClashState) -> bool {

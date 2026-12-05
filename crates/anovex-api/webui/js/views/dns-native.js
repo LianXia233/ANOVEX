@@ -391,6 +391,10 @@
       dns.groups = parseJson(K('groups').value, 'groups') || [];
       dns.rules = parseJson(K('rules').value, 'rules') || [];
       dns.final = K('final').value.trim() || null;
+      // TOML has no null: drop untouched optional fields instead of sending them.
+      Object.keys(dns).forEach(function (key) {
+        if (dns[key] === null) delete dns[key];
+      });
       return dns;
     }
 

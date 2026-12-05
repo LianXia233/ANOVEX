@@ -1370,6 +1370,9 @@ fn dns_json_to_toml(value: &Value) -> Result<toml::Value, String> {
                 // Skip empty optional collections the editor emits but that would create
                 // meaningless empty arrays/tables in the file.
                 match val {
+                    // The WebUI sends `null` for every untouched optional field; drop
+                    // them instead of failing the save (TOML has no null).
+                    Value::Null => continue,
                     Value::Array(a) if a.is_empty() => continue,
                     Value::Object(o) if o.is_empty() => continue,
                     _ => {}
@@ -1451,8 +1454,24 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
         }
     }
     if let Some(value) = patch.get("tunStack").and_then(|v| v.as_str()) {
-        if !matches!(value, "mixed" | "gvisor" | "system" | "userspace") {
-            return Err(format!("`tunStack={value}` 不受支持"));
+        // The core ships a single userspace (gVisor-like) stack; `system` and `mixed`
+        // are names from other kernels and must not be acknowledged.
+        if !matches!(value, "userspace" | "gvisor") {
+            return Err(format!(
+                "`tunStack={value}` 不受支持：内核仅实现 userspace / gvisor 栈"
+            ));
+        }
+    }
+    // Stack only exists on a TUN inbound: without one there is nothing to rewrite, so
+    // report it instead of forcing a pointless restart.
+    if let Some(stack) = patch.get("tunStack").and_then(|v| v.as_str()) {
+        let tun_enabled = patch.get("tun").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !tun_enabled && !super::has_tun(state) {
+            return Ok(json!({
+                "ok": true,
+                "restartRequired": false,
+                "warnings": [format!("TUN 未启用，协议栈 `{stack}` 保存后将在启用 TUN 时生效")],
+            }));
         }
     }
 
@@ -1660,6 +1679,10 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                         .iter()
                         .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tun"));
                     if !exists {
+                        let stack = patch
+                            .get("tunStack")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("userspace");
                         let mut entry = toml::Table::new();
                         entry.insert("tag".into(), toml::Value::String("tun-in".into()));
                         entry.insert("type".into(), toml::Value::String("tun".into()));
@@ -1668,7 +1691,7 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                             toml::Value::String("anovex0".into()),
                         );
                         entry.insert("mtu".into(), toml::Value::Integer(9000));
-                        entry.insert("stack".into(), toml::Value::String("userspace".into()));
+                        entry.insert("stack".into(), toml::Value::String(stack.to_string()));
                         list.push(toml::Value::Table(entry));
                     }
                     save_transparent_mode(state, "tun");
@@ -1679,6 +1702,22 @@ pub(crate) fn apply_config_patch(state: &ClashState, patch: &Value) -> Result<Va
                     }
                 }
             }
+        }
+    }
+    if let Some(stack) = patch.get("tunStack").and_then(|v| v.as_str()) {
+        let mut applied = false;
+        if let Some(inbounds) = table.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+            for inbound in inbounds.iter_mut() {
+                if inbound.get("type").and_then(|t| t.as_str()) == Some("tun") {
+                    if let Some(inbound) = inbound.as_table_mut() {
+                        inbound.insert("stack".into(), toml::Value::String(stack.to_string()));
+                        applied = true;
+                    }
+                }
+            }
+        }
+        if !applied && patch.get("tun").and_then(|v| v.as_bool()).unwrap_or_else(|| super::has_tun(state)) {
+            warnings.push(format!("TUN 未启用，协议栈 `{stack}` 将在启用 TUN 时生效"));
         }
     }
     if let Some(dns) = dns_patch {

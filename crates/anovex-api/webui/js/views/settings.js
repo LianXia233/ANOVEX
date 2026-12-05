@@ -60,8 +60,8 @@
             '<span class="chip chip-plain" data-role="core-chip">原生核心</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">虚拟网卡(TUN)</div><div class="row-desc">接管全局流量,需内核支持</div></div>' +
             '<button class="switch" role="switch" aria-checked="false" aria-label="tun" data-cfg="tun" type="button"><span class="thumb"></span></button></div>' +
-          '<div class="settings-row"><div class="row-copy"><div class="row-title">TUN 协议栈</div><div class="row-desc">gvisor 兼容 / system 性能 / mixed 均衡</div></div>' +
-            '<select class="select" data-cfg="tunStack"><option value="mixed">mixed</option><option value="gvisor">gvisor</option><option value="system">system</option></select></div>' +
+          '<div class="settings-row"><div class="row-copy"><div class="row-title">TUN 协议栈</div><div class="row-desc">内核只实现用户态栈：userspace 通用 / gvisor 兼容性更好</div></div>' +
+            '<select class="select" data-cfg="tunStack"><option value="userspace">userspace</option><option value="gvisor">gvisor</option></select></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">防火墙后端</div><div class="row-desc" data-role="firewall-backend">自动检测</div></div>' +
             '<span class="chip chip-plain" data-role="firewall-chip">—</span></div>' +
           '<div class="settings-row"><div class="row-copy"><div class="row-title">日志级别</div><div class="row-desc">影响日志详细程度</div></div>' +
@@ -137,6 +137,20 @@
       controls.proxyMode.value = value;
     }
 
+    /* Never leave the select blank: an unknown value coming from the config is
+     * shown as-is instead of silently falling back to the first option. */
+    function applyTunStack(value) {
+      if (!value) return;
+      const known = Array.prototype.map.call(controls.tunStack.options, function (o) { return o.value; });
+      if (known.indexOf(value) === -1) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = value + '（内核不支持）';
+        controls.tunStack.appendChild(opt);
+      }
+      controls.tunStack.value = value;
+    }
+
     function fill() {
       const cfgNow = ctx.state.config || {};
       const statusNow = ctx.state.status || {};
@@ -153,7 +167,7 @@
         const value = cfgNow[key] != null ? cfgNow[key] : statusNow[key];
         ui.setSwitch(controls[key], !!value);
       });
-      controls.tunStack.value = cfgNow.tunStack || statusNow.tunStack || 'mixed';
+      applyTunStack(cfgNow.tunStack || statusNow.tunStack || 'userspace');
       const core = ui.$('[data-role="core-version"]', root);
       if (core && statusNow.coreVersion) {
         const name = statusNow.coreType ? String(statusNow.coreType).toUpperCase() : 'ANOVEX';
