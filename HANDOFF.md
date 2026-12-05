@@ -1,13 +1,13 @@
 # ANOVEX 交接说明（Handoff）
 
 > 仓库：<https://github.com/LianXia233/ANOVEX>（分支 `master`）
-> 许可证：`GPL-3.0-or-later`。独立原生实现，未复制 sing-box 源码，参考其配置语义与线格式。
+> 许可证：`GPL-3.0-or-later`。代码独立编写、未直接复制上游源码；配置语义与线格式参考 sing-box 等项目，来源与致谢见 `docs/LICENSE_NOTES.md`。
 
 ---
 
 ## 1. 项目目标与硬约束
 
-以 `SagerNet/sing-box`、`MetaCubeX/mihomo` 与 `XTLS/Xray-core` 为功能基准，使用 **Rust + Tokio + TOML** 从底层构建一个独立、生产级的网络代理与网络管理核心：
+以 `SagerNet/sing-box`、`MetaCubeX/mihomo` 与 `XTLS/Xray-core` 生态为功能参照，使用 **Rust + Tokio + TOML** 从零构建一个生产级的网络代理与网络管理核心（代码独立编写、未直接复制上游源码，来源与致谢见 `docs/LICENSE_NOTES.md`）：
 
 1. **原生 DNS 引擎**：报文编解码、缓存/乐观刷新/持久化、Real-IP 分流、全 6 种传输（UDP/TCP/DoT/DoH/DoQ/DoH3）及其 `detour`、按配置隔离并严格直连的节点专用 `proxy_server_nameserver`；legacy fake-ip 已退役。
 2. **平台 DNS 接管**：Linux `nftables` / `iptables` 事务式接管（权限/后端探测、字节级备份、回读验证、失败回滚、`--simulate`）。

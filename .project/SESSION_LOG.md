@@ -412,3 +412,12 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 正确性：reset（`query(reset=true)`）用 `swap(0)` 原地清零不删条目，缓存句柄持续指向同一计数器；新增单测验证句柄在 reset 前后共享值与重置语义。
 - 先排除了两个低价值方向：recvmmsg/sendmmsg 批处理（Tokio 每 UDP session 独立 task，重构事件循环风险过高）、Counters false sharing（bytes_up/down 实际不在该单例高频更新，真正热路径是 ConnectionTracker）。体现「先定位真热点再动手」。
 - 验证：common 20 项 + protocol 93 项单测全绿，clippy `-D warnings` 全绿；证据等级标注为代码层确定性优化（未做 microbenchmark，避免引入 criterion 新依赖）。
+
+### 2026-12-05（第八轮）— 实机部署验证 + 文档来源透明化
+
+- 交叉编译 HEAD `6731bff` 为 `aarch64-unknown-linux-musl` 静态二进制（ELF64 AArch64、无 NEEDED 依赖），md5 `aca4e93b678df28e906d6d6f9c139033`，经 scp 上传至 ImmortalWRT SNAPSHOT 实机。
+- 安全部署：只读基线 → 备份 `/tmp/anovex_binbackup_20261205-130606` → 三项 bypass 红线核对（SSH 22 / LAN-only br-lan / @private_v4）→ 180s watchdog → md5 强校验 → 替换 `/usr/bin/anovex` → 同会话验证 API 200 → 写 `/tmp/anovex_bin_ok` 解除回滚。未 flush ruleset、未改 lan/br-lan/dropbear；nft anovex 表 md5 与备份一致 `e8b3677a...`。
+- 功能验证：WebUI 端口注入 `ANOVEX_API_PORT=9090`、dns-native.js 200、`/dns/raw` GET 200 返回原生 DNS 配置、内置公共加密 DNS（阿里/腾讯 + Cloudflare/Google/Quad9 IP DoH）强制注入齐全。
+- DNS 冷查询（每域名前清缓存）：国内 8 域名 0.08–0.14s（baidu/qq/taobao/jd/bilibili/163/douyin/zhihu），国外 8 域名经 dns-remote 加密 DoH 0.58–0.73s（google/github/cloudflare/youtube/wikipedia/amazon/microsoft/apple），缓存命中约 1.7ms。TCP 代理出口 4 站全 200（0.88–1.70s），UDP 1053 直查引擎 A/AAAA 正常。`/dns/audit` 核心未实现（`supported:false`，诚实边界）。
+- 防火墙只读核对：4 张表（fw4/bridge fw4/dnsmasq/anovex），anovex nat prerouting TCP redirect :7893、filter prerouting UDP tproxy :7894 + QUIC 443 reject，bypass_port 集合含 22/53/1053/7890-7894/9090；dnsmasq UDP53 劫持 counter 正常。
+- 文档来源透明化：按「合规透明式」统一优化 README/ARCHITECTURE/HANDOFF/ATOMDNS_ANALYSIS 的「独立重写/未复制源码」措辞；重写 `docs/LICENSE_NOTES.md` 为权威来源说明（许可立场 + 直接移植清单 + 上游致谢表：sing-box GPL-3.0 / mihomo GPL-3.0 / Xray-core MPL-2.0 / AtomDNS GPL-3.0 / v2ray-core MIT，许可证已联网核实）；README 增「许可证与致谢」段。

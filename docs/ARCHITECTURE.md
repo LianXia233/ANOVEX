@@ -1,8 +1,9 @@
 # ANOVEX 架构
 
-ANOVEX 是以 [sing-box](https://github.com/SagerNet/sing-box) 为主要功能基准，并参考
+ANOVEX 是以 [sing-box](https://github.com/SagerNet/sing-box) 生态为主要功能参照，并参考
 [Mihomo](https://github.com/MetaCubeX/mihomo) 与 [Xray-core](https://github.com/XTLS/Xray-core)
-配置语义、用 Rust + Tokio 从底层构建的独立网络代理与网络管理核心。本文描述当前真实架构、
+配置语义、用 Rust + Tokio 从零构建的网络代理与网络管理核心。代码独立编写、未直接复制上游源码；
+上游致谢与来源透明说明见 [docs/LICENSE_NOTES.md](LICENSE_NOTES.md)。本文描述当前真实架构、
 数据流、模块依赖与客观受限项。
 
 ## 1. 模块分层

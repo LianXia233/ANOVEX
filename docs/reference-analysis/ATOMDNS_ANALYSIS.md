@@ -13,7 +13,7 @@
 | 代码规模 | Rust 源文件 206 个；另有 19 个 Go 遗留文件 |
 | 配置 | YAML（MosDNS `sequence` / 插件语义），本项目保持 TOML 主配置 |
 
-**许可证结论**：AtomDNS 为 GPL-3.0，anovex 亦为 GPL-3.0-or-later，方向兼容。但 anovex 当前全部为独立重写，**不复制 AtomDNS 源码**；若后续直接移植具体算法，必须在该文件登记来源与版权，并保留声明（见 `docs/LICENSE_NOTES.md`）。
+**许可证结论**：AtomDNS 为 GPL-3.0，anovex 亦为 GPL-3.0-or-later，方向兼容。anovex 代码独立编写、未直接复制 AtomDNS 源码；本分析的参考集中在缓存落盘、预热、乐观刷新与观测维度等工程能力层面，对 AtomDNS 的贡献在此致谢。若后续直接移植具体算法，必须在 `docs/LICENSE_NOTES.md` 的「直接移植清单」登记来源与版权并保留声明。
 
 ## 2. Crate 结构（workspace 拆分）
 

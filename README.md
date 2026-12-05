@@ -2,7 +2,7 @@
 
 # ANOVEX
 
-**以 [sing-box](https://github.com/SagerNet/sing-box) 为功能基准，使用 Rust + Tokio + TOML 原生重构的高性能网络代理与网络管理核心**
+**以 [sing-box](https://github.com/SagerNet/sing-box) 生态为功能参照，使用 Rust + Tokio + TOML 从零构建的高性能网络代理与网络管理核心**
 
 [![CI](https://github.com/LianXia233/ANOVEX/actions/workflows/ci.yml/badge.svg)](https://github.com/LianXia233/ANOVEX/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20stable-orange?logo=rust)](https://www.rust-lang.org/)
@@ -168,6 +168,21 @@ anovex takeover --simulate
 
 三平台均由 `cross` 在容器内交叉编译为 **musl 静态二进制**，规避宿主 glibc 版本差异与 OpenWrt 无 glibc 加载器的问题。每个二进制附带独立 `.sha256`，汇总清单 `SHA256SUMS` 一并上传。`master` 推送与 PR 的常规格式/静态检查/测试仍由 `ci.yml` 负责。
 
+### 实机验证快照（2026-12-05，ImmortalWRT SNAPSHOT / aarch64）
+
+以 `aarch64-unknown-linux-musl` 静态二进制交叉部署，经备份、bypass 红线核对、180s watchdog 与同会话验证后确认稳定。以下为清空缓存后的实测数据（端到端耗时，非理论值）：
+
+| 项目 | 实测结果 |
+|---|---|
+| DNS 冷查询（国内 8 域名） | 0.08–0.14s（baidu / qq / taobao / jd / bilibili / 163 / douyin / zhihu） |
+| DNS 冷查询（国外 8 域名，经 `dns-remote` 加密 DoH 代理） | 0.58–0.73s（google / github / cloudflare / youtube / wikipedia / amazon / microsoft / apple） |
+| DNS 缓存命中 | 约 1.7ms（google 连续查询） |
+| TCP 代理出口 | google / github / cloudflare / youtube 全部 HTTP 200，0.88–1.70s |
+| UDP 数据面 | 直查引擎 UDP 1053 返回 A/AAAA 正常 |
+| 防火墙 | 4 张表结构完整，SSH/LAN/私网 bypass 与部署前基线零偏差 |
+
+> `/dns/audit` 端点核心未实现，返回 `supported:false`，属诚实边界而非故障。
+
 ---
 
 ## 已知边界
@@ -181,6 +196,6 @@ anovex takeover --simulate
 
 ---
 
-## 许可证
+## 许可证与致谢
 
-本项目为独立重写实现，参考 `sing-box` 的架构与配置行为但未复制其源码。`sing-box` 采用 **GPL-3.0** 许可证，本工作区统一以 **GPL-3.0-or-later** 分发，详见 [docs/LICENSE_NOTES.md](docs/LICENSE_NOTES.md)。
+本项目全部代码独立编写，未直接复制上游项目源码；架构设计、配置语义与协议线格式的实现参考了 [sing-box](https://github.com/SagerNet/sing-box)（GPL-3.0）、[mihomo](https://github.com/MetaCubeX/mihomo)（GPL-3.0）、[Xray-core](https://github.com/XTLS/Xray-core)（MPL-2.0）、[AtomDNS](https://github.com/jasonxtt/atomdns)（GPL-3.0）与 [v2ray-core](https://github.com/v2fly/v2ray-core)（MIT）等项目，在此致谢。各上游按其自身许可证独立分发，版权归各自作者所有。本工作区统一以 **GPL-3.0-or-later** 分发；完整的来源透明说明、参考范围与「直接移植清单」见 [docs/LICENSE_NOTES.md](docs/LICENSE_NOTES.md)。

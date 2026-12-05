@@ -2,6 +2,12 @@
 
 ## [0.1.1] - 2026-12-04（开发中）
 
+### Verified（2026-12-05 实机）
+
+- **aarch64 实机部署与端到端验证**：HEAD `6731bff` 交叉编译为 `aarch64-unknown-linux-musl` 静态二进制（md5 `aca4e93b678df28e906d6d6f9c139033`）部署至 ImmortalWRT SNAPSHOT。安全流程：只读基线 → 备份 → 三项 bypass 红线核对 → 180s watchdog → md5 强校验 → 原子替换 → 同会话验证写确认标记解除回滚；未 flush ruleset、未改 lan/dropbear，nft 表与基线 md5 一致。验证 WebUI 端口注入 9090、`/dns/raw` 原生端点 200、内置公共加密 DNS 强制注入、dns-native.js 加载 200。
+- **解析与链路实测**：清缓存后国内 8 域名冷查询 0.08–0.14s、国外 8 域名经 dns-remote 加密 DoH 0.58–0.73s、缓存命中约 1.7ms；TCP 代理出口 google/github/cloudflare/youtube 全 200（0.88–1.70s），UDP 1053 直查引擎 A/AAAA 正常。`/dns/audit` 端点核心未实现（`supported:false`，诚实边界）。
+- **文档来源透明化**：统一优化「独立重写/未复制源码」措辞为合规透明表述，新增上游致谢表（sing-box / mihomo / Xray-core / AtomDNS / v2ray-core，许可证已核实），详见 `docs/LICENSE_NOTES.md`。
+
 ### Fixed
 - **WebUI 完整支持内核 DNS 引擎全部能力**（`anovex-api/clash/webui_ext.rs` + `webui/js/views/dns-native.js`）：此前 WebUI 的 DNS 页面只走 mihomo 投影 `/dns/config`，仅暴露 nameserver/fallback/policy/ipv6/listen 等少数字段，内核 `DnsOptions` 的大量原生能力（strategy/timeout/缓存开关与容量/reverse_mapping/client_subnet/optimistic/prewarm/independent_cache/内置 UDP·TCP·DoT·DoH 监听/servers·groups·rules·final 的完整字段）无法配置。新增原生端点 `GET/PUT /dns/raw`（读写完整 `[dns]` 段，GET 直接返回内核 config.raw 原生结构 + supported_types），以及「DNS 原生配置」视图（表单 + JSON 双模式覆盖全部字段）。PUT 经 `json_to_toml` 转换后用真实内核 `Config::parse_str + validate` 校验，非法配置明确拒绝且不写盘；写盘复用既有备份/重启流程。新增 5 项单测（类型转换/嵌套字段/空集合跳过/合法完整配置合并/非法字段与类型拒绝）与 e2e 断言（原生端点返回完整字段 + 视图脚本可 serve）。既有三个 DNS 页保持不变、数据互通。
 - **WebUI 与内核 API 端口接线修复**（`anovex-api/lib.rs` + `webui/js/config.js`）：内嵌 WebUI 由 uhttpd :80 托管时，前端 `fallbackApiBase()` 原先硬编码回退端口 `9098`（无监听），而内核 `external_controller` 默认 `9090`，导致跨源 API 调用全部 404——页面能打开但接口接不上。改为后端渲染 index 时注入真实绑定端口 `window.ANOVEX_API_PORT=<listen_port>`（仅数字、无注入面，置于 config.js 之前），前端优先读取注入值、数值校验兜底 `9090`。新增单测（端口注入/占位符替换/自定义端口）与 e2e 断言（服务端 HTML 注入端口 == 真实监听端口）。前端 API 客户端与各视图的字段访问已核查：均具 `|| []` / `Array.isArray` / `.catch` / 可选链防护，无空指针解引用。
