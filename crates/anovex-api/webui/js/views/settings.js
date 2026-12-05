@@ -99,6 +99,13 @@
         '</div></div>' +
       '<div class="page-toolbar" style="justify-content:flex-end"><button class="btn is-primary" data-act="save" type="button">' + icon('check', 16) + '保存设置</button></div>';
 
+    /* Rows that hold a <select> stack under their description on phones; a
+     * long option label otherwise squeezes the title into three lines. */
+    ui.$$('.settings-row', root).forEach(function (row) {
+      const select = row.querySelector(':scope > .select');
+      if (select) row.classList.add('is-wrap');
+    });
+
     const controls = {
       mode: ui.$('[data-cfg="mode"]', root),
       proxyMode: ui.$('[data-cfg="proxyMode"]', root),

@@ -344,14 +344,15 @@
 
 /* ------------------------------------------------------------ DNS on phones */
 
-  /* DNS 进阶: tighter rhythm so a phone screen is not one control per fold. */
-  .dns-advanced .card { padding-top: 14px; padding-bottom: 14px; }
-  .dns-advanced .card-head { margin-bottom: 4px; }
-  .dns-advanced .settings-row { padding: 10px 0; }
-  .dns-advanced .row-desc { line-height: 1.45; }
-  .dns-advanced .dns-area { margin-bottom: 8px; font-size: 11.5px; min-height: 56px; }
-  .dns-advanced .sheet-note { margin: 2px 0 4px; font-size: 11px; }
-  .dns-advanced .page-toolbar { margin-bottom: 6px; }
+  /* Phone rhythm is a global rule, not a DNS-page patch: every card and
+   * settings row gets the same tighter spacing on narrow screens. */
+  .card { --card-pad: 16px; padding-top: 14px; padding-bottom: 14px; }
+  .card-head { margin-bottom: 4px; }
+  .settings-row { padding: 11px 0; }
+  .row-desc { line-height: 1.45; }
+  .sheet-note { margin: 2px 0 4px; font-size: 11px; }
+  .page-toolbar { margin-bottom: 6px; }
+  .dns-area { margin-bottom: 8px; font-size: 11.5px; min-height: 56px; }
 
   /* Manual query row: the flex toolbar used to leave the button alone on a
    * right-aligned line, which reads like a stray control on a phone. */
