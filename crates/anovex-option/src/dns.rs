@@ -1,6 +1,6 @@
 //! DNS section: servers (with address-derived transport type), rules and cache policy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use toml::Table;
@@ -61,9 +61,10 @@ pub struct DnsOptions {
     /// legacy system-resolver behaviour instead.
     #[serde(default = "default_true_dns")]
     pub proxy_server_nameserver_fallback: bool,
-    /// Built-in mainstream public DNS servers (domestic + international) injected into
-    /// `servers` when neither config nor subscription supplies any. Set `false` to run with
-    /// no built-in resolvers and rely entirely on configured upstreams.
+    /// Built-in mainstream public DNS servers (domestic + international) are force-injected
+    /// into `servers` on every load by tag (never overwriting a configured server), even when
+    /// `servers` is already populated. Set `false` to opt out and rely entirely on configured
+    /// upstreams.
     #[serde(default = "default_true_dns")]
     pub public_dns_fallback: bool,
     #[serde(default)]
@@ -122,11 +123,12 @@ pub fn default_proxy_server_nameserver() -> Vec<DnsServer> {
         .collect()
 }
 
-/// Mainstream public DNS servers (domestic + international) used as the built-in default
-/// `dns.servers` when neither the config nor a subscription supplies any. IP-form DoH/DoT
-/// URLs are bootstrap-free, so general-purpose resolution works out of the box without
-/// depending on the system resolver. Domestic endpoints are listed first so the default
-/// upstream (first server) stays fast/resilient inside mainland China.
+/// Mainstream public DNS servers (domestic + international) force-injected into `dns.servers`
+/// on every config load (unless `public_dns_fallback = false`). IP-form DoH/DoT URLs are
+/// bootstrap-free, so general-purpose resolution works out of the box without depending on the
+/// system resolver. Domestic endpoints are listed first so the default upstream (first server)
+/// stays fast/resilient inside mainland China; international encrypted endpoints (Cloudflare /
+/// Google / Quad9) are always present so domestic/foreign split resolution works by default.
 ///
 /// This is the GENERAL resolver pool, deliberately separate from
 /// [`DEFAULT_PROXY_SERVER_NAMESERVER`] which resolves only node domains (direct-only,
@@ -151,10 +153,18 @@ pub fn default_public_dns_servers() -> Vec<DnsServer> {
         .collect()
 }
 
-/// Injects the built-in public DNS servers into a config when `dns.servers` is empty and
-/// `dns.public_dns_fallback` is enabled. Both the typed options and the raw TOML table are
-/// updated so every consumer (DNS engine, WebUI `/dns/config`, config export) sees the same
-/// real values — no empty or hardcoded placeholders in the UI.
+/// Ensures the built-in public DNS servers are always present in a config, regardless of
+/// whether `dns.servers` is empty. The mainstream domestic + international encrypted resolvers
+/// must take part in the DNS engine out of the box so domestic/foreign split resolution and
+/// bootstrap-free encrypted DNS work without manual config edits.
+///
+/// Injection is **idempotent and non-destructive**:
+///   * built-in servers are appended only when their `tag` is not already configured, so a
+///     user/subscription-provided server (even one reusing a built-in tag) is never overwritten;
+///   * both the typed options and the raw TOML table are updated so every consumer (DNS engine,
+///     WebUI `/dns/config`, config export) sees the same real values — no empty or hardcoded
+///     placeholders in the UI;
+///   * an explicit `dns.public_dns_fallback = false` is still honoured as a deliberate opt-out.
 pub fn ensure_default_public_dns(dns: &mut DnsOptions, raw: &mut Table) {
     // Resolve the flag from the raw TOML: an explicit `public_dns_fallback = false` opts out,
     // while an absent `[dns]` section (whose derived Default is false) still means "enabled"
@@ -166,11 +176,28 @@ pub fn ensure_default_public_dns(dns: &mut DnsOptions, raw: &mut Table) {
         // No [dns] section at all: derived Default is false but that is NOT an explicit opt-out.
         None => false,
     };
-    if explicitly_off || !dns.servers.is_empty() {
+    if explicitly_off {
         return;
     }
-    let servers = default_public_dns_servers();
-    dns.servers = servers.clone();
+
+    let defaults = default_public_dns_servers();
+
+    // Never overwrite a server the user or a subscription already configured: match by tag.
+    let present: BTreeSet<&str> = dns.servers.iter().map(|s| s.tag.as_str()).collect();
+    let missing: Vec<&DnsServer> = defaults
+        .iter()
+        .filter(|s| !present.contains(s.tag.as_str()))
+        .collect();
+
+    // Typed side: force-inject every built-in resolver whose tag is absent. This is deliberately
+    // unconditional with respect to `dns.servers.is_empty()` — a configured DNS list must not
+    // suppress the default encrypted resolvers.
+    for server in &missing {
+        dns.servers.push((*server).clone());
+    }
+    if missing.is_empty() {
+        return;
+    }
 
     let Some(dns_table) = raw
         .entry("dns")
@@ -179,26 +206,29 @@ pub fn ensure_default_public_dns(dns: &mut DnsOptions, raw: &mut Table) {
     else {
         return;
     };
-    let entries: Vec<toml::Value> = servers
+    let raw_array = dns_table
+        .entry("servers")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let Some(entries) = raw_array.as_array_mut() else {
+        return;
+    };
+    // Mirror the typed-side tag set from raw as well, in case typed/raw ever drifted, so a
+    // duplicate `[[dns.servers]]` entry is never appended to the exported TOML.
+    let raw_tags: BTreeSet<String> = entries
         .iter()
-        .map(|s| {
-            let mut t = Table::new();
-            t.insert("tag".into(), toml::Value::String(s.tag.clone()));
-            t.insert(
-                "address".into(),
-                toml::Value::String(s.address.clone().unwrap_or_default()),
-            );
-            toml::Value::Table(t)
-        })
+        .filter_map(|v| v.as_table()?.get("tag")?.as_str().map(str::to_string))
         .collect();
-    // Replace only an empty/missing list; never clobber a user/subscription-provided one.
-    let empty = dns_table
-        .get("servers")
-        .and_then(|v| v.as_array())
-        .map(|a| a.is_empty())
-        .unwrap_or(true);
-    if empty {
-        dns_table.insert("servers".into(), toml::Value::Array(entries));
+    for server in &missing {
+        if raw_tags.contains(&server.tag) {
+            continue;
+        }
+        let mut t = Table::new();
+        t.insert("tag".into(), toml::Value::String(server.tag.clone()));
+        t.insert(
+            "address".into(),
+            toml::Value::String(server.address.clone().unwrap_or_default()),
+        );
+        entries.push(toml::Value::Table(t));
     }
 }
 
@@ -542,14 +572,113 @@ mod tests {
     }
 
     #[test]
-    fn ensure_default_public_dns_never_clobbers_configured_servers() {
-        let mut dns = DnsOptions::default();
-        dns.servers
-            .push(proxy_server_nameserver_from_url(0, "https://example.test/dns-query").unwrap());
-        let original = dns.servers.len();
+    fn ensure_default_public_dns_force_injects_without_clobbering_configured_servers() {
+        // `servers` is NOT empty, yet the built-in public resolvers must still be force-injected.
+        let mut dns = DnsOptions {
+            public_dns_fallback: true,
+            ..DnsOptions::default()
+        };
+        let mut custom =
+            proxy_server_nameserver_from_url(0, "https://example.test/dns-query").unwrap();
+        custom.tag = "my-dns".into();
+        dns.servers.push(custom);
+        // Mirror a real parse: the user server exists in both typed options and raw TOML.
+        let mut user_t = Table::new();
+        user_t.insert("tag".into(), toml::Value::String("my-dns".into()));
+        user_t.insert(
+            "address".into(),
+            toml::Value::String("https://example.test/dns-query".into()),
+        );
+        let mut dns_table = Table::new();
+        dns_table.insert(
+            "servers".into(),
+            toml::Value::Array(vec![toml::Value::Table(user_t)]),
+        );
+        let mut raw = Table::new();
+        raw.insert("dns".into(), toml::Value::Table(dns_table));
+        ensure_default_public_dns(&mut dns, &mut raw);
+
+        // User server survives verbatim and every built-in tag is now present.
+        let my = dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "my-dns")
+            .expect("custom server kept");
+        assert_eq!(
+            my.address.as_deref(),
+            Some("https://example.test/dns-query")
+        );
+        for (tag, _) in DEFAULT_PUBLIC_DNS_SERVERS {
+            assert!(
+                dns.servers.iter().any(|s| s.tag == *tag),
+                "missing injected tag {tag}"
+            );
+        }
+        assert!(dns.servers.iter().any(|s| s.tag.contains("-cn-")));
+        assert!(dns.servers.iter().any(|s| s.tag.contains("-global-")));
+
+        // Raw table mirrors typed side with the same tags, no duplicates.
+        let raw_servers = raw
+            .get("dns")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get("servers"))
+            .and_then(|v| v.as_array())
+            .expect("raw dns.servers");
+        let raw_tags: Vec<&str> = raw_servers
+            .iter()
+            .filter_map(|v| v.as_table()?.get("tag")?.as_str())
+            .collect();
+        assert_eq!(raw_tags.len(), dns.servers.len());
+        let unique: BTreeSet<&str> = raw_tags.iter().copied().collect();
+        assert_eq!(unique.len(), raw_tags.len(), "raw tags must be unique");
+    }
+
+    #[test]
+    fn ensure_default_public_dns_is_idempotent() {
+        let mut dns = DnsOptions {
+            public_dns_fallback: true,
+            ..DnsOptions::default()
+        };
         let mut raw = Table::new();
         ensure_default_public_dns(&mut dns, &mut raw);
-        assert_eq!(dns.servers.len(), original);
-        assert!(raw.get("dns").is_none());
+        let first_len = dns.servers.len();
+        let first_raw = raw.clone();
+        ensure_default_public_dns(&mut dns, &mut raw);
+        assert_eq!(
+            dns.servers.len(),
+            first_len,
+            "typed side must not grow twice"
+        );
+        assert_eq!(raw, first_raw, "raw side must be byte-for-byte stable");
+    }
+
+    #[test]
+    fn ensure_default_public_dns_preserves_user_override_of_builtin_tag() {
+        // A subscription may ship a custom endpoint under a built-in tag; never clobber it.
+        let mut dns = DnsOptions {
+            public_dns_fallback: true,
+            ..DnsOptions::default()
+        };
+        let mut override_server =
+            proxy_server_nameserver_from_url(0, "https://1.0.0.1/dns-query").unwrap();
+        override_server.tag = "public-global-cloudflare".into();
+        dns.servers.push(override_server);
+        let mut raw = Table::new();
+        ensure_default_public_dns(&mut dns, &mut raw);
+
+        let cf = dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "public-global-cloudflare")
+            .expect("cf tag");
+        assert_eq!(cf.address.as_deref(), Some("https://1.0.0.1/dns-query"));
+        assert_eq!(
+            dns.servers
+                .iter()
+                .filter(|s| s.tag == "public-global-cloudflare")
+                .count(),
+            1,
+            "no duplicate built-in tag"
+        );
     }
 }

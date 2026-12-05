@@ -135,7 +135,18 @@ async fn switch_dns_server_changes_live_preferred_upstream() {
 
     let preferred = dns.preferred_server();
     assert!(preferred.is_some(), "a preferred upstream must be selected");
-    assert_eq!(preferred.as_deref(), Some("dns-b"));
+    let preferred = preferred.unwrap();
+    // Built-in public DNS is force-injected, so there are more than two candidates. The
+    // contract is: switch away from the failing `dns-a` to a real configured upstream — not a
+    // hardcoded `dns-b` (router tag order is a HashMap and is intentionally unspecified).
+    assert_ne!(
+        preferred, "dns-a",
+        "must switch away from the failing upstream"
+    );
+    assert!(
+        dns.router().server_tags().iter().any(|t| t == &preferred),
+        "switched upstream `{preferred}` must be a configured server"
+    );
 
     runtime.shutdown();
     runtime.wait().await;

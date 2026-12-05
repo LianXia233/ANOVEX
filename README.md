@@ -24,6 +24,7 @@
   - 支持 **UDP / TCP / DoT / DoH / DoQ / DoH3** 全部 6 种上游传输，且 **全部支持 `dns.servers[].detour` 经任意出站隧道转发**（`quic` / `h3` 通过 `quinn::AsyncUdpSocket` 适配 `DatagramConnector`）。
   - **节点域名解析 `dns.proxy_server_nameserver`**（Mihomo `proxy-server-nameserver` 语义）：订阅/配置下发的 DoH/DoT/DoQ/DoH3/UDP/TCP 解析器专用于解析当前配置的出站节点服务器域名；专用引擎按 profile 隔离、仅直连（禁 detour）、独立缓存、无规则。配置/订阅下发时独占；未下发时默认回退内置国内 DoH，`proxy_server_nameserver_fallback = false` 可关闭回退。节点拨号器为严格模式：没有任何专用解析器或解析失败时域名解析直接失败，不回退系统解析器，避免跨配置解析泄漏与解析环回。
   - 内置 **UDP / TCP / DoT / DoH（RFC 8484 GET/POST）** DNS 服务端。
+  - **内置公共加密 DNS 强制注入**：每次加载配置都会按 tag 幂等补齐内置公共 DNS（国内 阿里/腾讯 + 国际 Cloudflare `1.1.1.1` / Google `8.8.8.8` / Quad9 `9.9.9.9`，均为 IP 式 DoH、bootstrap-free），**即使 `dns.servers` 已配置也强制加入**；用户/订阅自定义的同名服务器原样保留、不被覆盖。`dns.public_dns_fallback = false` 可显式关闭。国内外端点同时在线，配合 `dns.rules` / `[[dns.groups]]` 即可开箱分流。
   - **默认 Real-IP DNS**：DNS 始终返回真实上游 A/AAAA，配合入站 sniff 做域名规则匹配；legacy `fakeip` 配置仅作兼容识别，运行时跳过并告警，不再分配假 IP。
   - LRU + 负缓存 + TTL 钳制 + 乐观刷新（stale-while-revalidate）+ 单飞合并 + `disable_expire` + `reverse_mapping` + `experimental.cache_file` 原子持久化 + `[[dns.groups]]` 并发择优与组级 `strategy`。
 - **完整代理协议与传输栈（`anovex-protocol`）**

@@ -604,7 +604,9 @@ type = "direct"
     }
 
     #[test]
-    fn config_with_dns_servers_keeps_its_own_resolvers() {
+    fn config_with_dns_servers_keeps_own_resolvers_and_gains_defaults() {
+        // A configured DNS list must NOT suppress the built-in public resolvers: they are
+        // force-injected by tag while the user's own server is preserved verbatim.
         let text = r#"
 [dns]
 final = "my-dns"
@@ -624,8 +626,20 @@ tag = "direct"
 type = "direct"
 "#;
         let cfg = Config::parse_str(text).unwrap();
-        assert_eq!(cfg.dns.servers.len(), 1);
-        assert_eq!(cfg.dns.servers[0].tag, "my-dns");
+        let my = cfg
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "my-dns")
+            .expect("user server kept");
+        assert_eq!(
+            my.address.as_deref(),
+            Some("https://example.test/dns-query")
+        );
+        for (tag, _) in crate::dns::DEFAULT_PUBLIC_DNS_SERVERS {
+            assert!(cfg.dns.servers.iter().any(|s| s.tag == *tag));
+        }
+        assert!(cfg.dns.servers.iter().any(|s| s.tag.contains("-global-")));
     }
 
     #[test]

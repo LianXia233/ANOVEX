@@ -390,7 +390,13 @@ mod tests {
         // The result must be loadable by our own parser.
         let cfg = crate::Config::parse_str(&res.toml).unwrap();
         assert_eq!(cfg.inbounds.len(), 1);
-        assert_eq!(cfg.dns.servers.len(), 1);
+        // User server preserved verbatim; built-in public DNS force-injected by tag.
+        let remote = cfg.dns.servers.iter().find(|s| s.tag == "remote").unwrap();
+        assert_eq!(
+            remote.address.as_deref(),
+            Some("https://dns.google/dns-query")
+        );
+        assert!(cfg.dns.servers.iter().any(|s| s.tag.contains("-global-")));
     }
 
     #[test]

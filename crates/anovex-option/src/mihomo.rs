@@ -1925,7 +1925,13 @@ rules:
         );
 
         // DNS: upstreams, node-domain resolver, and policy-derived rules.
-        assert_eq!(config.dns.servers.len(), 4); // two ns + one fb? no: ns x2 + policy x1
+        // Subscription servers are preserved; built-in public DNS is force-injected by tag.
+        for (tag, _) in crate::dns::DEFAULT_PUBLIC_DNS_SERVERS {
+            assert!(
+                config.dns.servers.iter().any(|s| s.tag == *tag),
+                "built-in public DNS `{tag}` must be force-injected"
+            );
+        }
         assert_eq!(
             config.dns.proxy_server_nameserver[0].upstream(),
             Some("https://1.1.1.1/dns-query")

@@ -3,6 +3,7 @@
 ## [0.1.1] - 2026-12-04（开发中）
 
 ### Fixed
+- **内置公共加密 DNS 改为强制注入**（`anovex-option/dns.rs`）：`ensure_default_public_dns` 原仅在 `dns.servers` 为空时注入，导致用户/订阅一旦配置 DNS，内置的国内外公共加密 DNS 就缺席、无法开箱分流。改为每次加载都按 tag 幂等补齐内置公共 DNS（国内 阿里/腾讯 + 国际 Cloudflare/Google/Quad9，均 IP 式 DoH），**即使 servers 非空也强制加入**；用户/订阅自定义服务器（含复用内置 tag 者）原样保留不覆盖，typed 与 raw TOML 双向同步避免 WebUI 导出出现占位符，重复调用不产生重复项。`public_dns_fallback = false` 仍为显式关闭开关。同步更新 option/convert/mihomo 单测与 runtime recovery e2e 断言（切换上游不再硬编码 `dns-b`），README 增补说明。
 - **Geo 数据库缺库由内核自动下载与更新**：`route.geoip` / `route.geosite` 新增 `download_urls`（多源有序回退）与 `update_interval`（默认 24h）；用户提供的高速镜像优先，内置 gh-proxy 加速镜像 → ghfast → jsDelivr/raw → v2fly 上游 releases 兜底，下载走直连。响应经 protobuf 解析校验后原子落盘，任一源失败逐源告警、不影响启动；周期刷新写盘后由下次重载生效。相对 `path` 按配置文件目录解析，`download_detour` 仅兼容解析并显式告警忽略。
 - **国内外分流默认使用内核规则**：Mihomo 订阅中的 `GEOIP` / `GEOSITE` 分流规则（含嵌套逻辑规则）转换时逐条告警并忽略，改为注入 anovex 自有 `GeoIP.dat` / `GeoSite.dat` 分流规则与数据库路径，避免机场规则覆盖或误伤国内外分流。
 - **VMess 出站与标准实现互通**（实机定位，订阅节点 `early eof` 根因）：修正请求头指令部分 4 处编码偏差与 1 处分块长度偏差，均对齐 V2Fly 规范与 sing-vmess / v2ray-core 实现。
