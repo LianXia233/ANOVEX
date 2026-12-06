@@ -172,7 +172,12 @@ impl DnsCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let entry = guard.get(key)?.clone();
+        // A genuine miss (key not present at all) previously returned without touching
+        // `misses`, so `hit_ratio()` reported ~1.0 for a completely cold cache.
+        let Some(entry) = guard.get(key).cloned() else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         drop(guard);
         let mut message = entry.message;
         if !self.disable_expire {

@@ -270,6 +270,15 @@ impl H3Transport {
             {
                 body.extend_from_slice(chunk.chunk());
                 chunk.advance(chunk.remaining());
+                // Check *while* reading: the old post-loop check let the peer stream as much
+                // as it liked before anything was rejected.
+                if body.len() > 65535 {
+                    self.invalidate_session();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("DoH3 response body exceeds {}", body.len()),
+                    ));
+                }
             }
             if body.len() < 12 || body.len() > 65535 {
                 return Err(io::Error::new(

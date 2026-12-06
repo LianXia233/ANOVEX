@@ -205,7 +205,12 @@ impl Message {
             return Err(ParseError::BadHeader);
         }
         let mut pos = 12usize;
-        let mut questions = Vec::with_capacity(qdcount);
+        // The header counts are only bounded by constants, never compared with what actually
+        // arrived, so a 22-byte datagram declaring 4096/4096/4096 records used to force ~576 KiB
+        // of allocation before the first record even parsed. A question is >= 5 bytes and a
+        // record >= 11, so the remaining length gives a real budget to clamp against.
+        let budget = (buf.len() - pos) / 5;
+        let mut questions = Vec::with_capacity(qdcount.min(budget));
         for _ in 0..qdcount {
             let name = Name::decode(buf, &mut pos)?;
             if pos + 4 > buf.len() {

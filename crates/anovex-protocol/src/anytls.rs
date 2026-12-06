@@ -7,6 +7,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -1042,7 +1043,9 @@ where
     let mut hash = [0u8; 32];
     stream.read_exact(&mut hash).await?;
     let expected = password_hash(password);
-    if hash != expected {
+    // Knowledge of this hash *is* the credential, so the comparison must not leak how many
+    // leading bytes matched; `!=` on arrays short-circuits.
+    if !bool::from(hash.ct_eq(&expected)) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "anytls: authentication failed",

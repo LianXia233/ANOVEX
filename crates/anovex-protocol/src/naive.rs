@@ -8,6 +8,7 @@
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 use anovex_common::addr::SocksAddr;
 use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
@@ -414,7 +415,16 @@ pub async fn accept_connect(
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
         })
-        .is_some_and(|creds| users.iter().any(|(u, p)| creds == format!("{u}:{p}")));
+        .is_some_and(|creds| {
+            // Compare the credential in constant time and without early exit: `creds == …`
+            // would leak the length and prefix of a valid `user:password` to an offline
+            // prober who can time the 407.
+            let got = creds.into_bytes();
+            users.iter().any(|(u, p)| {
+                let want = format!("{u}:{p}").into_bytes();
+                got.len() == want.len() && bool::from(got.ct_eq(&want))
+            })
+        });
     if !authorized {
         reject(respond, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         return Err("naive: authentication failed".into());
