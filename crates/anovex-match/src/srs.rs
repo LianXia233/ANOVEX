@@ -515,11 +515,22 @@ fn read_ipset(r: &mut Reader<'_>) -> Result<Vec<String>, RuleSetError> {
     if count > 1_000_000 {
         return Err(r.err("implausible IP range count"));
     }
+    // `MAX_SRS_DECOMPRESSED` only bounds the *input*. A `(from, to)` pair costs ~10 bytes but
+    // expands into as many as 62 CIDR strings (measured for `0.0.0.1-255.255.255.254`), so a
+    // rule set a few kB large can produce hundreds of millions of `String`s and OOM the router
+    // (which runs `panic = "abort"`). Bound the *output* independently of the input.
+    const MAX_SRS_CIDRS: u64 = 250_000;
     let mut cidrs = Vec::new();
     for _ in 0..count {
         let from = read_ip(r)?;
         let to = read_ip(r)?;
-        cidrs.extend(range_to_cidrs(from, to));
+        let parts = range_to_cidrs(from, to);
+        if cidrs.len() as u64 + parts.len() as u64 > MAX_SRS_CIDRS {
+            return Err(r.err(format!(
+                "SRS IP set expands beyond {MAX_SRS_CIDRS} CIDR entries ({from}-{to})"
+            )));
+        }
+        cidrs.extend(parts);
     }
     Ok(cidrs)
 }

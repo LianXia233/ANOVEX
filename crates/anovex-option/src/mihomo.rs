@@ -585,11 +585,20 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
                 "password".into(),
                 tstr(map_str(proxy, "password").unwrap_or("")),
             );
-            if let Some(up) = map_u64(proxy, "up") {
-                table.insert("up_mbps".into(), Toml::Integer(up as i64));
-            }
-            if let Some(down) = map_u64(proxy, "down") {
-                table.insert("down_mbps".into(), Toml::Integer(down as i64));
+            // mihomo writes these as strings like "500 Mbps"; a value that is not a bare
+            // number must be reported, not dropped in silence.
+            for (key, field) in [("up", "up_mbps"), ("down", "down_mbps")] {
+                match proxy.get(key) {
+                    None => {}
+                    Some(val) => match map_u64(proxy, key) {
+                        Some(v) => {
+                            table.insert(field.into(), Toml::Integer(v as i64));
+                        }
+                        None => warnings.push(format!(
+                            "proxy `{name}`: {key} = `{val:?}` is not a plain number in Mbps;                              {field} not set"
+                        )),
+                    },
+                }
             }
             apply_tls(&mut table, proxy, true, Some(server), warnings, name);
         }
@@ -1260,7 +1269,8 @@ fn build_inline_provider_rules(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(t) = build_rule_condition(trimmed, &empty_providers, warnings, false) {
+                if let Some(t) = build_rule_condition(trimmed, &empty_providers, warnings, false, 0)
+                {
                     rules.push(Toml::Table(t));
                 } else {
                     warnings.push(format!(
@@ -1282,6 +1292,14 @@ enum RuleOutcome {
 
 /// Splits a comma-separated rule string at parenthesis depth 0 so logical payloads such as
 /// `AND,((DOMAIN-SUFFIX,google.com),(DST-PORT,443)),PROXY` keep their inner commas intact.
+/// Maximum nesting depth accepted for mihomo logical rules (`AND,((OR,((...))))`).
+///
+/// Rule strings arrive from a remote subscription, so the nesting is attacker-controlled while
+/// the YAML scalar itself is size-bounded by the parser. Without a cap, a few thousand levels
+/// inside one rule overflow the tokio worker stack, and `panic = "abort"` turns that into a
+/// process-wide crash. Real-world logical rules never exceed two or three levels.
+const MAX_LOGICAL_RULE_DEPTH: usize = 32;
+
 fn split_top_level_rule(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -1357,7 +1375,8 @@ fn convert_rule(
     };
 
     let mut table = if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
-        let Some(t) = build_logical_rule(&kind, value, providers, &mut result.warnings, raw) else {
+        let Some(t) = build_logical_rule(&kind, value, providers, &mut result.warnings, raw, 0)
+        else {
             return RuleOutcome::Skip;
         };
         t
@@ -1393,7 +1412,14 @@ fn build_logical_rule(
     providers: &HashMap<String, String>,
     warnings: &mut Vec<String>,
     raw_context: &str,
+    depth: usize,
 ) -> Option<Table> {
+    if depth > MAX_LOGICAL_RULE_DEPTH {
+        warnings.push(format!(
+            "rule `{raw_context}`: logical rule nesting deeper than {MAX_LOGICAL_RULE_DEPTH}; skipped"
+        ));
+        return None;
+    }
     let inner = strip_outer_parens(expr);
     let children_raw = split_top_level_rule(inner);
     let mut children = Vec::new();
@@ -1402,7 +1428,7 @@ fn build_logical_rule(
         if stripped.is_empty() {
             continue;
         }
-        match build_rule_condition(stripped, providers, warnings, true) {
+        match build_rule_condition(stripped, providers, warnings, true, depth + 1) {
             Some(t) => children.push(Toml::Table(t)),
             None => {
                 warnings.push(format!(
@@ -1443,12 +1469,13 @@ fn build_rule_condition(
     providers: &HashMap<String, String>,
     warnings: &mut Vec<String>,
     allow_logical: bool,
+    depth: usize,
 ) -> Option<Table> {
     let parts = split_top_level_rule(raw);
     let kind = parts.first()?.to_ascii_uppercase();
     let value = *parts.get(1)?;
     if allow_logical && matches!(kind.as_str(), "AND" | "OR" | "NOT") {
-        return build_logical_rule(&kind, value, providers, warnings, raw);
+        return build_logical_rule(&kind, value, providers, warnings, raw, depth);
     }
     let no_resolve = parts
         .get(2)

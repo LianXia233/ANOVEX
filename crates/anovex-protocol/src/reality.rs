@@ -317,14 +317,29 @@ struct ServerHelloInfo {
     key_share: [u8; 32],
 }
 
+/// Offset of the session-id length byte in a ServerHello record: TLS record header,
+/// handshake header, legacy_version, then random.
+const SH_SESSION_ID_LEN_OFFSET: usize = TLS_HEADER + 4 + 2 + TLS_RANDOM_SIZE;
+
 fn parse_server_hello(server_hello: &[u8]) -> Result<ServerHelloInfo, RealityError> {
-    if server_hello.len() < TLS_HEADER + 4 + 2 + TLS_RANDOM_SIZE {
+    // The guard must cover the session-id length byte itself, not just everything before it:
+    // a record whose payload is exactly `43 - TLS_HEADER + TLS_HEADER` bytes long used to pass
+    // the old `< SH_SESSION_ID_LEN_OFFSET` check and then index one past the end. `panic =
+    // "abort"` makes that a remote router kill, since the ClientHello is cleartext and any
+    // on-path peer can answer with a truncated ServerHello.
+    if server_hello.len() < SH_SESSION_ID_LEN_OFFSET + 1 {
         return Err(RealityError::BadServerHello("too short".into()));
     }
     let mut random = [0u8; 32];
     random.copy_from_slice(&server_hello[TLS_HEADER + 4 + 2..TLS_HEADER + 4 + 2 + 32]);
-    let mut cursor = TLS_HEADER + 4 + 2 + TLS_RANDOM_SIZE;
-    cursor += 1 + server_hello[cursor] as usize;
+    let sid_len = server_hello[SH_SESSION_ID_LEN_OFFSET] as usize;
+    let cursor = SH_SESSION_ID_LEN_OFFSET + 1 + sid_len;
+    // The cipher suite is the 2 bytes right after the session id.
+    if server_hello.len() < cursor + 2 {
+        return Err(RealityError::BadServerHello(
+            "truncated cipher suite".into(),
+        ));
+    }
     let cipher = u16::from_be_bytes([server_hello[cursor], server_hello[cursor + 1]]);
     let ext_ctx = extension_context(server_hello)?;
     for (ext_type, start, len) in ext_ctx {
@@ -565,6 +580,11 @@ async fn complete_tls13_handshake(
 
     let mut read_seq = 0u64;
     let mut handshake_buf = Vec::new();
+    // A TLS 1.3 handshake from a real server is a handful of tens-of-kB messages. `read_record`
+    // caps a *single* record but nothing bounded the accumulated buffer, so a server (or, on the
+    // xray path where the ServerHello is not yet authenticated, anyone on path) could keep
+    // emitting type-22 records and grow client memory without limit.
+    const MAX_HANDSHAKE_BUF: usize = 256 * 1024;
     let mut server_finished = false;
     let mut cert_verified = false;
     while !server_finished {
@@ -573,6 +593,9 @@ async fn complete_tls13_handshake(
             decrypt_inner(&server_key, &server_iv, read_seq, &header, &payload)?;
         read_seq += 1;
         if content_type == 22 {
+            if handshake_buf.len() + content.len() > MAX_HANDSHAKE_BUF {
+                return Err(RealityError::Tls("TLS handshake too large".into()));
+            }
             handshake_buf.extend_from_slice(&content);
         } else if content_type == 21 {
             return Err(RealityError::Tls("server closed during handshake".into()));
@@ -669,6 +692,12 @@ pub struct RealityStream<S> {
     read_off: usize,
     read_header: [u8; TLS_HEADER],
     read_header_len: usize,
+    /// Payload of the record currently being read, plus how many bytes have landed so far.
+    /// A TLS record routinely spans many TCP segments, so this must survive `Poll::Pending`;
+    /// keeping it on the stack silently lost the first N bytes of every multi-segment record
+    /// and made the next 5 ciphertext bytes be parsed as a record header.
+    read_payload: Vec<u8>,
+    read_payload_len: usize,
     write_queue: VecDeque<Vec<u8>>,
 }
 
@@ -719,28 +748,40 @@ impl<S: AsyncRead + Unpin> RealityStream<S> {
                     "TLS record too large",
                 )));
             }
-            let mut payload = vec![0u8; len];
-            let mut filled = 0;
-            while filled < len {
-                let mut rb = ReadBuf::new(&mut payload[filled..]);
+            // Resume an interrupted record instead of restarting it: `len` is re-derived from
+            // the same (already complete) header, so a partial payload from a previous poll is
+            // still valid.
+            if self.read_payload_len > len {
+                self.read_payload_len = 0;
+            }
+            if self.read_payload.len() < len {
+                self.read_payload.resize(len, 0);
+            }
+            while self.read_payload_len < len {
+                let mut rb = ReadBuf::new(&mut self.read_payload[self.read_payload_len..len]);
                 match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) if rb.filled().is_empty() => return Poll::Ready(Ok(())),
-                    Poll::Ready(Ok(())) => filled += rb.filled().len(),
+                    Poll::Ready(Ok(())) if rb.filled().is_empty() => {
+                        self.read_payload_len = 0;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Ok(())) => self.read_payload_len += rb.filled().len(),
                 }
             }
+            let payload = &self.read_payload[..len];
             let seq = self.read_seq;
-            let (content_type, content) =
-                match decrypt_inner(&self.read_key, &self.read_iv, seq, &header, &payload) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            e.to_string(),
-                        )))
-                    }
-                };
+            let decrypted = decrypt_inner(&self.read_key, &self.read_iv, seq, &header, payload);
+            self.read_payload_len = 0;
+            let (content_type, content) = match decrypted {
+                Ok(v) => v,
+                Err(e) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        e.to_string(),
+                    )))
+                }
+            };
             self.read_seq += 1;
             match content_type {
                 23 => {
@@ -1065,6 +1106,8 @@ impl Outbound for RealityOutbound {
             read_off: 0,
             read_header: [0u8; TLS_HEADER],
             read_header_len: 0,
+            read_payload: Vec::new(),
+            read_payload_len: 0,
             write_queue: VecDeque::new(),
         }))
     }
@@ -1256,6 +1299,8 @@ pub async fn connect_xray_reality(
         read_off: 0,
         read_header: [0u8; TLS_HEADER],
         read_header_len: 0,
+        read_payload: Vec::new(),
+        read_payload_len: 0,
         write_queue: VecDeque::new(),
     })
 }
@@ -1271,6 +1316,50 @@ mod tests {
             *byte = (i as u8).wrapping_mul(7).wrapping_add(3);
         }
         key
+    }
+
+    /// Regression for the off-by-one in `parse_server_hello`'s length guard: a record whose
+    /// payload is exactly long enough to hold the random but not the session-id length byte
+    /// used to index past the end. With `panic = "abort"` that was a remote router kill,
+    /// because the ClientHello is cleartext and any on-path peer can reply with a truncated
+    /// ServerHello.
+    #[test]
+    fn truncated_server_hello_lengths_are_rejected_not_panicking() {
+        let key = fixed_auth_key();
+        let mut random = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut random);
+        let mut share = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut share);
+        let hello = build_authenticated_server_hello(&key, &random, &share);
+        assert!(
+            parse_server_hello(&hello).is_ok(),
+            "the full reference ServerHello must still parse"
+        );
+
+        // Every prefix shorter than the full message must return Err, never panic.
+        for len in 0..hello.len() {
+            let prefix = hello[..len].to_vec();
+            let res = std::panic::catch_unwind(move || parse_server_hello(&prefix));
+            match res {
+                Err(_) => panic!("parse_server_hello panicked on a {len}-byte ServerHello prefix"),
+                Ok(Ok(_)) => {
+                    panic!("a {len}-byte ServerHello prefix must not parse as a full message")
+                }
+                Ok(Err(_)) => {}
+            }
+        }
+
+        // The exact previously-fatal shape: header + handshake header + version + random,
+        // nothing else.
+        let minimal = vec![0u8; SH_SESSION_ID_LEN_OFFSET];
+        assert!(parse_server_hello(&minimal).is_err());
+        // ... and one byte longer, where the length byte is read but the cipher suite is not.
+        let mut plus_one = minimal.clone();
+        plus_one.push(0x00);
+        assert!(parse_server_hello(&plus_one).is_err());
+        let mut plus_three = minimal.clone();
+        plus_three.extend_from_slice(&[0x00, 0x13, 0x01]);
+        assert!(parse_server_hello(&plus_three).is_err());
     }
 
     #[test]

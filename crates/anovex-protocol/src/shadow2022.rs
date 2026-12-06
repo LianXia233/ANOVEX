@@ -714,6 +714,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Ss2022Stream<S> {
         stream.read_exact(&mut sealed_var).await?;
         let var_hdr = open_aead(key.method, &subkey, &counter_nonce(1), &sealed_var)?;
         let addr_len = target_wire_len(&var_hdr)?;
+        // `addr_len` is derived from the peer's own atyp/domain-length bytes, so it can exceed
+        // the plaintext that was actually opened. The `+ 2` padding-length check below is one
+        // statement too late to protect this slice.
+        if var_hdr.len() < addr_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss2022 variable header shorter than its declared address",
+            ));
+        }
         let target = decode_target(&var_hdr[..addr_len])?;
         if var_hdr.len() < addr_len + 2 {
             return Err(io::Error::new(
