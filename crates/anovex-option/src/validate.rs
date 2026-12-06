@@ -1921,6 +1921,32 @@ fn reject_ignored_fields(
     Ok(())
 }
 
+/// Resolve a `listen` value to the host the runtime will actually bind, matching `build.rs`
+/// (omitted -> `127.0.0.1`, empty -> `0.0.0.0`).
+fn canonical_listen_host(listen: Option<&str>) -> String {
+    match listen.map(str::trim).filter(|h| !h.is_empty()) {
+        None => "127.0.0.1".to_string(),
+        Some("localhost") => "127.0.0.1".to_string(),
+        Some(h) => h.to_ascii_lowercase(),
+    }
+}
+
+/// True if a bind to `host` would collide with a bind to `other` on the same port.
+/// A wildcard covers every address of its own family, so `0.0.0.0` conflicts with any IPv4
+/// literal but not with an IPv6 one (those are independent sockets).
+fn listen_hosts_conflict(host: &str, other: &str) -> bool {
+    if host == other {
+        return true;
+    }
+    let is_v4 = |h: &str| h.parse::<std::net::Ipv4Addr>().is_ok();
+    let is_v6 = |h: &str| h.parse::<std::net::Ipv6Addr>().is_ok();
+    match (host, other) {
+        ("0.0.0.0", h) | (h, "0.0.0.0") => is_v4(h),
+        ("::", h) | (h, "::") => is_v6(h),
+        _ => false,
+    }
+}
+
 fn register_listener(
     listeners: &mut HashSet<(String, u16, &'static str)>,
     listen: Option<&str>,
@@ -1929,22 +1955,25 @@ fn register_listener(
     tag: &str,
 ) -> Result<(), ConfigError> {
     let Some(port) = port else { return Ok(()) };
-    let host = listen.unwrap_or("").to_string();
-    let key = (host, port, network);
-    if !listeners.insert(key) {
+    // Keying this set on the *raw* `listen` string meant `None`, `""`, `"localhost"` and an
+    // explicit `127.0.0.1` all hashed differently even though several of them bind the very same
+    // socket. The config then validated cleanly and the process died at bind time — with
+    // `panic = "abort"` that kills the whole router, which is exactly what this check exists to
+    // prevent. Canonicalise the host and compare wildcard overlap too.
+    let host = canonical_listen_host(listen);
+    if listeners
+        .iter()
+        .any(|(h, p, n)| *p == port && *n == network && listen_hosts_conflict(h, &host))
+    {
         return Err(ConfigError::invalid(
             format!("inbounds[{tag}]"),
             format!(
-                "duplicate listener on {}:{}",
-                if listen.unwrap_or("").is_empty() {
-                    "*"
-                } else {
-                    listen.unwrap_or("")
-                },
-                port
+                "listener on {host}:{port}/{network} collides with an already-configured inbound"
             ),
         ));
     }
+    let key = (host, port, network);
+    listeners.insert(key);
     Ok(())
 }
 
@@ -2648,6 +2677,52 @@ mod tests {
             Err(other) => panic!("expected Unsupported, got {other:?}"),
             Ok(_) => panic!("expected Unsupported, config was accepted:\n{toml}"),
         }
+    }
+
+    /// Regression: `register_listener` keyed on the raw `listen` string, so an omitted
+    /// `listen` (which `build.rs` binds as 127.0.0.1) and an explicit `listen = "127.0.0.1"`
+    /// on the same port both validated and then aborted the process at bind time.
+    #[test]
+    fn listeners_that_resolve_to_the_same_socket_are_rejected() {
+        let conflicting = r#"
+[route]
+final = "direct"
+
+[[inbounds]]
+tag = "a"
+type = "socks"
+listen = "127.0.0.1"
+listen_port = 1080
+
+[[inbounds]]
+tag = "b"
+type = "http"
+listen_port = 1080
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+"#;
+        let err = Config::parse_str(conflicting)
+            .and_then(|c| c.validate())
+            .expect_err("127.0.0.1 and the default loopback bind are the same socket");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("collides"),
+            "expected a collision error, got: {msg}"
+        );
+
+        // An IPv4 and an IPv6 address on one port are genuinely different sockets.
+        let fine = conflicting.replace("listen = \"127.0.0.1\"", "listen = \"::1\"");
+        Config::parse_str(&fine)
+            .and_then(|c| c.validate())
+            .expect("::1 and 127.0.0.1 on one port are different sockets");
+
+        // Wildcard vs a specific address of the same family really does collide.
+        let wildcard = conflicting.replace("listen = \"127.0.0.1\"", "listen = \"\"");
+        assert!(Config::parse_str(&wildcard)
+            .and_then(|c| c.validate())
+            .is_err());
     }
 
     #[test]

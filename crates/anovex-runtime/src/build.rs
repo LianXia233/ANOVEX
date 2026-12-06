@@ -175,7 +175,9 @@ pub struct Built {
     pub outbound_tags: Vec<String>,
     pub counters: Arc<Counters>,
     pub connections: Arc<ConnectionTracker>,
-    pub urltest_refresh: Option<Arc<RefreshHandle>>,
+    /// One entry per `urltest` outbound: with several groups, a single slot meant only the
+    /// last configured group ever got a refresher and the others stayed pinned to member 0.
+    pub urltest_refresh: Vec<Arc<RefreshHandle>>,
     /// `[dns.prewarm]` requery job: (domains, interval); spawned with the runtime token.
     pub prewarm: Option<(Vec<String>, Duration)>,
     /// Cancels the loopback listeners that implement outbound `detour`.
@@ -287,7 +289,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         );
     }
 
-    let mut urltest_refresh = None;
+    let mut urltest_refresh = Vec::new();
     let (outbounds, router, outbound_tags, outbound_registry, detour_cancel) = build_route(
         config,
         rule_sets.clone(),
@@ -1684,7 +1686,7 @@ async fn build_route(
     config: &Config,
     rule_sets: Arc<RuleSetTable>,
     probe: &Arc<ProbeEngine>,
-    urltest_refresh: &mut Option<Arc<RefreshHandle>>,
+    urltest_refresh: &mut Vec<Arc<RefreshHandle>>,
     psn_resolver: Option<Arc<dyn DomainResolver>>,
     geo: Arc<anovex_match::GeoDatabase>,
 ) -> Result<RouteBuild, BuildError> {
@@ -2244,7 +2246,7 @@ async fn build_route(
     }
 
     // Pass 2: groups see all simple members through the registry.
-    let mut refresh: Option<Arc<RefreshHandle>> = None;
+    let mut refresh: Vec<Arc<RefreshHandle>> = Vec::new();
     for outbound in &config.outbounds {
         let object: Arc<dyn Outbound> = match &outbound.kind {
             OutboundKind::Selector(opts) => {
@@ -2309,7 +2311,7 @@ async fn build_route(
                             .then(|| config.testing.interval.get())
                     })
                     .unwrap_or_else(|| Duration::from_secs(60));
-                refresh = Some(Arc::new(RefreshHandle {
+                refresh.push(Arc::new(RefreshHandle {
                     group: Arc::clone(&group),
                     period,
                 }));

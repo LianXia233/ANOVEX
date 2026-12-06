@@ -338,7 +338,7 @@ impl Runtime {
             }
         }
 
-        if let Some(group) = &built.urltest_refresh {
+        for group in &built.urltest_refresh {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }
 

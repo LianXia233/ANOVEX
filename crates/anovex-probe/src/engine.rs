@@ -72,6 +72,22 @@ pub struct ProbeStats {
     pub targets: usize,
 }
 
+/// Removes the single-flight entry a cancelled leader would otherwise leave behind, dropping
+/// the last `broadcast::Sender` so parked followers resolve instead of hanging forever.
+struct InflightGuard<'a> {
+    engine: &'a ProbeEngine,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.engine.inflight.lock().remove(&self.key);
+        }
+    }
+}
+
 pub struct ProbeEngine {
     config: ProbeConfig,
     sem: Arc<Semaphore>,
@@ -151,6 +167,16 @@ impl ProbeEngine {
             };
         }
 
+        // We are the leader for `key`. The entry must not outlive this future: if it is dropped
+        // at either await below (endpoint shutdown, a hot-reload `select!`, a client aborting a
+        // WebUI probe) the stored Sender keeps every follower parked on `rx.recv()` forever,
+        // and all later probes with the same dedupe key join that dead channel.
+        let mut leader = InflightGuard {
+            engine: self,
+            key: key.clone(),
+            armed: true,
+        };
+
         let permit = self
             .sem
             .clone()
@@ -163,7 +189,8 @@ impl ProbeEngine {
         let report = match result {
             Ok(report) => Arc::new(report),
             Err(e) => {
-                self.inflight.lock().remove(&key);
+                // `leader`'s Drop removes the entry and drops the Sender, which wakes the
+                // followers with `Cancelled`.
                 self.counters.failed.fetch_add(1, AtomicOrdering::Relaxed);
                 return Err(e);
             }
@@ -172,6 +199,7 @@ impl ProbeEngine {
         if let Some(tx) = self.inflight.lock().remove(&key) {
             let _ = tx.send(report.clone());
         }
+        leader.armed = false;
         self.record(report.clone());
         Ok(report)
     }
@@ -274,6 +302,11 @@ impl ProbeEngine {
     }
 
     /// Runs many requests in parallel, bounded by the configured concurrency.
+    ///
+    /// Results are returned **in the same order as `requests`**. Callers pair reports back to
+    /// their targets positionally (`UrlTestGroup::refresh` zips them), so `buffer_unordered`
+    /// would attribute each latency sample to an arbitrary member and make urltest select the
+    /// wrong proxy. `buffered` keeps the concurrency bound while preserving order.
     pub async fn run_many(
         &self,
         requests: Vec<ProbeRequest>,
@@ -281,7 +314,7 @@ impl ProbeEngine {
         let concurrency = self.config.concurrency.max(1);
         stream::iter(requests)
             .map(|req| async move { self.run(req).await })
-            .buffer_unordered(concurrency)
+            .buffered(concurrency)
             .collect()
             .await
     }

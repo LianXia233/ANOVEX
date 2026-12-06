@@ -128,7 +128,12 @@ final = "direct"
     let engine = runtime.dns_engine().expect("dns engine built");
 
     let ips = tokio::time::timeout(
-        Duration::from_secs(4),
+        // A QUIC handshake costs a round trip plus crypto setup; under a full
+        // `cargo test --workspace` on a 2-core runner it can exceed a few seconds purely
+        // from scheduler starvation (same case finishes in ~0.1s in isolation). Match the
+        // budget `doh3_runtime_e2e` already uses: generous enough to absorb load, still tight
+        // enough to catch a genuinely wedged handshake.
+        Duration::from_secs(20),
         engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
     )
     .await
@@ -176,7 +181,12 @@ final = "direct"
     let engine = runtime.dns_engine().expect("dns engine built");
 
     let ips = tokio::time::timeout(
-        Duration::from_secs(4),
+        // A QUIC handshake costs a round trip plus crypto setup; under a full
+        // `cargo test --workspace` on a 2-core runner it can exceed a few seconds purely
+        // from scheduler starvation (same case finishes in ~0.1s in isolation). Match the
+        // budget `doh3_runtime_e2e` already uses: generous enough to absorb load, still tight
+        // enough to catch a genuinely wedged handshake.
+        Duration::from_secs(20),
         engine.resolve("example.com", Strategy::Ipv4Only, &DnsQueryMeta::default()),
     )
     .await
