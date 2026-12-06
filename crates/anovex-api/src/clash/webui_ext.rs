@@ -3180,6 +3180,7 @@ pub(crate) fn spawn_profile_scheduler(state: Arc<ClashState>) {
         let mut last_attempt: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        let mut tick_no = 0u64;
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
         loop {
@@ -3188,6 +3189,13 @@ pub(crate) fn spawn_profile_scheduler(state: Arc<ClashState>) {
                 _ = ticker.tick() => {}
             }
             let now = tasks::unix_now();
+            // `TaskRegistry::prune` existed but was never called, so every `probe/batch` and
+            // `system/geo` request (dashboard auto-refresh included) leaked a finished task and
+            // a permanent entry in the `cancelled` set for the life of the process.
+            tick_no = tick_no.wrapping_add(1);
+            if tick_no.is_multiple_of(10) {
+                state.tasks.prune();
+            }
             for meta in state.profiles.list_metas() {
                 if meta.kind != "url" || meta.interval == 0 || meta.url.is_empty() {
                     continue;
@@ -3374,7 +3382,11 @@ async fn profile_patch(
     if !body.name.is_empty() {
         meta.name = body.name;
     }
-    meta.url = body.url;
+    // A PATCH that omits `url` sent an empty string here, which silently unbound the
+    // subscription and stopped auto-updates for that profile.
+    if !body.url.is_empty() {
+        meta.url = body.url;
+    }
     if body.interval > 0 && meta.url.is_empty() {
         return bad("本地配置没有订阅链接，无法开启自动更新");
     }
@@ -3464,6 +3476,10 @@ fn url_host(url: &str) -> String {
 // Backups
 // ---------------------------------------------------------------------------
 
+/// Upper bound on the *decompressed* size of an uploaded/restored gzip backup. Backups are
+/// configuration plus a little metadata; anything larger is a decompression bomb.
+const MAX_BACKUP_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+
 fn backup_dir(state: &ClashState) -> PathBuf {
     let dir = state.profiles.dir().join("backups");
     let _ = std::fs::create_dir_all(&dir);
@@ -3538,7 +3554,10 @@ fn create_backup(state: &ClashState, label: &str) -> Result<String, String> {
 
 fn read_backup(path: &std::path::Path) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut decoder = GzDecoder::new(&bytes[..]);
+    // The caller only bounded the *compressed* upload; a ~2 MB gzip stream can inflate to
+    // gigabytes (the process runs with panic=abort, so OOM is fatal). Read through `Take` so the
+    // decompressed size is capped independently of what the peer sent.
+    let mut decoder = GzDecoder::new(std::io::Read::take(&bytes[..], MAX_BACKUP_DECOMPRESSED));
     let mut text = String::new();
     decoder
         .read_to_string(&mut text)
@@ -3682,7 +3701,8 @@ async fn backup_upload(
     if body.len() > 24 * 1024 * 1024 {
         return bad("备份文件超过 24MB");
     }
-    let mut decoder = GzDecoder::new(&body[..]);
+    // See `read_backup`: cap the *decompressed* size, not just the uploaded bytes.
+    let mut decoder = GzDecoder::new(std::io::Read::take(&body[..], MAX_BACKUP_DECOMPRESSED));
     let mut text = String::new();
     if let Err(e) = decoder.read_to_string(&mut text) {
         return bad(format!("不是有效的 gzip 备份: {e}"));

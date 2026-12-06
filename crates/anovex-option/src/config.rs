@@ -359,7 +359,26 @@ impl Config {
         Self::parse_with_path(text, None)
     }
 
+    /// Parse configuration text that did **not** come from the operator's own file — a converted
+    /// subscription, an imported share link, or anything else fetched over the network.
+    ///
+    /// `${VAR}` expansion is deliberately skipped. A node name, password or URL is attacker
+    /// chosen, and expanding it would either leak this process's environment into the profile
+    /// file (and then into the WebUI, `/diagnostics` and error strings) or abort the whole
+    /// import when the variable happens to be unset.
+    pub fn parse_untrusted(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_impl(text, None, false)
+    }
+
     pub fn parse_with_path(text: &str, path: Option<PathBuf>) -> Result<Self, ConfigError> {
+        Self::parse_impl(text, path, true)
+    }
+
+    fn parse_impl(
+        text: &str,
+        path: Option<PathBuf>,
+        expand_env: bool,
+    ) -> Result<Self, ConfigError> {
         let mut table: Table = toml::from_str(text).map_err(|e| match &path {
             Some(p) => ConfigError::Parse {
                 path: p.clone(),
@@ -371,10 +390,12 @@ impl Config {
             },
         })?;
 
-        for (_, v) in table.iter_mut() {
-            expand_env_refs(v)?;
+        if expand_env {
+            for (_, v) in table.iter_mut() {
+                expand_env_refs(v)?;
+            }
+            apply_env_overrides(&mut table)?;
         }
-        apply_env_overrides(&mut table)?;
         let text_after_env = toml::to_string(&table).map_err(|e| {
             ConfigError::invalid("config", format!("failed to re-encode config: {e}"))
         })?;

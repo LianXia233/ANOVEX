@@ -130,6 +130,11 @@ impl TaskRegistry {
         self.tasks
             .write()
             .retain(|_, t| t.state == "running" || now.saturating_sub(t.updated) < 3600);
+        // The `cancelled` set is keyed by task id and was never trimmed, so every cancellation
+        // left a permanent string behind. An id that is no longer in `tasks` can never be
+        // looked up again.
+        let live = self.tasks.read();
+        self.cancelled.write().retain(|id| live.contains_key(id));
     }
 }
 

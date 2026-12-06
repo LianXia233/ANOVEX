@@ -339,7 +339,10 @@ fn finalize(
     if !result.errors.is_empty() {
         return Err(format!("转换失败: {}", result.errors.join("; ")));
     }
-    let config = anovex_option::Config::parse_str(&result.toml)
+    // Subscription / import output is not operator-authored: parse it without `${VAR}`
+    // expansion so attacker-chosen node names, passwords and URLs cannot pull this process's
+    // environment into the profile file or abort the import on an unset variable.
+    let config = anovex_option::Config::parse_untrusted(&result.toml)
         .map_err(|e| format!("生成的配置无法解析: {e}"))?;
     config
         .validate()
