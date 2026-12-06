@@ -3,14 +3,14 @@
 - TD-001 ~~anovex-dns 依赖中 hex/bytes/url/ipnet 部分未使用~~ 已复核关闭：源码实测 bytes 57 处、url 12 处、ipnet 3 处在用，hex 未在 manifest；clippy `-D warnings` 无告警，无需清理
 - TD-002 Stream 枚举手写 AsyncRead/AsyncWrite，未做 poll_write_vectored 优化
 - TD-003 DNS 引擎的失败切换是“主 server + 其它轮询”，未实现 per-server 健康评分
-- TD-004 server.rs 截断逻辑未处理 EDNS OPT 记录必须保留的细节（当前保留 header/question 与尽量多 answer）
+- TD-004 ~~截断未保留 EDNS OPT~~ 已解决：`truncate_response` 重写——按 RFC 2181 §9 **整组丢 RRset**（同名同类型同 class 一起走）、顺序为 answer → authority → 非 OPT additional，OPT 最后才丢（RFC 6891），TC 恒置位；4 单测覆盖（不截断原样返回 / 截断后 OPT 仍在且 TC 置位 / 只丢超尺寸 RRset / 只剩 question 仍可解析）。
 - TD-005 配置热加载只有 diff，没有“应用+失败回滚”执行器
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
 - TD-009 ~~代理链无环检测缺失~~ 已解决：`validate.rs::check_detour_cycles` 对出站 detour/group 边做三色 DFS，配置期拒绝环；`outbound_detour` 覆盖全部 21 种出站类型
 - TD-010 ~~urltest 只测成员端点 TCP 延迟，未通过代理隧道测真实请求延迟~~ 已解决：`UrlTestGroup` 配置 `url` 后经各成员出站隧道真实发起 HTTP 探测并计算端到端 RTT
 - TD-011 ~~SOCKS5 出站 UDP ASSOCIATE 缺失~~ 已关闭：`Socks5Outbound` 抽出 `handshake()`，新增 `Socks5UdpSession`（实现 `OutboundUdp`）经 `connect_udp_session()` 暴露，独立 UDP socket + 复用控制连接；BND.ADDR 为 unspecified 时回落到控制连接 peer IP（避免域名重解析）；FRAG≠0 与畸形包丢弃而不摧毁关联；monitor 任务监视控制连接 EOF 置 closed。测试：3 编解码单测 + 2 双 runtime e2e（单关联两目标 / 不可达目标不摧毁关联）。HTTP 出站无 UDP（对齐上游）。
 - TD-012 ~~字节统计（bytes_up/down）未接入 relay~~ 已复核关闭：`inbound/mod.rs::dial_via_router` 统一用 `TrackedStream` 包裹 TCP 数据流，`poll_read/poll_write` 经 `add_down/add_up` 计入连接与全局 Counters
-- TD-007 规则集 remote 下载无 ETag/If-Modified-Since 条件请求
+- TD-007 ~~规则集下载无条件请求~~ 已解决：`RuleSetLoader` 把上游 `ETag`/`Last-Modified` 存进旁路 `.meta`，下次带 `If-None-Match`/`If-Modified-Since`，304 直接用缓存（缓存缺失则退回无条件重取）；测试用本地 HTTP 源验证第二次必然带条件头且命中 304。
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
 
 - TD-013 WireGuard 仅消费对端 cookie reply，本端不主动生成 cookie reply（抗 DoS 的 cookie 机制未实现）；普通握手与互操作不受影响。

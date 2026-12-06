@@ -401,6 +401,72 @@ fn build_rule(entry: &SourceRule, index: usize) -> Result<CompiledRule, String> 
     })
 }
 
+/// Result of a remote rule set fetch.
+enum Download {
+    Fresh {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+    NotModified,
+}
+
+/// Validators cached next to the rule set body so the next fetch can be conditional.
+struct CacheMeta {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl CacheMeta {
+    async fn read(path: &Path) -> Option<Self> {
+        let text = tokio::fs::read_to_string(path).await.ok()?;
+        let mut meta = CacheMeta {
+            etag: None,
+            last_modified: None,
+        };
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("etag=") {
+                meta.etag = Some(value.to_string());
+            } else if let Some(value) = line.strip_prefix("last_modified=") {
+                meta.last_modified = Some(value.to_string());
+            }
+        }
+        if meta.etag.is_none() && meta.last_modified.is_none() {
+            return None;
+        }
+        Some(meta)
+    }
+
+    async fn write(&self, path: &Path) {
+        let mut text = String::new();
+        if let Some(etag) = self.etag.as_deref() {
+            text.push_str(&format!("etag={etag}\n"));
+        }
+        if let Some(last_modified) = self.last_modified.as_deref() {
+            text.push_str(&format!("last_modified={last_modified}\n"));
+        }
+        if text.is_empty() {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(path, text).await {
+            tracing::warn!(path = %path.display(), error = %e, "failed to write rule set cache metadata");
+        }
+    }
+}
+
+/// Sidecar path holding the validators for `cache_path`.
+fn meta_path(cache_path: &Path) -> PathBuf {
+    let mut name = cache_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ruleset".to_string());
+    name.push_str(".meta");
+    cache_path.with_file_name(name)
+}
+
 /// Loads rule sets from configuration, with an on-disk cache for remote sets.
 pub struct RuleSetLoader {
     client: reqwest::Client,
@@ -452,14 +518,55 @@ impl RuleSetLoader {
                     message: "remote rule set requires `url`".into(),
                 })?;
                 let cache_path = self.cache_path(tag, format);
-                let downloaded = self.download(url).await;
+                let meta = CacheMeta::read(&meta_path(&cache_path)).await;
+                let downloaded = self.download(url, &cache_path, meta.as_ref()).await;
                 match downloaded {
-                    Ok(bytes) => {
+                    Ok(Download::Fresh {
+                        bytes,
+                        etag,
+                        last_modified,
+                    }) => {
                         if let Err(e) = self.write_cache(&cache_path, &bytes).await {
                             tracing::warn!(tag, error = %e, "failed to write rule set cache");
                         }
+                        CacheMeta {
+                            etag,
+                            last_modified,
+                        }
+                        .write(&meta_path(&cache_path))
+                        .await;
                         self.parse_bytes(tag, &bytes, format, behavior)
                     }
+                    Ok(Download::NotModified) => match tokio::fs::read(&cache_path).await {
+                        Ok(bytes) => {
+                            tracing::debug!(tag, url, "rule set not modified, cache is current");
+                            self.parse_bytes(tag, &bytes, format, behavior)
+                        }
+                        // A 304 without a usable cache means our validator no longer matches
+                        // the file on disk: refetch unconditionally.
+                        Err(_) => match self.download(url, &cache_path, None).await {
+                            Ok(Download::Fresh {
+                                bytes,
+                                etag,
+                                last_modified,
+                            }) => {
+                                if let Err(e) = self.write_cache(&cache_path, &bytes).await {
+                                    tracing::warn!(tag, error = %e, "failed to write rule set cache");
+                                }
+                                CacheMeta {
+                                    etag,
+                                    last_modified,
+                                }
+                                .write(&meta_path(&cache_path))
+                                .await;
+                                self.parse_bytes(tag, &bytes, format, behavior)
+                            }
+                            Ok(Download::NotModified) | Err(_) => Err(RuleSetError::Download {
+                                tag: url.to_string(),
+                                message: "cache missing after 304".into(),
+                            }),
+                        },
+                    },
                     Err(e) => match tokio::fs::read(&cache_path).await {
                         Ok(bytes) => {
                             tracing::warn!(tag, url, error = %e, "download failed, using cached rule set");
@@ -522,28 +629,61 @@ impl RuleSetLoader {
         self.cache_dir.join(format!("{safe}.{ext}"))
     }
 
-    async fn download(&self, url: &str) -> Result<Vec<u8>, RuleSetError> {
-        let response = self
+    /// Fetches a remote rule set, using `If-None-Match`/`If-Modified-Since` when a cached copy
+    /// and its validators are present so unchanged sets cost a 304 instead of a full body.
+    async fn download(
+        &self,
+        url: &str,
+        cache_path: &Path,
+        meta: Option<&CacheMeta>,
+    ) -> Result<Download, RuleSetError> {
+        let mut request = self
             .client
             .get(url)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|e| RuleSetError::Download {
-                tag: url.to_string(),
-                message: e.to_string(),
-            })?;
+            .timeout(std::time::Duration::from_secs(30));
+        // Only send validators when the cache they describe still exists.
+        if let Some(meta) = meta {
+            if tokio::fs::metadata(cache_path).await.is_ok() {
+                if let Some(etag) = meta.etag.as_deref() {
+                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+                if let Some(last_modified) = meta.last_modified.as_deref() {
+                    request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+                }
+            }
+        }
+        let response = request.send().await.map_err(|e| RuleSetError::Download {
+            tag: url.to_string(),
+            message: e.to_string(),
+        })?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(Download::NotModified);
+        }
         if !response.status().is_success() {
             return Err(RuleSetError::Download {
                 tag: url.to_string(),
                 message: format!("HTTP {}", response.status()),
             });
         }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|e| RuleSetError::Download {
             tag: url.to_string(),
             message: e.to_string(),
         })?;
-        Ok(bytes.to_vec())
+        Ok(Download::Fresh {
+            bytes: bytes.to_vec(),
+            etag,
+            last_modified,
+        })
     }
 
     async fn write_cache(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -601,5 +741,116 @@ mod tests {
             dest_port: Some(443),
             ..Default::default()
         }));
+    }
+}
+
+#[cfg(test)]
+mod remote_cache_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Minimal HTTP/1.1 origin that answers 200 with an ETag on the first hit and 304 whenever
+    /// the client sends the matching `If-None-Match`.
+    async fn origin(body: &'static str) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let conditional = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        let conditional_counter = conditional.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = counter.clone();
+                let conditional_counter = conditional_counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let if_none_match = request
+                        .lines()
+                        .find(|line| line.starts_with("if-none-match:"))
+                        .map(|line| line["if-none-match:".len()..].trim().to_string());
+                    if if_none_match.as_deref() == Some("\"v1\"") {
+                        conditional_counter.fetch_add(1, Ordering::SeqCst);
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/rules.yaml"), requests, conditional)
+    }
+
+    fn remote_opt(url: &str) -> anovex_option::route::RuleSetOptions {
+        anovex_option::route::RuleSetOptions {
+            tag: "ads".into(),
+            set_type: "remote".into(),
+            format: Some("yaml".into()),
+            behavior: Some("domain".into()),
+            url: Some(url.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn second_load_is_conditional_and_reuses_cache() {
+        let (url, requests, conditional) = origin("payload:\n  - '+.ads.example'\n").await;
+        let dir = std::env::temp_dir().join(format!(
+            "anovex-ruleset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let loader = RuleSetLoader::new(reqwest::Client::new(), &dir);
+        let opt = remote_opt(&url);
+
+        let first = loader.load(&opt).await.expect("first load");
+        assert!(first.matches(&MatchContext {
+            domain: Some("x.ads.example"),
+            ..Default::default()
+        }));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let second = loader.load(&opt).await.expect("second load");
+        assert!(!second.matches(&MatchContext {
+            domain: Some("y.example"),
+            ..Default::default()
+        }));
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "second load refetches");
+        assert_eq!(
+            conditional.load(Ordering::SeqCst),
+            1,
+            "second load must be conditional"
+        );
+
+        // A validator mismatch (cache deleted between runs) still yields a usable set.
+        tokio::fs::remove_dir_all(&dir).await.ok();
+        let third = loader.load(&opt).await.expect("third load");
+        assert!(third.matches(&MatchContext {
+            domain: Some("ads.example"),
+            ..Default::default()
+        }));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

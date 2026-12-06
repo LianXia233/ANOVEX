@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use anovex_common::addr::SocksAddr;
 
 use crate::engine::DnsEngine;
-use crate::message::Message;
+use crate::message::{Message, Record};
 use crate::router::DnsQueryMeta;
 
 #[derive(Debug, Clone)]
@@ -332,33 +332,179 @@ fn is_fatal(e: &io::Error) -> bool {
     )
 }
 
-/// Truncates a response to fit the advertised UDP payload size (RFC 1035 §4.2.2).
+/// Truncates a response to fit the advertised UDP payload size.
+///
+/// Follows RFC 1035 §4.2.2 (set TC, drop what does not fit), RFC 2181 §9 (drop whole RRsets,
+/// never a partial set) and RFC 6891 §6.1.2 (an EDNS OPT record belongs in every response that
+/// had EDNS in the request, so it is the last thing to go — only when the question plus OPT
+/// alone cannot fit).
 pub fn truncate_response(mut message: Message, max_size: usize) -> Vec<u8> {
     let mut bytes = message.to_bytes();
     if bytes.len() <= max_size {
         return bytes;
     }
     message.header.flags |= 0x0200; // TC
-    while !message.answers.is_empty() {
-        message.answers.pop();
-        bytes = message.to_bytes();
-        if bytes.len() <= max_size {
-            return bytes;
-        }
-    }
-    while message
-        .additionals
-        .iter()
-        .any(|r| r.rtype == crate::record::RecordType::Opt)
-        && message.additionals.len() > 1
-    {
-        message
+    loop {
+        let progress = if !message.answers.is_empty() {
+            drop_last_rrset(&mut message.answers)
+        } else if !message.authorities.is_empty() {
+            drop_last_rrset(&mut message.authorities)
+        } else if message
             .additionals
-            .retain(|r| r.rtype != crate::record::RecordType::Opt);
+            .iter()
+            .any(|record| record.rtype != crate::record::RecordType::Opt)
+        {
+            drop_last_non_opt_additional(&mut message.additionals)
+        } else {
+            // Only question + OPT left: dropping OPT is better than an oversized datagram.
+            let before = message.additionals.len();
+            message
+                .additionals
+                .retain(|record| record.rtype != crate::record::RecordType::Opt);
+            before != message.additionals.len()
+        };
         bytes = message.to_bytes();
-        if bytes.len() <= max_size {
+        if bytes.len() <= max_size || !progress {
             return bytes;
         }
     }
-    bytes
+}
+
+/// Removes the trailing RRset (same name, type and class) as one unit.
+fn drop_last_rrset(records: &mut Vec<Record>) -> bool {
+    let Some(last) = records.last() else {
+        return false;
+    };
+    let key = (last.name.clone(), last.rtype, last.class);
+    let before = records.len();
+    records.retain(|record| (record.name.clone(), record.rtype, record.class) != key);
+    records.len() != before
+}
+
+/// Removes the trailing non-OPT additional record together with its RRset.
+fn drop_last_non_opt_additional(records: &mut Vec<Record>) -> bool {
+    let Some(index) = records
+        .iter()
+        .rposition(|record| record.rtype != crate::record::RecordType::Opt)
+    else {
+        return false;
+    };
+    let key = (
+        records[index].name.clone(),
+        records[index].rtype,
+        records[index].class,
+    );
+    let before = records.len();
+    records.retain(|record| (record.name.clone(), record.rtype, record.class) != key);
+    records.len() != before
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::message::Record;
+    use crate::name::Name;
+    use crate::record::{RData, RecordType};
+
+    fn response_with(payloads: usize, opt: bool) -> Message {
+        let name = Name::parse("example.com").expect("name");
+        let mut message = Message::new_query(0x1234, name.clone(), RecordType::A);
+        message.header.set_response(true);
+        message.header.set_ra(true);
+        for index in 0..payloads {
+            message.answers.push(Record {
+                name: name.clone(),
+                rtype: RecordType::A,
+                class: 1,
+                ttl: 300,
+                rdata: RData::A(Ipv4Addr::new(192, 0, 2, index as u8)),
+            });
+        }
+        if opt {
+            message.additionals.push(Record {
+                name: Name::root(),
+                rtype: RecordType::Opt,
+                class: 1232,
+                ttl: 0,
+                rdata: RData::Opt {
+                    options: Vec::new(),
+                },
+            });
+        }
+        message
+    }
+
+    #[test]
+    fn small_response_is_returned_untouched() {
+        let message = response_with(1, true);
+        let bytes = truncate_response(message, 1232);
+        let parsed = Message::parse(&bytes).expect("parse");
+        assert!(!parsed.truncated());
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.additionals.len(), 1);
+    }
+
+    #[test]
+    fn truncated_response_keeps_edns_opt_and_sets_tc() {
+        let message = response_with(4, true);
+        let full = message.to_bytes().len();
+        let limit = full - 16;
+        let bytes = truncate_response(message, limit);
+        assert!(bytes.len() <= limit, "{} > {}", bytes.len(), limit);
+        let parsed = Message::parse(&bytes).expect("parse");
+        assert!(parsed.truncated(), "TC must be set");
+        assert!(
+            parsed
+                .additionals
+                .iter()
+                .any(|r| r.rtype == RecordType::Opt),
+            "EDNS OPT must survive truncation"
+        );
+        assert!(parsed.answers.len() < 4, "some answers had to go");
+    }
+
+    #[test]
+    fn dropping_answers_prefers_whole_rrsets() {
+        let name = Name::parse("example.com").expect("name");
+        let mut message = response_with(0, true);
+        // Two RRsets that share the owner name but differ in type.
+        for index in 0..3 {
+            message.answers.push(Record {
+                name: name.clone(),
+                rtype: RecordType::A,
+                class: 1,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(198, 51, 100, index as u8)),
+            });
+        }
+        message.answers.push(Record {
+            name: name.clone(),
+            rtype: RecordType::Txt,
+            class: 1,
+            ttl: 60,
+            rdata: RData::Txt(vec!["x".repeat(200)]),
+        });
+        let limit = message.to_bytes().len() - 1;
+        let bytes = truncate_response(message, limit);
+        let parsed = Message::parse(&bytes).expect("parse");
+        assert!(parsed.truncated());
+        // The oversized TXT went away, and the three A records stayed together.
+        assert_eq!(parsed.answers.len(), 3);
+        assert!(parsed.answers.iter().all(|r| r.rtype == RecordType::A));
+        assert!(parsed
+            .additionals
+            .iter()
+            .any(|r| r.rtype == RecordType::Opt));
+    }
+
+    #[test]
+    fn question_only_response_still_parses() {
+        let message = response_with(8, false);
+        let bytes = truncate_response(message, 40);
+        let parsed = Message::parse(&bytes).expect("parse");
+        assert_eq!(parsed.questions.len(), 1);
+        assert!(parsed.truncated());
+    }
 }

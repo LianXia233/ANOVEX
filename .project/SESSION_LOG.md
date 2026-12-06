@@ -2,6 +2,12 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 技术债清理：DNS 截断与规则集条件请求（TD-004 / TD-007）
+
+- TD-004：`truncate_response` 原实现只 `pop()` 单条 answer、且遇到 OPT 会把它 retain 掉（RFC 6891 要求响应保留 OPT）。重写为：TC 置位 → 依次按 **RRset 整组**丢 answer / authority / 非 OPT additional → OPT 最后才丢；四个单测锁定行为（含「3 条 A 必须同进同退」与「只剩 question 仍可解析」）。
+- TD-007：`RuleSetLoader` 原来每次全量下载。现在把上游 `ETag`/`Last-Modified` 写进 `<cache>.meta` 旁路文件，下次带 `If-None-Match`/`If-Modified-Since`；304 直接用磁盘缓存并跳过解析失败风险，缓存与校验器不一致（文件被删）时退回无条件重取。测试用本地 HTTP 源，断言第二次请求一定带条件头且服务端命中 304。
+- 门禁：fmt / clippy `-D warnings` / 全量 **494** 项全绿。
+
 ## 2026-12-06 Naive padding（TD-029 收口）
 
 - 对照上游 `protocol/naive/{inbound,inbound_conn}.go`：padding 不是 HTTP 头长度混淆，而是**载荷分帧**——每个 CONNECT 必须带 `Padding` 头；双向各取前 8 次写，加 `[len:u16 BE][pad:u8][data][pad 个 0]` 前缀；读侧按同样的 8 次窗口剥壳。

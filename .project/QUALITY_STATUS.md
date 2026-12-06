@@ -54,3 +54,10 @@
 - `cargo test --workspace`：全绿，**489 项通过 / 0 失败 / 0 ignored**
 - 新增 `naive::tests` 4 项：`Padding` 头形状（30–61 字符、前 16 位字符集、其余 `~`）、逐字节喂入的分帧往返、仅前 8 次写分帧且长度前缀等于原始长度、>65535 自动切块（65535 + 1000）
 - 新增 e2e `unpadded_connect_is_rejected`：真实 TLS + h2 客户端不带 `Padding` 头 → 400；带 `Padding` 但密码错 → 407（与 upstream `naive` 一致）
+
+## 2026-12-06 技术债清理（TD-004 / TD-007）
+
+- `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings`：通过
+- `cargo test --workspace`：全绿，**494 项通过 / 0 失败 / 0 ignored**
+- DNS 截断 4 单测：不超限原样返回；截断后 OPT 保留 + TC 置位；超尺寸 RRset 整组丢弃（3 条 A 一起留、200 字节 TXT 走）；只剩 question 仍可解析
+- 规则集条件请求 1 单测：本地 HTTP 源计数，第二次加载必带 `If-None-Match` 且命中 304，缓存被删后退回无条件重取

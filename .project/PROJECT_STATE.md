@@ -10,7 +10,7 @@
 - 当前分支：master
 - 最新提交：以 `git log -1 origin/master` 为准；运行时修复与 Geo 缺库告警已在 master
 - 当前编译状态：最近一次全量验证 `cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
-- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，489 项通过 / 0 失败 / 0 ignored（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
+- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，494 项通过 / 0 失败 / 0 ignored（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector / 节点域名严格解析器（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验（未实现字段显式拒绝）、热加载 diff、sing-box JSON→TOML、**Mihomo/Clash YAML→TOML**（anovex-option）
