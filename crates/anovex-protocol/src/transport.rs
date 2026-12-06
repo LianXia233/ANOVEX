@@ -717,6 +717,10 @@ pub struct WsStream<S> {
     /// Fully encoded frames waiting to be written (control frames first).
     write_queue: VecDeque<Vec<u8>>,
     write_pos: usize,
+    /// True while the frames in `write_queue` carry the payload handed to the current
+    /// `poll_write` call. `poll_read` also enqueues Ping replies here, so the queue being
+    /// non-empty does not by itself mean "the caller's bytes are already queued".
+    write_pending_payload: bool,
 }
 
 impl<S> WsStream<S> {
@@ -733,6 +737,7 @@ impl<S> WsStream<S> {
             eof: false,
             write_queue: VecDeque::new(),
             write_pos: 0,
+            write_pending_payload: false,
         }
     }
 }
@@ -794,24 +799,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 "WS stream closed",
             )));
         }
-        if this.write_queue.is_empty() {
-            if !buf.is_empty() {
-                this.write_queue
-                    .push_back(encode_frame(0x2, buf, this.is_client));
-            } else {
-                return Poll::Ready(Ok(0));
-            }
-        }
+        // The old shape of this function only enqueued `buf` when `write_queue` happened to be
+        // empty, but still returned `Ok(buf.len())` after draining whatever *was* in the queue.
+        // A Ping reply queued by `poll_read` (or leftovers from an earlier partial write)
+        // therefore made the caller's bytes vanish while `write_all` reported success: silent
+        // request truncation for every TLS-free transport over WS. Enqueue the payload only
+        // once the backlog is gone, and track that we did.
         loop {
-            let Some(frame_len) = this.write_queue.front().map(|f| f.len()) else {
-                return Poll::Ready(Ok(buf.len()));
-            };
-            if this.write_pos >= frame_len {
-                this.write_queue.pop_front();
-                this.write_pos = 0;
-                if this.write_queue.is_empty() {
+            if let Some(frame_len) = this.write_queue.front().map(|f| f.len()) {
+                if this.write_pos >= frame_len {
+                    let was_payload_frame =
+                        this.write_pending_payload && this.write_queue.len() == 1;
+                    this.write_queue.pop_front();
+                    this.write_pos = 0;
+                    if was_payload_frame {
+                        this.write_pending_payload = false;
+                        return Poll::Ready(Ok(buf.len()));
+                    }
+                    continue;
+                }
+            } else {
+                if this.write_pending_payload {
+                    this.write_pending_payload = false;
                     return Poll::Ready(Ok(buf.len()));
                 }
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                this.write_queue
+                    .push_back(encode_frame(0x2, buf, this.is_client));
+                this.write_pending_payload = true;
                 continue;
             }
             let slice = &this.write_queue[0][this.write_pos..];

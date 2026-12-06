@@ -18,6 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 use anovex_common::addr::SocksAddr;
 use anovex_common::dial::{Dialer, DirectDialer, DomainResolver};
@@ -304,7 +305,10 @@ impl HmacChain {
     fn verify(&mut self, payload: &[u8], expected: &[u8]) -> bool {
         self.inner.update(payload);
         let full = self.inner.clone().finalize().into_bytes();
-        let ok = expected == &full[..HMAC_SIZE];
+        // Constant time: this is the per-record authentication tag on the inbound path, and a
+        // short-circuiting `==` turns an on-path writer into an incremental oracle for the
+        // chain digest.
+        let ok = bool::from(expected.ct_eq(&full[..HMAC_SIZE]));
         self.inner.update(&full[..HMAC_SIZE]);
         ok
     }
@@ -315,7 +319,7 @@ impl HmacChain {
         let mut probe = self.inner.clone();
         probe.update(payload);
         let full = probe.finalize().into_bytes();
-        expected == &full[..HMAC_SIZE]
+        bool::from(expected.ct_eq(&full[..HMAC_SIZE]))
     }
 }
 
@@ -603,17 +607,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while let Some(record) = this.write_queue.pop_front() {
-            match Pin::new(&mut this.inner).poll_write(cx, &record) {
-                Poll::Pending => {
-                    this.write_queue.push_front(record);
-                    return Poll::Pending;
+            // A short `Ok(n)` is not "come back later": the inner writer accepted n bytes
+            // and is ready for more without any new readiness event. Returning Pending
+            // there parks the task on a waker nobody will call, hanging the tunnel half a
+            // record deep. Pump the remainder; only yield on a genuine Pending.
+            let mut pos = 0usize;
+            loop {
+                if pos >= record.len() {
+                    break;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) if n < record.len() => {
-                    this.write_queue.push_front(record[n..].to_vec());
-                    return Poll::Pending;
+                match Pin::new(&mut this.inner).poll_write(cx, &record[pos..]) {
+                    Poll::Pending => {
+                        this.write_queue.push_front(record[pos..].to_vec());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "ShadowTLS record write returned zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => pos += n,
                 }
-                Poll::Ready(Ok(_)) => {}
             }
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -622,17 +638,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShadowTlsStream<S> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while let Some(record) = this.write_queue.pop_front() {
-            match Pin::new(&mut this.inner).poll_write(cx, &record) {
-                Poll::Pending => {
-                    this.write_queue.push_front(record);
-                    return Poll::Pending;
+            // A short `Ok(n)` is not "come back later": the inner writer accepted n bytes
+            // and is ready for more without any new readiness event. Returning Pending
+            // there parks the task on a waker nobody will call, hanging the tunnel half a
+            // record deep. Pump the remainder; only yield on a genuine Pending.
+            let mut pos = 0usize;
+            loop {
+                if pos >= record.len() {
+                    break;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) if n < record.len() => {
-                    this.write_queue.push_front(record[n..].to_vec());
-                    return Poll::Pending;
+                match Pin::new(&mut this.inner).poll_write(cx, &record[pos..]) {
+                    Poll::Pending => {
+                        this.write_queue.push_front(record[pos..].to_vec());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "ShadowTLS record write returned zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => pos += n,
                 }
-                Poll::Ready(Ok(_)) => {}
             }
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -995,17 +1023,29 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsServerStream<R, W>
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while let Some(record) = this.write_queue.pop_front() {
-            match Pin::new(&mut this.writer).poll_write(cx, &record) {
-                Poll::Pending => {
-                    this.write_queue.push_front(record);
-                    return Poll::Pending;
+            // A short `Ok(n)` is not "come back later": the inner writer accepted n bytes
+            // and is ready for more without any new readiness event. Returning Pending
+            // there parks the task on a waker nobody will call, hanging the tunnel half a
+            // record deep. Pump the remainder; only yield on a genuine Pending.
+            let mut pos = 0usize;
+            loop {
+                if pos >= record.len() {
+                    break;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) if n < record.len() => {
-                    this.write_queue.push_front(record[n..].to_vec());
-                    return Poll::Pending;
+                match Pin::new(&mut this.writer).poll_write(cx, &record[pos..]) {
+                    Poll::Pending => {
+                        this.write_queue.push_front(record[pos..].to_vec());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "ShadowTLS record write returned zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => pos += n,
                 }
-                Poll::Ready(Ok(_)) => {}
             }
         }
         Pin::new(&mut this.writer).poll_flush(cx)
@@ -1014,17 +1054,29 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for ShadowTlsServerStream<R, W>
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while let Some(record) = this.write_queue.pop_front() {
-            match Pin::new(&mut this.writer).poll_write(cx, &record) {
-                Poll::Pending => {
-                    this.write_queue.push_front(record);
-                    return Poll::Pending;
+            // A short `Ok(n)` is not "come back later": the inner writer accepted n bytes
+            // and is ready for more without any new readiness event. Returning Pending
+            // there parks the task on a waker nobody will call, hanging the tunnel half a
+            // record deep. Pump the remainder; only yield on a genuine Pending.
+            let mut pos = 0usize;
+            loop {
+                if pos >= record.len() {
+                    break;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) if n < record.len() => {
-                    this.write_queue.push_front(record[n..].to_vec());
-                    return Poll::Pending;
+                match Pin::new(&mut this.writer).poll_write(cx, &record[pos..]) {
+                    Poll::Pending => {
+                        this.write_queue.push_front(record[pos..].to_vec());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "ShadowTLS record write returned zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => pos += n,
                 }
-                Poll::Ready(Ok(_)) => {}
             }
         }
         Pin::new(&mut this.writer).poll_shutdown(cx)

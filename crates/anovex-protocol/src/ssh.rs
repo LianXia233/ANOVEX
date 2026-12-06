@@ -188,9 +188,17 @@ impl SshOutbound {
     }
 
     async fn session(&self) -> Result<Arc<SshSession>, OutboundError> {
-        let existing = self.session.lock().await;
+        let mut existing = self.session.lock().await;
         if let Some(session) = existing.as_ref() {
-            return Ok(Arc::clone(session));
+            // A cached session whose transport has closed can never serve another channel:
+            // `channel_open_direct_tcpip` fails forever and the outbound is permanently dead
+            // even though the server is reachable again. Drop it and reconnect (this mirrors
+            // the `close_reason()` handling in tuic.rs / hysteria2.rs).
+            if session.handle.is_closed() {
+                *existing = None;
+            } else {
+                return Ok(Arc::clone(session));
+            }
         }
         drop(existing);
 

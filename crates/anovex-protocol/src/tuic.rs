@@ -653,6 +653,10 @@ pub(crate) struct Fragment {
     total: u8,
     parts: Vec<Option<Vec<u8>>>,
     source: Option<SocksAddr>,
+    /// Buffered payload bytes across `parts` (avoids re-walking the vec on every datagram).
+    bytes: usize,
+    /// Last time a fragment of this packet arrived, used for staleness eviction.
+    updated: std::time::Instant,
 }
 
 struct TuicUdpSession {
@@ -757,18 +761,48 @@ pub(crate) fn parse_packet_bytes(
     }
 
     // Multi-fragment reassembly: buffer parts until all arrive.
+    //
+    // `packet_id`, `frag_total` and every payload length are chosen by the peer, and entries
+    // were previously only ever removed when a set *completed* - so a peer could keep every set
+    // incomplete and grow this table linearly with bytes sent. Cap the number of sets, the
+    // buffered bytes per set and in total, and evict sets that stopped making progress.
+    const MAX_FRAGMENT_SETS: usize = 1024;
+    const MAX_FRAGMENT_BYTES_PER_SET: usize = 64 * 1024;
+    const FRAGMENT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    let now = std::time::Instant::now();
+    fragments.retain(|_, f| now.duration_since(f.updated) < FRAGMENT_TTL);
+    if fragments.len() >= MAX_FRAGMENT_SETS {
+        // Still full of live sets: make room the same blunt way the Hysteria2 path does.
+        fragments.clear();
+    }
+
     let entry = fragments.entry(packet_id).or_insert_with(|| Fragment {
         total: frag_total,
         parts: vec![None; frag_total as usize],
         source: None,
+        bytes: 0,
+        updated: now,
     });
     if entry.total != frag_total || frag_id as usize >= entry.parts.len() {
         return Ok(None);
     }
+    // A reassembled TUIC packet can never legitimately exceed one large datagram; reject sets
+    // that would grow past that instead of buffering them.
+    let replace_len = entry.parts[frag_id as usize]
+        .as_ref()
+        .map_or(0, |v| v.len());
+    if entry.bytes.saturating_sub(replace_len) + payload.len() > MAX_FRAGMENT_BYTES_PER_SET {
+        fragments.remove(&packet_id);
+        return Err(OutboundError::Invalid(
+            "tuic UDP fragment set exceeds size budget".into(),
+        ));
+    }
+    entry.bytes += payload.len() - replace_len;
     entry.parts[frag_id as usize] = Some(payload);
     entry.source = Some(source);
+    entry.updated = now;
     if entry.parts.iter().all(|p| p.is_some()) {
-        let mut assembled = Vec::new();
+        let mut assembled = Vec::with_capacity(entry.bytes);
         for bytes in entry.parts.iter().flatten() {
             assembled.extend_from_slice(bytes);
         }

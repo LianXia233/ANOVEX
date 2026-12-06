@@ -149,6 +149,31 @@ fn open_chunk(
 }
 const VERSION: u8 = 1;
 /// Maximum on-wire chunk length (2-byte length field, VMess spec caps it at 2^14).
+/// The VMess AEAD chunk nonce is `counter_be16 || iv[2..12]`, so the 16-bit counter is part of
+/// the on-wire format and cannot be widened without breaking interop. It must therefore never
+/// wrap: two chunks sharing a nonce under the same per-connection key leak the XOR of their
+/// plaintexts (and make the tag forgeable for AES-GCM). With `MAX_CHUNK` that is exactly 1 GiB
+/// per direction, which a single large download reaches routinely and silently. Once exhausted,
+/// the stream is terminated instead of continuing insecurely.
+const VMESS_MAX_CHUNKS: u64 = 65_536;
+
+#[inline]
+fn next_chunk_counter(counter: &mut u16, dir: &str) -> io::Result<()> {
+    match counter.checked_add(1) {
+        Some(next) => {
+            *counter = next;
+            Ok(())
+        }
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "VMess AEAD {dir} chunk counter exhausted after {VMESS_MAX_CHUNKS} chunks \
+                 (~1 GiB): refusing to reuse an AEAD nonce, the stream must be rekeyed"
+            ),
+        )),
+    }
+}
+
 const MAX_CHUNK: usize = 1 << 14;
 /// Maximum plaintext bytes per chunk; the length field carries the *sealed* length.
 const MAX_CHUNK_PLAIN: usize = MAX_CHUNK - 16;
@@ -824,7 +849,7 @@ impl ChunkWriter {
         self.out
             .extend_from_slice(&(sealed.len() as u16).to_be_bytes());
         self.out.extend_from_slice(&sealed);
-        self.counter = self.counter.wrapping_add(1);
+        next_chunk_counter(&mut self.counter, "outbound")?;
         Ok(())
     }
 
@@ -1106,7 +1131,9 @@ impl AsyncRead for ChunkReader {
                 );
             }
             let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed)?;
-            this.counter = this.counter.wrapping_add(1);
+            if let Err(e) = next_chunk_counter(&mut this.counter, "inbound") {
+                return Poll::Ready(Err(e));
+            }
             this.plain = plain;
             this.pos = 0;
         }
@@ -1725,7 +1752,9 @@ where
             nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
             nonce[2..].copy_from_slice(&this.iv[2..12]);
             let plain = open_chunk(this.cipher, &this.key, &nonce, &sealed[..cipher_len])?;
-            this.counter = this.counter.wrapping_add(1);
+            if let Err(e) = next_chunk_counter(&mut this.counter, "inbound") {
+                return Poll::Ready(Err(e));
+            }
             this.plain = plain;
             this.pos = 0;
         }
@@ -1760,7 +1789,9 @@ where
         nonce[..2].copy_from_slice(&this.counter.to_be_bytes());
         nonce[2..].copy_from_slice(&this.iv[2..12]);
         let sealed = seal_chunk(this.cipher, &this.key, &nonce, &buf[..take])?;
-        this.counter = this.counter.wrapping_add(1);
+        if let Err(e) = next_chunk_counter(&mut this.counter, "outbound") {
+            return Poll::Ready(Err(e));
+        }
         // v2ray's writer draws the padding length first, then masks (sealed + padding).
         let padding_len = if this.padding {
             this.mask

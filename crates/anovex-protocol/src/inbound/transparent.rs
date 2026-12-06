@@ -555,7 +555,15 @@ async fn relay_udp(
     let session = open_udp_session(&ctx, &target, peer).await?;
     session.send_to(payload, &target).await?;
     let mut resp = vec![0u8; 64 * 1024];
-    let (n, from) = session.recv_from(&mut resp).await?;
+    // This runs in a task spawned per received datagram, and most datagrams get no reply at
+    // all (lossy DNS, firewalled targets). An un-timed `recv_from` therefore leaked the
+    // session, its socket, its tracker entry and the task itself forever; under packet-rate
+    // traffic that exhausts fds and memory. Bound the wait by the inbound's UDP timeout.
+    let received = tokio::time::timeout(ctx.udp_timeout, session.recv_from(&mut resp)).await;
+    let (n, from) = match received {
+        Ok(r) => r?,
+        Err(_) => return Ok(()),
+    };
     // Reply with the original destination as source so the client's NAT/TPROXY state matches.
     let _ = reply_socket.send_to(&resp[..n], peer).await;
     let _ = from;
