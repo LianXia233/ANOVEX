@@ -523,3 +523,25 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
 - 诚实边界：http/mixed 入站 TLS、http 出站 TLS/path/headers、出站 detour、独立 reality、DNS 上游 bind/interface/headers/independent_cache、TUN include/exclude、log.output、external_ui 显式 Unsupported；WireGuard/ShadowTLS/VMess 入站限制写入矩阵与 DEBT。
 - 本地门禁：fmt / clippy `-D warnings` / 432 项测试全绿（4 核）。
 - 实机：192.168.88.186（aarch64 ImmortalWrt，实机 IP 与任务给出的 192.68.88.186 不同，前者可达；用 Paramiko 密码登录）。验证 SOCKS/HTTP/Mixed、SS/Trojan/VLESS/VMess/Naive/AnyTLS/Hysteria2/TUIC（TCP+UDP，含并发 UDP 与 TUIC UoT）、DNS UDP/TCP/DoT/DoH/DoQ/DoH3、TUN 真内核 TCP+UDP、nft REDIRECT TCP+UDP。测试后清理 `/tmp/anovex-e2e`、netns、进程；生产 `/usr/bin/anovex`（md5 `61af45f3...`）与 `inet anovex` nft 表（md5 `e8b3677a...`）未改。
+
+
+## 2026-12-07 · 全仓复审与加固（TD-034..059）
+
+- 范围：12 个 crate 逐文件静态复审（protocol / dns / match / route / probe / option / runtime /
+  api / platform / cli / recovery / common），以「远程输入可达」为标准筛真问题，不报风格项。
+- 修复 26 项，详见 `CHANGELOG.md` [0.1.2] 与 `DEBT.md` TD-034..059。
+- 关键放大因素：`[profile.release] panic = "abort"` —— 任一 panic 即整进程死亡，
+  因此「越界 panic」和「解压/展开无界」不是「断一条连接」而是远程 DoS。
+- 证据：
+  - `cargo fmt --all -- --check` 通过
+  - `cargo clippy --workspace --all-targets -- -D warnings` exit 0
+  - `cargo test --workspace --no-fail-fast -j 2 -- --test-threads=2` 498 / 0 / 0
+  - TD-034 负对照：还原长度门为 `< 43` 后新用例报
+    `panicked on a 43-byte ServerHello prefix`
+  - TD-054 负对照：还原为按原始 `listen` 字符串建键后新用例失败
+- 环境：本沙箱无 Rust 工具链，需 rustup（USTC 镜像：`RUSTUP_DIST_SERVER`）；
+  `/workspace` 配额 10 GB，默认 debug profile 下 `anovex-runtime` 的 56 个集成测试二进制会撑满配额
+  并在 link 阶段报 `Disk quota exceeded`，验证时用 `RUSTFLAGS="-C debuginfo=0 -C strip=symbols"`
+  （仅本机环境变量，不写进仓库）。曾因该配额耗尽产生一次 `doq_runtime_e2e` 假失败，
+  清理后复跑全绿。
+- 未做：不 push、不打 tag（遵守 AGENTS.md）；TD-061/066 等鉴权与路由语义改动需用户定方向。

@@ -8,7 +8,7 @@
 
 | 维度 | 内容 |
 | :--- | :--- |
-| **当前阶段** | 核心协议全特性、WebUI 托管与运行时链路修复已完成；已对照 sing-box 上游补齐 SOCKS5 出站 UDP ASSOCIATE、ShadowTLS v3 入站与 decoy `hmacIgnore`、AnyTLS padding scheme 与客户端会话复用；剩余零散 `PLANNED` 项按需推进 |
+| **当前阶段** | 核心协议全特性、WebUI 托管与运行时链路修复已完成；SOCKS5 出站 UDP、ShadowTLS v3 入站 + `hmacIgnore`、AnyTLS padding/会话复用/每流隔离、Naive padding 均已落地；2026-12-07 完成 12 crate 全仓复审并修复 TD-034..059（含 3 个远程可触发进程级崩溃），剩余项见 `.project/DEBT.md` |
 | **阶段目标** | 保持全工作区零警告与真实 E2E 覆盖，逐步补齐剩余入站协议（ssh）、路由匹配数据源与 AnyTLS 会话复用 |
 | **当前阻塞/限制** | Linux 特权能力（内核 TUN / Redirect / TProxy / 系统 DNS 接管）需 `CAP_NET_ADMIN` / `root`；`quic` / `h3` DNS detour 经出站 UDP 会话，不经 TCP 出站隧道；Geo 规则需外部 `.dat` 路径，缺失时告警并落入 `final` |
 | **验收标准** | `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 及全套 E2E / 单元测试全部通过 |
@@ -40,10 +40,9 @@
 1. **入站 `ssh`**：基于 `russh` server 实现 `direct-tcpip` / session 转发（上游 sing-box 亦无 ssh 入站，属自研项）
 2. **接口 / 网络类型匹配数据源**：路由规则中的物理接口名与网络类型（Wi-Fi / Cellular）匹配
 3. **WireGuard/WARP IP 封装数据面**（TD-022）：smoltcp 封装或永久保持自有对端定位
-4. **Naive padding**（TD-029 剩余）
 
 ## 2026-12-06 审计收口
 
 - 已完成：全量代码/协议审查、P0 修复批次、未实现能力显式拒绝、文档矩阵同步、本地门禁全绿、aarch64 实机端到端验证与清理。
 - 本轮补齐（2026-12-06 对照 sing-box）：SOCKS5 出站 UDP ASSOCIATE（TD-011 关闭）、ShadowTLS v3 入站 + decoy `hmacIgnore`（PROTO-011/TD-014/TD-023 关闭）、AnyTLS padding scheme + 客户端会话复用 + 每流缓冲隔离（TD-033 关闭，TD-029 仅余 Naive padding）。
-- 剩余 PLANNED / 部分实现：入站 `ssh`；接口/网络类型匹配数据源；WireGuard/WARP IP 封装数据面（TD-022）；Naive padding（TD-029 剩余）；ShadowTLS 与真实 sing-box 客户端互通实测。TUN IPv6 平台接线代码与 MemoryTunDevice e2e 已有，但未做 aarch64 实机 IPv6 复测。
+- 剩余 PLANNED / 部分实现：入站 `ssh`；接口/网络类型匹配数据源；WireGuard/WARP IP 封装数据面（TD-022）；ShadowTLS 与真实 sing-box 客户端互通实测。TUN IPv6 平台接线代码与 MemoryTunDevice e2e 已有，但未做 aarch64 实机 IPv6 复测。

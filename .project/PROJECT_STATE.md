@@ -10,7 +10,7 @@
 - 当前分支：master
 - 最新提交：以 `git log -1 origin/master` 为准；运行时修复与 Geo 缺库告警已在 master
 - 当前编译状态：最近一次全量验证 `cargo build --workspace` 通过；`x86_64-pc-windows-gnu`、`aarch64-linux-android` 交叉 `cargo check --workspace` 通过
-- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，496 项通过 / 0 失败 / 0 ignored（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
+- 当前测试状态：最近一次全量验证 `cargo test --workspace` 全绿，**498 项通过 / 0 失败 / 0 ignored**（Linux，2 核 3GB；含 SOCKS5 出站 UDP e2e 2 项、ShadowTLS 入站 e2e 3 项、AnyTLS 会话复用 e2e 3 项 + 卡死隔离 1 项、detour_e2e 2 项、TD-034 前缀遍历回归 1 项、TD-054 监听冲突回归 1 项等）；Windows 本地此前全量 286 项通过；交叉目标仅编译检查不运行测试
 - 已完成的核心功能：
   - SocksAddr / 网络工具 / 缓冲区池 / 原子统计 / Dialer + StreamConnector / 节点域名严格解析器（anovex-common）
   - TOML 配置解析、类型化 inbound/outbound/dns/route/tls/transport、环境变量覆盖、严格语义校验（未实现字段显式拒绝）、热加载 diff、sing-box JSON→TOML、**Mihomo/Clash YAML→TOML**（anovex-option）
@@ -22,7 +22,7 @@
   - 路由规则、selector/urltest/loadbalance/fallback（含 UDP session 委托）、Geo 缺库告警、连接追踪、恢复引擎真实动作、探针引擎、REST/Clash/v2ray StatsService API、内置 ANOVEX WebUI（默认高位端口 9090）
 - 当前主要缺陷：入站 ssh 未实现（PLANNED，上游亦无）；接口/网络类型匹配器缺数据源；redirect/tproxy 内核规则需特权环境；WireGuard/WARP 数据面不封装 IP、无法与标准对端互通（TD-022）；；ShadowTLS 未与真实 sing-box 客户端互通实测（TD-023 剩余）；Mihomo 转换不支持 SSR/snell/hysteria v1/.mrs 二进制 provider 与 VLESS reality-opts（显式 warning）；Geo 规则依赖外部 `.dat` 数据文件
 - 当前主要风险：平台接管与真内核 TUN 需要 root/CAP_NET_ADMIN，CI 只能覆盖规则生成与 MemoryTunDevice 数据面；Geo 全部下载源不可用时规则不命中并落入 final（已逐源告警）
-- 最近更新日期：2026-12-06
+- 最近更新日期：2026-12-07
 - 2026-12-05 审计修复：TUIC UoT 会话表泄漏 + unbounded 队列修复（改 parking_lot 同步锁 + bounded channel/try_send）；WebUI MIME 静态映射消除 Box::leak 并移除 mime_guess；TUN relay 读缓冲循环外复用；transparent CMSG 长度校验修正；FFI SAFETY 契约 11→30；清理 `_peer` 占位与未用 tempfile；复核关闭 TD-001/009/012。fmt/clippy/check 通过，protocol 单测 91 项全绿。
 - 2026-12-05 数据面性能优化：DNS 缓存 16 分片（8 线程并发 3.0x）；Linux TCP `splice(2)` 零拷贝 relay 接入透明代理数据面（修正两级 as_any 穿透 + spawned-task Send 约束 + 字节统计补偿），非 Linux/framed 流自动降级；新增 4 项单测，fmt/clippy/check 全绿。
 - 2026-12-05 统计热路径优化：StatsRegistry 预解析计数器句柄（冷路径），TrackedConnection 字节统计热路径从 RwLock+哈希改为直接原子加；reset 语义不变（单测验证），common 20 项 + protocol 93 项全绿。
@@ -31,3 +31,16 @@
 - 2026-12-06 对照 sing-box 协议复刻：SOCKS5 出站 UDP ASSOCIATE（TD-011 关闭）、ShadowTLS v3 入站 + decoy `hmacIgnore`（PROTO-011/TD-014/TD-023 关闭）、AnyTLS padding scheme + **客户端会话复用**（单会话多 stream、空闲池、创建串行化、失败重试；TD-029 仅余 Naive padding）；修复 DNS 缓存并发假失败与 h3 e2e（根因是 mock 未就绪 + 公网 DNS 回退掩盖）。fmt/check/clippy/全量测试全绿（483 项）。
 - 下一步开发方向：入站 ssh → 接口/网络类型匹配数据源；按需补齐 Geo 数据自动发现；splice 真机吞吐 A/B 实测（当前仅 benchmark/单测证据）；`/dns/audit` 端点接线（如需要）
 - 2026-12-05 全量审计：修复 DNS 名字解码放大/SRS 区间与 zlib、SOCKS UDP 越界、SS 入站 UDP 通配、HTTP 首包余量、VLESS 响应头、各协议 Pending 重发、SS-2022 padding/UDP 方向、Tor IP 字面量、Hysteria2 obfs + UDP 分片/demux、TUIC UDP demux/分片、TUN 序列号与 Direct UDP override、透明 UDP cmsg、nft 接管 stdin/持久化备份、ICMP 判定、API percent-decode panic；未实现能力改为显式 Unsupported。aarch64 实机验证：SOCKS/HTTP/Mixed、SS/Trojan/VLESS/VMess/Naive/AnyTLS/Hysteria2/TUIC（TCP+UDP，含并发 UDP）、DNS UDP/TCP/DoT/DoH/DoQ/DoH3、TUN 真内核 TCP+UDP、nft REDIRECT TCP+UDP。遗留（截至该次审计）：WireGuard IP 封装、ShadowTLS ignore 链、VMess 入站 chunk masking、DNS Unknown RDATA 压缩、DoH client IP、TUN IPv6 平台接线等；其中 VMess masking、DNS RDATA、DoH client IP、TUN IPv6/MTU 与 detour 已在后续批次关闭（见 DEBT TD-022..032）。
+
+- 2026-12-07 全仓复审修复：对 12 个 crate 逐文件复审，修复 TD-034..059 共 26 项。三条远程可触发的
+  进程级崩溃（REALITY 未认证 ServerHello 越界、SRS CIDR 展开无界、mihomo 逻辑规则栈溢出），
+  五条数据面静默损坏/永久挂死（REALITY 分片记录错位、ShadowTLS 短写永不唤醒、WebSocket 丢字节并
+  谎报已写、VMess AEAD 每 1 GiB nonce 重用、透明代理 UDP 每包泄漏会话），以及 urltest 完成序错配、
+  多 urltest 组仅刷新最后一个、探针单飞取消即永久卡死、端口冲突误判致启动即 abort、
+  订阅内容参与 `${VAR}` 展开、`PATCH /profiles` 静默清空订阅 URL、DNS 缓存命中率虚报等。
+  两处新回归带负对照（还原修复即失败），证明用例有效。fmt / clippy `-D warnings` / 498 项全绿。
+- 当前主要缺陷（补充）：见 DEBT.md TD-060..070 —— API 默认无鉴权且无 Host 校验、订阅导入无内网
+  地址阻断、v2ray Stats 无鉴权、`/service/stop` 留僵尸守护、路由动作 `bypass` 语义与参照实现相反、
+  一批「解析但无消费者」的配置字段未进拒绝清单。这些属产品/策略决策，本轮只在 DEBT 登记未擅改。
+- 下一步开发方向（补充）：TD-061 鉴权默认策略与 TD-066 路由动作语义需要先定方向再动代码；
+  TD-068 把规则集解析移入 `spawn_blocking`；TD-022 WireGuard IP 封装决策（smoltcp 或永久降级定位）。

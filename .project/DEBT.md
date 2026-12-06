@@ -83,3 +83,183 @@
 - TD-031（已解决）`outbound.detour`：运行时新增 `anovex-runtime/src/detour.rs` 本地 TCP bridge，按「协议拨号器 → 127.0.0.1 桥 → detour 出站 → 真实服务器」链路工作。支持 Socks/HTTP/VLESS/Trojan/VMess/Naive/AnyTLS/ShadowTLS/SSH 的 TCP 拨号；UDP 仅 VLESS/Trojan/VMess 可用（其 UDP 封装在到服务器的 TCP 隧道内），Socks/HTTP 出站本身无 UDP，Naive/AnyTLS/ShadowTLS/SSH 无 UDP。Shadowsocks/Hysteria2/TUIC/WireGuard/WARP/REALITY/组与 QUIC 传输仍在校验期显式拒绝；仅支持单跳 detour，嵌套拒绝。e2e `detour_e2e` 覆盖 SOCKS 出站经 bridge 到上游的真实回环。
 - TD-033 ~~AnyTLS 单流卡死会反压整条会话~~ 已解决：改为每流无界队列 + 字节预算（单流 512 KiB、会话 8 MiB、并发流上限 512），读循环不再对任何 stream 做 `await`；超预算只把该 stream 置 `cancel` 并向服务端发 FIN，其余 stream 不受影响。e2e `anytls_stall_isolation_e2e` 验证：64 MiB 洪水 + 客户端不读时，同会话第二个请求仍 <8s 完成，且卡死流被切断（反向对照放大预算后该用例失败，卡死流会持续投递 33 MB+）。
 - TD-032（已解决）DoH detour 连接复用：`HttpsDetourTransport` 复用 TLS+h2 连接（失效重建、响应体 65535 上限）；DoQ/DoH3 endpoint 按目标地址族创建；DoT/TCP keep-alive 配置仍未暴露（不构成功能缺失）。
+
+## 2026-12-07 全仓复审（12 crate 逐文件）+ P0/P1 修复批次
+
+本轮对 `anovex-protocol` / `anovex-dns` / `anovex-match` / `anovex-route` / `anovex-probe` /
+`anovex-option` / `anovex-runtime` / `anovex-api` / `anovex-platform` 做逐文件复审。
+**release 配置 `panic = "abort"`（Cargo.toml `[profile.release]`）是本轮所有 panic 类问题的放大器：
+任何一个数据面任务 panic 都会终结整个路由进程，而不是只断一条连接。**
+
+### 已修复（均有代码/测试证据）
+
+- TD-034（已解决）**REALITY 未认证路径远程 OOB panic**：`parse_server_hello` 的长度门写成
+  `< TLS_HEADER + 4 + 2 + TLS_RANDOM_SIZE`（即 43），随后立刻索引 `server_hello[43]`。ClientHello
+  是明文，任何链路上的对端都可以回一条 38 字节 payload 的 ServerHello → 43 字节报文通过检查 →
+  越界 → `abort()`。修成 `SH_SESSION_ID_LEN_OFFSET + 1` 并补 cipher suite 的 `cursor + 2` 边界。
+  回归测试 `truncated_server_hello_lengths_are_rejected_not_panicking` 遍历 0..len 全部前缀；
+  **负对照**（把门改回 `+0`）报 `parse_server_hello panicked on a 43-byte ServerHello prefix`，
+  证明用例有效。
+- TD-035（已解决）**SRS ipset 解压后 CIDR 展开无上界**：`MAX_SRS_DECOMPRESSED` 只限制*输入*字节，
+  而一段 `(from,to)` 约 10 字节可展开成 62 个 `String`（实测），1M range 上限对应 ~2.6 GiB，
+  64 MiB 解压上限对应 ~17 GB。订阅一个规则集 URL 即可 OOM 掉整个进程。改为对*输出*条目数
+  独立设 `MAX_SRS_CIDRS = 250_000` 预算并在超限时报错。
+- TD-036（已解决）**mihomo 逻辑规则递归无深度限制 → 栈溢出**：`build_logical_rule` ↔
+  `build_rule_condition` 互相递归且无 depth 参数，`AND,((AND,((…` 的嵌套层数等于括号层数；
+  订阅导入 / `import-local` / `/config/validate` 三条路径都会走到，栈溢出是 SIGSEGV（比 panic 更糟）。
+  加 `MAX_LOGICAL_RULE_DEPTH = 32` 并贯穿两个函数，超限按既有约定 warning + 跳过。
+- TD-037（已解决）**REALITY 分片记录恢复即错位**：`poll_read_records` 把 `payload`/`filled` 放在
+  栈上，而 `read_header_len` 在每轮开头归零。TLS 记录跨 TCP 段是常态（16 KiB 记录必然跨段），
+  任何一次 `Pending` 都丢掉已读的 N 字节，重入后把下一段密文的前 5 字节当作记录头 → 该连接之后
+  永久错位。改为 `read_payload` / `read_payload_len` 字段续读（本仓 `ChunkReader`、
+  `shadow2022::ReadPhase` 已经是这个写法），解密后归零。
+- TD-038（已解决）**ShadowTLS 短写后返回 `Pending` 但不注册 waker**：4 处
+  （`ShadowTlsStream` / `ShadowTlsServerStream` 的 `poll_flush` + `poll_shutdown`）在
+  `Ready(Ok(n)) if n < record.len()` 时把余部塞回队列并返回 `Pending`。内层 `poll_write` 已经
+  返回 `Ready`，没有人会再唤醒该任务 → 隧道带半条记录永久挂死。改为循环泵剩余字节，只在真正
+  `Pending`（会注册 waker）时让出，并补 `Ok(0)` 的 `WriteZero` 分支。
+- TD-039（已解决）**WebSocket `poll_write` 静默丢弃并谎报已写**：仅当 `write_queue.is_empty()`
+  才把 `buf` 编码入队，否则直接排空队列里的旧帧后返回 `Ok(buf.len())`。`poll_read` 收到 Ping 会
+  入队一条 Pong，因此**服务端发一个 Ping 就会吞掉调用方的整块数据**（`write_all` 认为已成功）。
+  新增 `write_pending_payload` 状态位，改为「先排空积压、队列空了才接管 `buf`」，只有自己的帧
+  发完才返回 `Ok(buf.len())`。
+- TD-040（已解决）**VMess AEAD chunk nonce 每 1 GiB 必然重用**：nonce 布局是
+  `counter_be16 || iv[2..12]`，计数器 `u16` 且 `wrapping_add`，`MAX_CHUNK = 1<<14` →
+  65536 × 16 KiB = 正好 1 GiB 之后同一密钥下 nonce 重复（AES-GCM 密钥流重用且 tag 可伪造，
+  ChaCha20-Poly1305 密钥流重用），单向一条大下载就能触发，且完全静默。字节序是线格式、不能加宽，
+  故改为 `checked_add` + 耗尽即终止该流（4 处调用点，读写双向），错误信息说明需要重新握手。
+- TD-041（已解决）**REALITY 握手缓冲无上界**：`complete_tls13_handshake` 的
+  `while !server_finished` 只限单条记录 `MAX_RECORD`，不限记录条数与总量；服务端（xray 路径在验证
+  证书 HMAC 之前 ServerHello 尚未认证，链路中间人即可）可持续投喂 type-22 记录使客户端内存无界增长。
+  加 `MAX_HANDSHAKE_BUF = 256 KiB`。
+- TD-042（已解决）**SS-2022 可变长头越界 panic**：`addr_len` 取自对端自己声明的 atyp/域名长度，
+  却先 `&var_hdr[..addr_len]` 再检查 `var_hdr.len() < addr_len + 2`（检查晚了一句）。
+  `var_len` 完全由对端控制，例如 `var_len = 3, atyp = 1` → `addr_len = 7 > 3` 直接 panic。
+  现在切片前先判界（与 `decode_udp_body` 的正确写法一致）。当前入站未接线故尚不可远程触发，
+  接线即 P0，提前修掉。
+- TD-043（已解决）**认证密钥比较非常数时间**（3 处）：`anytls::server_authenticate` 用
+  `hash != expected` 比较对端提交的 32 字节口令哈希（该哈希本身即凭据）；`naive::accept_connect`
+  用 `creds == format!("{u}:{p}")`；`shadowtls::HmacChain::{verify,verify_no_update}` 用
+  `expected == &full[..HMAC_SIZE]` 比较入站记录 tag。全部改为 `subtle::ConstantTimeEq`
+  （同仓 `trojan.rs` / `wireguard.rs` 已是这个约定），ShadowTLS 侧保留失败时也推进链的语义。
+- TD-044（已解决）**TUIC 分片重组表无上界**：`parse_packet_bytes` 只在「集齐」时删除条目，
+  `packet_id`/`frag_total`/每片长度都由对端选，持续投喂不完整分片即可线性堆内存。
+  按本仓 Hysteria2 已有写法补 `MAX_FRAGMENT_SETS = 1024` + 每集 64 KiB 预算 + 30s 陈旧回收 +
+  `bytes` 计数。
+- TD-045（已解决）**透明代理 UDP 每数据报泄漏一条会话**：`relay_udp` 每收到一个数据报 spawn 一个
+  任务并 `open_udp_session`，随后**无超时** `recv_from`。无应答的数据报（DNS 丢包/被防火墙拦掉的
+  目标，占多数）让 socket、tracker 连接记录与任务永久留存，按包速即可耗尽 FD/内存。
+  改为用 `ctx.udp_timeout` 包裹等待。
+- TD-046（已解决）**SSH 出站缓存会话失效后永久不可用**：`session()` 无条件返回缓存的会话，
+  且没有任何地方清空它。服务端因空闲超时/重启/NAT 老化关闭连接之后（正常现象），
+  后续每次 `channel_open_direct_tcpip` 永远失败——结构体注释还写着「会透明重建」，实际不会。
+  改为 `handle.is_closed()` 时清缓存重连（与 `tuic.rs` / `hysteria2.rs` 一致）。
+- TD-047（已解决）**DoH / DoH3 响应体无上限**：`https.rs` 直接 `response.bytes()` 缓冲整个 body；
+  `h3.rs` 的 `body.len() > 65535` 检查在读取循环**之后**。恶意或被劫持的 DoH 上游每条查询可
+  制造 `timeout × 带宽` 的分配，再乘 `exchange_with_failover` 的重试与候选数。
+  改为先看 `content_length`，再用 `Response::chunk()` 边读边限 65535
+  （不用 `bytes_stream()`，那需要 reqwest 的 `stream` feature，本 workspace 未启用）；
+  h3 的检查移入循环并失效会话。
+- TD-048（已解决）**22 字节 DNS 报文强制 576 KiB 分配**：`Message::parse` 用报文头里的计数做
+  `Vec::with_capacity`，而计数只有常量上限（4096）从未与实际到达字节数比较，记录还没开始解析就
+  已经分配。按 `剩余字节 / 5` 夹紧容量。
+- TD-049（已解决）**SRS/ipset 之外新增备份解压炸弹防护**：`/backup/upload` 与备份恢复只在
+  *压缩后*体积上限 24 MB（且该检查实际被 axum 默认 2 MB body limit 挡住，属于死代码），
+  `GzDecoder::read_to_string` 解压侧完全不限。两处改为 `Read::take(MAX_BACKUP_DECOMPRESSED = 64 MiB)`。
+- TD-050（已解决）**订阅内容参与 `${VAR}` 环境变量展开**：`Config::parse_with_path` 对每一次解析都
+  展开 env 引用，而订阅转换产物同样走这条路径。节点名/口令/URL 里的一段 `${HOME}` 会被替换成
+  守护进程的环境值并写进 profile 文件（随后进 WebUI / `/diagnostics` / 错误串），变量未定义时
+  整个导入直接失败（远程可触发的配置面 DoS）。新增 `Config::parse_untrusted`：跳过 env 展开与
+  `apply_env_overrides`，`profiles::finalize` 改用它；用户自己写入磁盘的配置行为不变。
+- TD-051（已解决）**urltest 探测结果按完成序回填成员**：`run_many` 用 `buffer_unordered` 返回
+  **完成顺序**，`UrlTestGroup::refresh` 却 `requests.iter().zip(reports.iter())` 按位置配对，
+  于是 p50 被记到任意成员头上——并发探测的意义恰恰是完成序 ≠ 提交序。改用 `buffered(n)`
+  保序（仍受同一并发上限约束）。这条此前会让 urltest 稳定选中错误的「最快」节点。
+- TD-052（已解决）**探针单飞在 leader 被取消时永久卡死该目标**：`run()` 先插 `inflight` 条目再
+  `acquire_owned().await` / `execute().await`，只有两条正常完成路径会移除。endpoint 关停、热重载
+  `select!`、WebUI 探测被客户端中断都会在持有唯一 `Sender` 的情况下被丢弃——receiver 只有在
+  所有 `Sender` 都 drop 后才报错，于是 follower 永久挂起，且之后同一 `dedupe_key` 的探测全部
+  加入这条死通道。补 `InflightGuard`（`anovex-dns::engine` 早就是这个写法）。
+- TD-053（已解决）**只刷新最后一个 urltest 组**：`build_route` 里 `refresh` 是单个
+  `Option<Arc<RefreshHandle>>` 槽位，循环中后一个覆盖前一个，因此配 2 个以上 `urltest` 出站时
+  只有最后一个有周期探测，其余的 `current` 永远是 `None`、`pick()` 把全部流量钉在
+  `candidates[0]`，且不报错不打日志。改为 `Vec<RefreshHandle>`，runtime 逐个 spawn。
+- TD-054（已解决）**端口冲突校验漏判导致「配置合法但启动即 abort」**：`register_listener` 以
+  *原始* `listen` 字符串建键，而 `build.rs` 把省略解析为 `127.0.0.1`、空串解析为 `0.0.0.0`。
+  于是「省略 listen」+「listen = "127.0.0.1"」、或 `0.0.0.0` 与任一 IPv4 字面量同端口，都能通过
+  校验，然后在 bind 处 `abort()`。新增 `canonical_listen_host` + `listen_hosts_conflict`
+  （wildcard 只与同族地址冲突，v4/v6 仍算两个 socket）。
+  回归测试 `listeners_that_resolve_to_the_same_socket_are_rejected`；**负对照**（还原成原始串建键）
+  该用例失败。
+- TD-055（已解决）**TaskRegistry 剪枝函数从未被调用**：`prune()` 早就写好了但零调用点，
+  每次 `probe/batch`、`system/geo`（仪表盘自动刷新就会周期性打）都留下一条完成态任务连同整个
+  `result` JSON，`cancelled` 集合更是只增不减。改为在 profile 调度 tick 上每 300s 剪一次，
+  并让 `prune()` 同时回收 `cancelled` 里已不在 `tasks` 中的 id。
+- TD-056（已解决）**DNS 缓存命中率虚报**：`get()` 真正的 miss（键不存在）经 `guard.get(key)?`
+  直接返回，不加 `misses`；只有「过期」分支加。于是冷缓存的 `hit_ratio()` 恒约 1.0，
+  WebUI/审计口径全错。改为 miss 也计数。
+- TD-057（已解决）**`PATCH /profiles/{id}` 静默清空订阅 URL**：`meta.url = body.url` 无条件赋值，
+  任何不带 `url` 字段的 PATCH 都会把订阅源抹掉——结果是那个 profile 之后再也不自动更新，
+  用户完全看不见。改为仅在非空时覆盖。
+- TD-058（已解决）**mihomo 转换把 hysteria2 `up`/`down` 静默丢掉**：mihomo 实际写成
+  `"500 Mbps"` 这类字符串，`map_u64` 解析失败后既不落字段也不告警，违反本仓「不得静默丢弃」的
+  硬约束。改为逐键区分「没配」与「配了但不是纯数字 Mbps」，后者产 warning。
+- TD-059（已解决）**`doq_runtime_e2e` 在 2 核满载下假红**：4s 预算是单次 QUIC 握手的墙钟预算，
+  全量并发时被调度饥饿顶掉（隔离连跑 3 次 0.08–1.13s 通过）。按本仓 `doh3_runtime_e2e` 的既有
+  先例统一到 20s 并写明理由，既吸收饥饿又仍能捕获真挂死。
+
+### 本轮复核后确认「文档与代码漂移」并纠正
+
+- `NEXT_TASKS.md` 末尾 `- [ ] TD-011 SOCKS5 出站 UDP ASSOCIATE 仍未实现` 与
+  `DEBT.md` TD-011（已关闭）、提交 `56ccb82`、`QUALITY_STATUS.md` 记录直接矛盾 → 已删除该条。
+- `AGENTS.md`「当前阶段」仍把 入站 `shadowtls`、AnyTLS 会话复用/padding、SOCKS5 出站 UDP、
+  ShadowTLS `hmacIgnore` 列为剩余项，这些均已实现 → 已按代码收敛。
+- `CURRENT_PHASE.md` PLANNED 第 4 项「Naive padding（TD-029 剩余）」已实现（提交 `a95e9a9`）→ 移除。
+
+### 仍未解决（诚实遗留，禁止按「已支持」使用）
+
+- TD-022 WireGuard/WARP 数据面仍不封装 IP，无法与 wg-quick / Cloudflare WARP 边缘互通。
+- TD-002 Stream 枚举仍未实现 `poll_write_vectored`（无实测基线，不盲目改）。
+- TD-003 DNS 仍是「主 server + 其它轮询」，无 per-server 健康评分。
+- TD-005 配置热加载：本轮确认**进程内并不存在重配路径**——所有 `PUT /config` 类端点都是
+  「校验 → 落盘 → 退出等待 supervisor 重启」。因此不存在「半重配 / 无监听」状态，
+  但反过来也没有 apply+rollback 执行器：`Runtime::start` 任一 bind 失败即整体退出，
+  且不会回滚 `write_config_text` 早已写好的 `.toml.bak`（例：`external_controller` 端口被占
+  → 重启循环，WebUI 与内核同端口一起没掉）。另外 `recovery.rs::ReloadConfig` 在
+  `load::diff` 把任何真实变更都标 `requires_restart` 的前提下只会「什么都没变」才成功，
+  却仍记一条 `config reloaded` 并向熔断器报 `Recovered` ——这是装饰性成功，应改为显式失败。
+- TD-060 入站 `ssh`（PROTO-012 自研项）、MATCH-004 接口/网络类型匹配数据源：仍未实现。
+- TD-061 **API 默认无鉴权且 Host 校验缺失**：`clash_api.secret` 默认 `None` →
+  `AuthManager::check` 对任意请求返回 true；`/auth/refresh` 只在内存里轮换，supervisor 重启后
+  回落到配置文件里的空密钥（用户以为已经锁上）。`external_controller` 绑非环回时无任何告警或
+  强制生成密钥，且无 Host/Same-Origin 校验 → 路由器场景下经典 DNS rebinding 可从浏览器驱动
+  「改配置 + 重启 + 执行 transparent_hook」这条链。属产品决策（要不要默认强制鉴权），未擅改。
+- TD-062 v2ray StatsService gRPC 无鉴权 + `read_grpc_body` 帧长不限 +
+  `stats_registry::counter_handle_query` 每条查询现编用户态正则（pattern 长度不限）。
+- TD-063 订阅导入无内网地址阻断（RFC1918 / 环回 / link-local / 169.254.169.254），跟随重定向，
+  且失败路径会把内部响应内容回显进错误串 → 与 TD-061 叠加即成「浏览器驱动的内网 GET 原语」。
+- TD-064 `/service/stop` 只取消 shutdown token，CLI 的 `run_until_ctrl_c` 等的是 Ctrl-C 而不是
+  token → 进程活着但数据面停摆，且 `/service/start` 无条件回 `{"running": true}`。
+- TD-065 `local_ip()` 用 `OnceLock` 每进程缓存一次，WAN 换 IP（正是 recovery 分类的
+  `InterfaceChanged`）之后仪表盘永久显示旧地址。
+- TD-066 规则动作 `bypass` 目前映射为 `Reject{method:"bypass"}` → 实际是**拦截**，
+  而参照实现语义是「跳过其余规则走 final」；`sniff`/`resolve`/`hijack-dns`/`predefined`
+  在 `route/router.rs` / `dns/router.rs` 里落到 `_ => continue`，即「命中的规则不终止评估」，
+  后续规则会静默改写归属出站。需按 D-0006 在配置校验期显式拒绝（未擅改，属策略决策）。
+- TD-067 「解析并通过校验但无任何消费者」的字段仍在（本轮只修了最有害的几处）：
+  outbound `connect_timeout`（仅 ssh/wireguard/warp/reality/tor 真正生效）、
+  `interrupt_exist_connections`、`urltest.idle_timeout`、`tor.executable_path/extra_args/
+  data_directory/torrc`、hysteria2 `up_mbps`、inbound `udp_timeout`（redirect/tproxy/ss）、
+  `dns.servers[].timeout` 与 `.strategy` 与 `.idle_timeout`、`experimental.cache_file.store_fakeip`、
+  `recovery.restore_dns/restore_routes/restore_interfaces`（其对应动作恒返回错误）、
+  `route.rule_set.http_client`、`rule_set.download_detour`（仅告警）；
+  `/capabilities` 里 `proxyProviders`/`ruleProviders` 报 true 而 `/providers/proxies` 恒空。
+- TD-068 规则集解析与 Geo `.dat` 读取、SRS zlib 解压仍在 async 上下文里直接跑
+  （无 `spawn_blocking`），启动与每次热重载会阻塞所在线程上的所有 I/O；
+  `srs.rs` 的 succinct-trie 重建 `count_zeros`/`select_ith_one` 每次线性扫全位图（二次方级）。
+- TD-069 TUN 用户态流表 `flows`/`udp_flows` 无条目上限、无半开/空闲老化，SYN 洪水可按包速增长
+  任务与上游连接。
+- TD-070 出站 `detour` 对 `reality` / `wireguard` 只存不用（`RealityOutboundOptions.detour`、
+  `WireGuardOutbound` 的 getter 均无调用点），配了等于直连，违反 D-0006。
+- TD-023 剩余：ShadowTLS v3 未与真实 sing-box 客户端（uTLS 真 TLS 握手）互通实测。
+- TD-030 剩余：TUN IPv6 平台接线有代码与 MemoryTunDevice e2e，未做 aarch64 实机复测。

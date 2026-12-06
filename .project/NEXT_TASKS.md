@@ -132,4 +132,20 @@
 - [x] `TD-030` TUN IPv6 地址/路由与按 MTU 计算 MSS/UDP 上限已实现（MemoryTunDevice IPv6 e2e；实机 IPv6 未复测）。
 - [x] `TD-031` 出站 `detour` 已用本地 TCP bridge 实现（单跳，TCP 承载协议），见 `anovex-runtime/src/detour.rs` 与 `detour_e2e`。
 - [x] `TD-032` DoH detour 已复用 TLS+h2，DoQ/DoH3 endpoint 按地址族创建；DoT/TCP keep-alive 仍未暴露。
-- [ ] `TD-011` SOCKS5 出站 UDP ASSOCIATE 仍未实现（仅入站 UDP 可用）。
+
+
+## 2026-12-07 全仓复审后新增待办（详见 DEBT.md TD-060..070）
+
+- [x] `AUDIT-1207` 12 crate 逐文件复审 + TD-034..059 修复（26 项，含 3 项远程进程级崩溃）
+- [x] `TD-054` 监听地址规范化与同族重叠判定（负对照回归 `listeners_that_resolve_to_the_same_socket_are_rejected`）
+- [x] `TD-051/052/053` urltest 完成序错配 / 单飞取消卡死 / 多组仅刷新最后一个
+- [ ] `TD-061` API 默认鉴权策略：绑非环回时强制生成并持久化 secret、`/auth/refresh` 落盘、Host/Same-Origin 校验
+- [ ] `TD-066` 路由动作语义：`bypass` 当前等价拦截；`sniff`/`resolve`/`hijack-dns`/`predefined` 命中后不终止评估 —— 按 D-0006 改显式拒绝或补齐实现
+- [ ] `TD-062` v2ray StatsService：鉴权 + gRPC 帧长上限 + 查询正则长度/缓存
+- [ ] `TD-063` 订阅导入内网地址阻断（RFC1918 / 环回 / link-local / 元数据 IP）与错误串不回显内部响应
+- [ ] `TD-064` `/service/stop` 僵尸守护与 `/service/start` 虚假 `running:true`
+- [ ] `TD-065` `local_ip()` OnceLock 跨接口变更失效
+- [ ] `TD-067` 配置诚实清单：把「解析但无消费者」的字段并入 `reject_ignored_fields`
+- [ ] `TD-068` 规则集/Geo 解析与 SRS trie 重建移入 `spawn_blocking`，并为线性 rank/select 建索引
+- [ ] `TD-069` TUN 用户态流表上限与半开/空闲老化
+- [ ] `TD-070` `reality` / `wireguard` 出站 `detour` 接线或显式拒绝

@@ -67,3 +67,23 @@
 - `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings`：通过
 - `cargo test --workspace`：全绿，**496 项通过 / 0 失败 / 0 ignored**
 - 新增确定性往返测试（cookie 解密一致、MAC2 绑地址、换端口即失效）与真实 UDP 往返测试（客户端收 cookie reply 后带 MAC2 重发，隧道建立并回显）
+
+## 2026-12-07 全仓复审修复门禁（TD-034..059）
+
+- `cargo fmt --all -- --check`：通过
+- `cargo clippy --workspace --all-targets -- -D warnings`：通过（exit 0）
+- `cargo test --workspace --no-fail-fast -j 2 -- --test-threads=2`：**498 项通过 / 0 失败 / 0 ignored**
+- 本轮修复 26 项，其中 3 项为远程可触发的进程级崩溃（`panic = "abort"` 放大）：
+  TD-034 REALITY 未认证 ServerHello 越界、TD-035 SRS CIDR 展开无界、TD-036 mihomo 逻辑规则栈溢出；
+  5 项为数据面静默损坏/挂死：TD-037 REALITY 分片记录错位、TD-038 ShadowTLS 短写永不唤醒、
+  TD-039 WebSocket 丢字节并谎报已写、TD-040 VMess AEAD nonce 每 1 GiB 重用、
+  TD-045 透明代理 UDP 每包泄漏会话。
+- 新增/加强回归证据 2 项带**负对照**：
+  `reality::tests::truncated_server_hello_lengths_are_rejected_not_panicking`
+  —— 把长度门还原成 `< 43` 后报告 `panicked on a 43-byte ServerHello prefix`（用例确证有效）；
+  `validate::tests::listeners_that_resolve_to_the_same_socket_are_rejected`
+  —— 把 `register_listener` 还原成按原始字符串建键后该用例失败。
+- 环境说明：本沙箱 `/workspace` 配额 10 GB，默认 debug profile 下 56 个 `anovex-runtime` 集成测试
+  二进制会撑满配额并在 link 阶段报 `Disk quota exceeded`。验证统一使用
+  `RUSTFLAGS="-C debuginfo=0 -C strip=symbols"`（不入库，仅本机环境变量）；
+  该 flags 会使命令行走独立 target 子目录，不影响 CI。
