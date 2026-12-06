@@ -32,7 +32,7 @@
 | 出站 | tuic | 是 | QUIC v5 + TLS exporter 认证 + TCP bi stream + UDP native / UoT（`udp_relay_mode=quic` / `udp_over_stream`）+ 连接级 assoc demux + 分片 + **`zero_rtt_handshake`** | IMPLEMENTED / TESTED（aarch64 实机 TCP/native/UoT UDP） |
 | 出站 | shadowtls | 是 | v3：TLS1.3 ClientHello session_id HMAC + server_random KDF/XOR + HMAC-SHA1 链记录层（仅 v3 出站） | 有限实现：ClientHello 严格可解析；出站 `detour` 已通过本地 TCP bridge 打通，可作 VLESS/Trojan 内层链的传输；decoy `hmacIgnore` 链**未实现**，不能伪装成真实目标站点，生产需自建服务端链路 |
 | 出站 | ssh | 是 | russh direct-tcpip channel 复用（password/private-key 认证、host key 固定、client_version），UDP 不支持 | IMPLEMENTED / TESTED（真 SSH server e2e） |
-| 出站 | wireguard (endpoint) / warp / tor | 是 | wireguard: 标准 BLAKE2s/MAC1/cookie 握手 + ChaCha20-Poly1305 **私有单流载荷隧道（非 IP 封装，不与 wg-quick/Cloudflare 边缘互通）**；warp: Cloudflare 设备注册/密钥轮换 + 复用上述数据面；tor: SOCKS5→Tor SocksPort + .onion 透传 | 握手/注册真实实现；数据面为私有语义，**禁止按标准 WireGuard 预期使用**（详见 DEBT TD-022）；tor TCP 实机可用，UDP 显式拒绝 |
+| 出站 | wireguard (endpoint) / warp / tor | 是 | wireguard: 标准 BLAKE2s/MAC1/MAC2/cookie 握手（responder 侧 `cookie_reply` 已实现并有往返测试）+ ChaCha20-Poly1305 **私有单流载荷隧道（非 IP 封装，不与 wg-quick/Cloudflare 边缘互通）**；warp: Cloudflare 设备注册/密钥轮换 + 复用上述数据面；tor: SOCKS5→Tor SocksPort + .onion 透传 | 握手/注册真实实现；数据面为私有语义，**禁止按标准 WireGuard 预期使用**（详见 DEBT TD-022）；tor TCP 实机可用，UDP 显式拒绝 |
 | 传输 | tcp / tls / ws / httpupgrade / http(HTTP1.1) / grpc | 配置类型 | VLESS/Trojan | IMPLEMENTED / TESTED（各自 e2e） |
 | 传输 | http2 | 配置类型 | HTTP/2 CONNECT 原始字节隧道（trojan/vless） | IMPLEMENTED / TESTED |
 | 传输 | quic (v2rayquic) | 配置类型 | 纯 QUIC 双向流（UDP endpoint + TLS1.3 默认 ALPN h3，连接复用；trojan/vless 入出站） | IMPLEMENTED / TESTED（真 QUIC server + VLESS/Trojan over QUIC e2e） |

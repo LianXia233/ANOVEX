@@ -2,6 +2,13 @@
 
 > 下方为按时间顺序保留的历史记录，原始“下一步/状态”描述反映当时阶段，不随后续改动回写。当前状态以 `.project/PROJECT_STATE.md`、`.project/CURRENT_PHASE.md`、`docs/FEATURE_MATRIX.md` 与代码为准；2026-12-04 后续收敛了 VMess 互通、DNS profile 隔离、TUN 非阻塞/逐帧写/MSS 与策略路由、代理组 UDP 委托、Geo 缺库告警与内核多源自动下载/周期刷新，以及 fake-IP 退役。
 
+## 2026-12-06 WireGuard responder 侧 cookie reply（TD-013）
+
+- 补齐抗 DoS 的 cookie 机制：`cookie_for_address`（cookie = keyed-BLAKE2s-128(cookie_key, ip||port)）、`initiation_cookie_required`、`cookie_reply`（type 3，XChaCha20-Poly1305，AAD 为收到的 MAC1，receiver 为发起方 index）、`process_initiation_with_cookie`。
+- 关键坑：MAC2 的覆盖范围是「到 MAC2 之前的整段消息」，即包含 MAC1（wireguard-go `AddMacs` 的 `msg[:size-CookieSize]`）。最初按 116 字节（只到 MAC1 之前）实现，确定性单测立刻失败，改回后才与客户端 `build_initiation` 一致。
+- 测试：确定性往返（解密一致 / 换端口 MAC2 失效）+ 真实 UDP 往返（客户端先收 cookie reply，再带 MAC2 重发，建立会话并回显数据）。
+- 门禁：fmt / clippy `-D warnings` / 全量 **496** 项全绿。
+
 ## 2026-12-06 技术债清理：DNS 截断与规则集条件请求（TD-004 / TD-007）
 
 - TD-004：`truncate_response` 原实现只 `pop()` 单条 answer、且遇到 OPT 会把它 retain 掉（RFC 6891 要求响应保留 OPT）。重写为：TC 置位 → 依次按 **RRset 整组**丢 answer / authority / 非 OPT additional → OPT 最后才丢；四个单测锁定行为（含「3 条 A 必须同进同退」与「只剩 question 仍可解析」）。

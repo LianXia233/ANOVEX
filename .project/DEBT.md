@@ -13,7 +13,7 @@
 - TD-007 ~~规则集下载无条件请求~~ 已解决：`RuleSetLoader` 把上游 `ETag`/`Last-Modified` 存进旁路 `.meta`，下次带 `If-None-Match`/`If-Modified-Since`，304 直接用缓存（缓存缺失则退回无条件重取）；测试用本地 HTTP 源验证第二次必然带条件头且命中 304。
 - TD-008 ~~未实现 process/user 平台相关匹配器的数据源~~ 已解决：Linux `/proc` socket inode → pid → comm/exe/uid 只读反查并注入路由上下文，process_name/process_path/user_id 真实命中 e2e；package/wifi/接口/网络类型数据源仍未落地
 
-- TD-013 WireGuard 仅消费对端 cookie reply，本端不主动生成 cookie reply（抗 DoS 的 cookie 机制未实现）；普通握手与互操作不受影响。
+- TD-013 ~~cookie reply 单向~~ 已补齐 responder 侧：`cookie_reply()`（XChaCha20-Poly1305，AAD=收到的 MAC1，报文 type 3 / receiver=发起方 index / 24B nonce）、`initiation_cookie_required()`（cookie = keyed-BLAKE2s-128(cookie_key, ip||port)，MAC2 覆盖到自身之前的整段消息，与 wireguard-go `AddMacs` 的 `msg[:size-CookieSize]` 一致）、`process_initiation_with_cookie()`。测试：确定性往返（含「换端口 MAC2 失效」）+ 真实 UDP 往返（客户端收到 cookie reply 后必须带 MAC2 重发，隧道才建立并回显数据）。说明：ANOVEX 目前只有 WG 出站、没有 WG 服务端，该能力是协议层实现，供后续入站/自建对端使用。
 - TD-014（部分解决）入站 shadowtls v3 已实现（见 TD-023）；ssh **入站**仍未实现（上游 sing-box 亦无 ssh 入站，属 PROTO-012 自研项，保持 PLANNED）；入站 hysteria2 / tuic v5 与出站方向均已实现并 e2e。
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
 - TD-016（已解决，见 TD-026）DoH 服务端已通过 axum `ConnectInfo` 填充客户端 IP，`source_ip_cidr` 对 DoH 入站生效；UDP/TCP/DoT 同样支持。

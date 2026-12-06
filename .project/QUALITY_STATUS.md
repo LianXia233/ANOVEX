@@ -61,3 +61,9 @@
 - `cargo test --workspace`：全绿，**494 项通过 / 0 失败 / 0 ignored**
 - DNS 截断 4 单测：不超限原样返回；截断后 OPT 保留 + TC 置位；超尺寸 RRset 整组丢弃（3 条 A 一起留、200 字节 TXT 走）；只剩 question 仍可解析
 - 规则集条件请求 1 单测：本地 HTTP 源计数，第二次加载必带 `If-None-Match` 且命中 304，缓存被删后退回无条件重取
+
+## 2026-12-06 WireGuard responder cookie（TD-013）
+
+- `cargo fmt --all -- --check` / `cargo clippy --workspace --all-targets -- -D warnings`：通过
+- `cargo test --workspace`：全绿，**496 项通过 / 0 失败 / 0 ignored**
+- 新增确定性往返测试（cookie 解密一致、MAC2 绑地址、换端口即失效）与真实 UDP 往返测试（客户端收 cookie reply 后带 MAC2 重发，隧道建立并回显）

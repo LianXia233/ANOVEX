@@ -596,6 +596,112 @@ fn build_initiation_with(
     Ok((msg, hs, *e_priv))
 }
 
+// ---------------------------------------------------------------------------
+// Responder-side cookie mechanism (WireGuard `CookieChecker`)
+// ---------------------------------------------------------------------------
+
+/// Offset of the MAC2 field: handshake initiation and response both end with MAC1 || MAC2.
+const INIT_MAC2_OFFSET: usize = INIT_LEN - 2 * TAG_LEN;
+
+/// Cookie bound to a peer's source address, so an attacker cannot replay the MAC2 it observed
+/// from a different address (WireGuard hashes `ip || port` under the responder's cookie key).
+fn cookie_for_address(cookie_key: &[u8; 32], peer: std::net::SocketAddr) -> [u8; 16] {
+    let mut address = Vec::with_capacity(19);
+    match peer.ip() {
+        std::net::IpAddr::V4(v4) => address.extend_from_slice(&v4.octets()),
+        std::net::IpAddr::V6(v6) => address.extend_from_slice(&v6.octets()),
+    }
+    address.extend_from_slice(&peer.port().to_be_bytes());
+    keyed_blake2s_128(cookie_key, &address)
+}
+
+/// Checks the MAC2 tag of a handshake message against `cookie`.
+///
+/// MAC2 covers everything before itself — including MAC1 — as wireguard-go's `AddMacs` does
+/// (`mac2.Write(msg[:size-CookieSize])`), so the tag is bound to the whole preceding message.
+fn mac2_valid(msg: &[u8], cookie: &[u8; 16]) -> bool {
+    let Some(offset) = msg.len().checked_sub(TAG_LEN) else {
+        return false;
+    };
+    let expected = keyed_blake2s_128(cookie, &msg[..offset]);
+    constant_time_eq(&expected, &msg[offset..])
+}
+
+/// Returns the cookie to use when answering with a cookie reply, or `None` when the message
+/// carries a valid MAC2 for this peer address and needs no cookie.
+pub fn initiation_cookie_required(
+    msg: &[u8],
+    static_priv: &[u8; 32],
+    peer: std::net::SocketAddr,
+) -> Option<[u8; 16]> {
+    if msg.len() != INIT_LEN || msg[0] != INIT_TYPE {
+        return None;
+    }
+    let static_pub = x25519(static_priv, &base_point());
+    let cookie = cookie_for_address(&cookie_key(&static_pub), peer);
+    if mac2_valid(msg, &cookie) {
+        return None;
+    }
+    Some(cookie)
+}
+
+/// Builds a type-3 cookie reply for an initiation that carried no valid MAC2. The cookie is
+/// encrypted with XChaCha20-Poly1305 under the responder's cookie key, using the received MAC1 as
+/// associated data, exactly as a standard WireGuard responder does under load.
+pub fn cookie_reply(
+    msg: &[u8],
+    static_priv: &[u8; 32],
+    peer: std::net::SocketAddr,
+) -> Result<Vec<u8>, WireGuardError> {
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    if msg.len() != INIT_LEN || msg[0] != INIT_TYPE {
+        return Err(WireGuardError::InvalidMessage(
+            "cookie reply needs an initiation".into(),
+        ));
+    }
+    let static_pub = x25519(static_priv, &base_point());
+    let key = cookie_key(&static_pub);
+    let cookie = cookie_for_address(&key, peer);
+    let sender_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+    let mut nonce = [0u8; 24];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| WireGuardError::InvalidKey("bad cookie key".into()))?;
+    let encrypted = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &cookie,
+                aad: &msg[INIT_MAC2_OFFSET..INIT_MAC2_OFFSET + TAG_LEN],
+            },
+        )
+        .map_err(|_| WireGuardError::AuthenticationFailed)?;
+    let mut out = Vec::with_capacity(COOKIE_LEN);
+    out.push(COOKIE_TYPE);
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&sender_index.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&encrypted);
+    debug_assert_eq!(out.len(), COOKIE_LEN);
+    Ok(out)
+}
+
+/// [`process_initiation`] with optional MAC2 verification against a cookie the responder issued.
+#[allow(dead_code)]
+fn process_initiation_with_cookie(
+    msg: &[u8],
+    static_priv: &[u8; 32],
+    psk: Option<&[u8; 32]>,
+    cookie: Option<&[u8; 16]>,
+) -> Result<(Handshake, u32, [u8; 32], [u8; 32]), WireGuardError> {
+    if let Some(cookie) = cookie {
+        if !mac2_valid(msg, cookie) {
+            return Err(WireGuardError::AuthenticationFailed);
+        }
+    }
+    process_initiation(msg, static_priv, psk)
+}
+
 /// Processes an initiation on the responder side. Returns the handshake state, the initiator's
 /// sender index, and the initiator's authenticated static public key.
 #[allow(dead_code)]
@@ -1379,6 +1485,99 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"wireguard loopback");
+        peer.await.unwrap();
+    }
+
+    #[test]
+    fn cookie_reply_roundtrip_is_deterministic() {
+        const CLIENT_PRIV: [u8; 32] = [0x44u8; 32];
+        const SERVER_PRIV: [u8; 32] = [0x55u8; 32];
+        let server_pub = x25519(&SERVER_PRIV, &base_point());
+        let peer: std::net::SocketAddr = "192.0.2.10:51820".parse().unwrap();
+
+        let (init, _hs, _e_priv) =
+            build_initiation(&CLIENT_PRIV, &server_pub, None, 7, None).unwrap();
+        let cookie = initiation_cookie_required(&init, &SERVER_PRIV, peer).expect("no mac2");
+        let reply = cookie_reply(&init, &SERVER_PRIV, peer).unwrap();
+        let mut mac1 = [0u8; 16];
+        mac1.copy_from_slice(&init[INIT_MAC2_OFFSET..INIT_MAC2_OFFSET + TAG_LEN]);
+        assert_eq!(
+            process_cookie_reply(&reply, 7, &server_pub, &mac1),
+            Some(cookie)
+        );
+
+        let (second, _hs, _e) =
+            build_initiation(&CLIENT_PRIV, &server_pub, None, 7, Some(&cookie)).unwrap();
+        assert_ne!(&second[INIT_MAC2_OFFSET + TAG_LEN..], &[0u8; 16][..]);
+        assert!(initiation_cookie_required(&second, &SERVER_PRIV, peer).is_none());
+        assert!(process_initiation_with_cookie(&second, &SERVER_PRIV, None, Some(&cookie)).is_ok());
+        // MAC2 is bound to the address: a different source port invalidates it.
+        let other: std::net::SocketAddr = "192.0.2.10:51821".parse().unwrap();
+        assert!(initiation_cookie_required(&second, &SERVER_PRIV, other).is_some());
+    }
+
+    /// A responder that issues a cookie reply under load must see the client resend its
+    /// initiation with a valid MAC2, and the tunnel must then come up and carry data.
+    #[tokio::test]
+    async fn cookie_reply_makes_client_resend_with_mac2() {
+        const CLIENT_PRIV: [u8; 32] = [0x33u8; 32];
+        const SERVER_PRIV: [u8; 32] = [0x88u8; 32];
+
+        let server_pub = x25519(&SERVER_PRIV, &base_point());
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = server.local_addr().unwrap();
+
+        let peer = tokio::spawn(async move {
+            let mut buf = [0u8; 65_535];
+
+            // First initiation: no MAC2, so the responder answers with a cookie reply.
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            let cookie = initiation_cookie_required(&buf[..n], &SERVER_PRIV, from)
+                .expect("unvalidated MAC2 must trigger a cookie reply");
+            assert_eq!(
+                &buf[..n][INIT_MAC2_OFFSET + TAG_LEN..INIT_LEN],
+                &[0u8; 16][..]
+            );
+            let reply = cookie_reply(&buf[..n], &SERVER_PRIV, from).unwrap();
+            server.send_to(&reply, from).await.unwrap();
+
+            // Second initiation: MAC2 must now validate against the cookie we issued.
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            assert!(
+                initiation_cookie_required(&buf[..n], &SERVER_PRIV, from).is_none(),
+                "client must resend with a valid MAC2"
+            );
+            let (mut hs, init_index, peer_static, peer_e) =
+                process_initiation_with_cookie(&buf[..n], &SERVER_PRIV, None, Some(&cookie))
+                    .unwrap();
+            let resp = build_response(&mut hs, 0x5151, init_index, &peer_static, &peer_e).unwrap();
+            server.send_to(&resp, from).await.unwrap();
+
+            let (send_key, recv_key) = transport_keys(&hs.ck, false);
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            let (_, _, payload) = data_msg_open(&recv_key, &buf[..n]).unwrap();
+            let echo = data_msg_seal(&send_key, init_index, 0, &payload);
+            server.send_to(&echo, from).await.unwrap();
+        });
+
+        let opts = WireGuardOutboundOptions {
+            private_key: BASE64.encode(CLIENT_PRIV),
+            peer_public_key: BASE64.encode(server_pub),
+            peer_endpoint: peer_addr.to_string(),
+            local_address: vec!["10.0.0.2/32".into()],
+            connect_timeout: Some(3),
+            ..Default::default()
+        };
+        let outbound = WireGuardOutbound::new("wg-cookie", &opts).unwrap();
+        let target = OutboundTarget::socket("127.0.0.1:443".parse().unwrap());
+        let mut stream = outbound.connect(&target).await.unwrap();
+        stream.write_all(b"cookie ok").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"cookie ok");
         peer.await.unwrap();
     }
 
