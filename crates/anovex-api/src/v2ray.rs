@@ -140,11 +140,19 @@ fn unwrap_grpc(frame: &[u8]) -> Result<&[u8], String> {
     Ok(&frame[5..5 + len])
 }
 
+/// Maximum accepted gRPC message body. A StatsService request carries only a name/pattern
+/// string, so anything beyond this is malformed or an attempt to make us buffer an unbounded
+/// body; `panic = "abort"` would turn that into a process kill.
+const MAX_GRPC_BODY: usize = 1 << 20;
+
 /// Reads one complete gRPC request message from an h2 body stream.
 async fn read_grpc_body(mut body: RecvStream) -> Result<Vec<u8>, String> {
     let mut frame = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| format!("h2 body: {e}"))?;
+        if frame.len().saturating_add(chunk.len()) > MAX_GRPC_BODY {
+            return Err("gRPC body exceeds 1MB".into());
+        }
         frame.extend_from_slice(&chunk);
     }
     Ok(frame)

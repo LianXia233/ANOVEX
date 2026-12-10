@@ -2514,13 +2514,18 @@ fn validate_rule(
 
     let action = rule.action.as_deref();
     if let Some(action) = action {
-        if !matches!(
-            action,
-            "route" | "reject" | "hijack-dns" | "sniff" | "resolve" | "bypass"
-        ) {
-            return Err(ConfigError::invalid(
+        // Only `route` and `reject` terminate evaluation correctly. `bypass` is currently mapped
+        // to a Reject (intercept) instead of "skip remaining rules and go to final", and
+        // `sniff`/`resolve`/`hijack-dns` fall through to `_ => continue` so a later rule can
+        // silently rewrite the outbound. Per D-0006 (no silent degradation) these are rejected
+        // at validation time rather than producing subtly wrong routing.
+        if !matches!(action, "route" | "reject") {
+            return Err(ConfigError::unsupported(
                 format!("{context}.action"),
-                format!("unknown action `{action}`"),
+                format!(
+                    "action `{action}` is not implemented with correct routing semantics; \
+                     use `route` or `reject`"
+                ),
             ));
         }
         if action == "route" && rule.outbound.is_none() {

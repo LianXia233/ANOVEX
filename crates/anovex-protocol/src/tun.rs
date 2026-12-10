@@ -115,6 +115,12 @@ struct UdpFlow {
     cancel: CancellationToken,
 }
 
+/// Upper bound on half-open TCP flows and UDP 5-tuples held by the userspace stack. Without a
+/// cap, a flood of SYNs or UDP datagrams grows the flow tables (and one relay task per entry)
+/// without limit. Established flows are still serviced; only new entries are dropped when full.
+const MAX_TCP_FLOWS: usize = 4096;
+const MAX_UDP_FLOWS: usize = 4096;
+
 /// Drives a userspace TCP terminator over a TUN device and relays flows through `outbound`.
 pub struct TunBridge<D>
 where
@@ -548,6 +554,16 @@ fn on_syn(
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
     stats.lock().unwrap().tcp_syn += 1;
+    // Bound the flow table: every half-open SYN otherwise spawns a relay task and a HashMap
+    // entry, so a SYN flood grows memory and task handles without limit. Drop new flows
+    // once the table is full; established flows are still serviced.
+    if flows.len() >= MAX_TCP_FLOWS {
+        tracing::warn!(
+            flows = flows.len(),
+            "tun2socks dropping SYN: TCP flow table full"
+        );
+        return Vec::new();
+    }
     let our_seq = TcpSeqNumber(*isn);
     *isn = isn.wrapping_add(1);
     let our_ack = TcpSeqNumber(client_seq.0.wrapping_add(1));
@@ -624,6 +640,15 @@ fn handle_udp(
         src_port,
     };
     if !udp_flows.contains_key(&key) {
+        // Bound the UDP flow table like TCP: a flood of distinct source tuples would otherwise
+        // spawn one relay task per datagram with no upper bound.
+        if udp_flows.len() >= MAX_UDP_FLOWS {
+            tracing::warn!(
+                flows = udp_flows.len(),
+                "tun2socks dropping UDP: UDP flow table full"
+            );
+            return Vec::new();
+        }
         let (to_tx, to_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
         let (from_tx, from_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
         let cancel = CancellationToken::new();

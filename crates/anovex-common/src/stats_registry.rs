@@ -28,6 +28,44 @@ pub fn traffic_name(scope: &str, tag: &str, direction: &str) -> String {
     format!("{scope}>>>{tag}>>>traffic>>>{direction}")
 }
 
+/// Upper bound on a single `query` pattern length (the dashboard uses short prefixes).
+const MAX_QUERY_PATTERN: usize = 256;
+
+/// Bounded, shared cache of compiled query regexes. A dashboard polls the same handful of
+/// patterns forever, so compiling once and reusing avoids re-paying `regex::Regex::new` on
+/// every query while still bounding memory (oldest entries are evicted first).
+struct RegexCache {
+    entries: RwLock<std::collections::VecDeque<(String, regex::Regex)>>,
+}
+
+impl RegexCache {
+    fn shared() -> &'static RegexCache {
+        static CACHE: std::sync::OnceLock<RegexCache> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| RegexCache {
+            entries: RwLock::new(std::collections::VecDeque::new()),
+        })
+    }
+
+    fn get_or_compile(&self, pattern: &str) -> Result<regex::Regex, String> {
+        if let Some((_, re)) = self
+            .entries
+            .read()
+            .iter()
+            .find(|(p, _)| p == pattern)
+        {
+            return Ok(re.clone());
+        }
+        let re = regex::Regex::new(pattern)
+            .map_err(|e| format!("invalid pattern `{pattern}`: {e}"))?;
+        let mut entries = self.entries.write();
+        if entries.len() >= 64 {
+            entries.pop_front();
+        }
+        entries.push_back((pattern.to_string(), re.clone()));
+        Ok(re)
+    }
+}
+
 /// Thread-safe registry of named cumulative counters.
 #[derive(Debug, Default)]
 pub struct StatsRegistry {
@@ -117,15 +155,21 @@ impl StatsRegistry {
     }
 
     /// Queries counters whose name matches `pattern` (a regular expression). An empty pattern
-    /// matches everything. `reset` zeroes matched counters after reading.
+/// matches everything. `reset` zeroes matched counters after reading.
+    ///
+    /// The pattern length is capped and compiled regexes are cached: dashboards poll with a
+    /// fixed set of patterns, and an unbounded pattern both let a caller force expensive
+    /// compilation on every query and risk pathological backtracking.
     pub fn query(&self, pattern: &str, reset: bool) -> Result<Vec<StatEntry>, String> {
+        if pattern.len() > MAX_QUERY_PATTERN {
+            return Err(format!(
+                "query pattern exceeds {MAX_QUERY_PATTERN} bytes"
+            ));
+        }
         let re = if pattern.is_empty() {
             None
         } else {
-            Some(
-                regex::Regex::new(pattern)
-                    .map_err(|e| format!("invalid pattern `{pattern}`: {e}"))?,
-            )
+            Some(RegexCache::shared().get_or_compile(pattern)?)
         };
         Ok(self
             .list(reset)

@@ -746,18 +746,28 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
 }
 
 pub(crate) fn local_ip() -> String {
-    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHED
-        .get_or_init(|| {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(String, std::time::Instant)>> =
+        std::sync::OnceLock::new();
+    // OnceLock cached the address once per process, so a WAN IP change (exactly the
+    // `InterfaceChanged` recovery category) left the dashboard frozen on the old value.
+    // A short TTL lets the value refresh on the next dashboard poll without a per-request
+    // UDP connect.
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new((String::new(), std::time::Instant::now())));
+    let mut guard = cell.lock().unwrap();
+    if guard.0.is_empty() || guard.1.elapsed() > TTL {
+        *guard = (
             std::net::UdpSocket::bind("0.0.0.0:0")
                 .and_then(|sock| {
                     sock.connect("8.8.8.8:80")?;
                     sock.local_addr()
                 })
                 .map(|addr| addr.ip().to_string())
-                .unwrap_or_default()
-        })
-        .clone()
+                .unwrap_or_default(),
+            std::time::Instant::now(),
+        );
+    }
+    guard.0.clone()
 }
 
 fn inbound_flag(state: &ClashState, predicate: impl Fn(&str, &Value) -> bool) -> bool {

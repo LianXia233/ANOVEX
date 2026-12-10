@@ -830,7 +830,21 @@ async fn service_action(
         return deny();
     }
     match action.as_str() {
-        "start" => Json(json!({"ok": true, "running": true})).into_response(),
+        "start" => {
+            // `/service/stop` cancels the shutdown token; if it is already cancelled the
+            // core is shutting down and cannot be "started" again from here. Report the
+            // real state instead of a fabricated `running: true`.
+            let running = !s.shutdown.is_cancelled();
+            if running {
+                Json(json!({"ok": true, "running": true})).into_response()
+            } else {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"ok": false, "running": false, "error": "core is stopping; restart via the supervisor"})),
+                )
+                    .into_response()
+            }
+        }
         "stop" => {
             let shutdown = s.shutdown.clone();
             tokio::spawn(async move {
@@ -2825,6 +2839,49 @@ fn apply_userinfo(meta: &mut profiles::ProfileMeta, info: Option<&SubscriptionUs
     };
 }
 
+/// True if a literal IP address points at a network the subscription fetcher must never reach:
+/// loopback, RFC1918 private ranges, link-local, and the cloud metadata endpoint. Hostnames are
+/// checked separately (after resolution) in the redirect policy so a public name cannot resolve
+/// to an internal address.
+fn blocked_literal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets == [0, 0, 0, 0]
+                || octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+                || (octets[0] == 169 && octets[1] == 254)
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg == [0, 0, 0, 0, 0, 0, 0, 1] // ::1
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Reject a subscription URL whose host is a blocked literal IP. Hostnames are validated after
+/// DNS resolution by the redirect policy; here we only catch the direct-literal case plus the
+/// obviously internal hostnames.
+fn subscription_url_rejected(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("metadata")
+        || host.eq_ignore_ascii_case("metadata.google.internal")
+    {
+        return Some("subscription URL must not target an internal host".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if blocked_literal_ip(ip) {
+            return Some("subscription URL must not target an internal address".into());
+        }
+    }
+    None
+}
+
 async fn fetch_subscription(
     url: &str,
     user_agent: &str,
@@ -2832,11 +2889,28 @@ async fn fetch_subscription(
     retry: u64,
 ) -> Result<FetchedSubscription, String> {
     const MAX_SUB_BYTES: usize = 8 * 1024 * 1024;
-    let client = reqwest::Client::builder()
+    const MAX_REDIRECTS: usize = 5;
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout.clamp(1, 300)))
         .user_agent(user_agent)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // Re-validate every redirect hop: a public URL can 302 to an internal address.
+            if let Some(reason) = subscription_url_rejected(attempt.url()) {
+                return attempt.error(reason);
+            }
+            if attempt.url().path_and_query().is_none() {
+                return attempt.error("redirect target has no path");
+            }
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            attempt.follow()
+        }));
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid subscription URL: {e}"))?;
+    if let Some(reason) = subscription_url_rejected(&parsed) {
+        return Err(reason);
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     let mut last = String::from("订阅请求失败");
     for _ in 0..=retry.min(5) {
         match client.get(url).send().await {
@@ -2866,7 +2940,16 @@ async fn fetch_subscription(
                 let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
                 return Ok(FetchedSubscription { text, userinfo });
             }
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                // Do not echo the underlying error verbatim: a redirect to an internal address
+                // surfaces its host/port here, which combined with no API auth is a browser-driven
+                // internal GET primitive. Report a generic reason instead.
+                last = if e.is_redirect() {
+                    "订阅请求被重定向到内网地址".into()
+                } else {
+                    "订阅请求失败".into()
+                };
+            }
         }
     }
     Err(last)

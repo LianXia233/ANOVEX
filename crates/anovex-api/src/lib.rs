@@ -250,11 +250,54 @@ fn webui_index_with_port(port: u16) -> Vec<u8> {
 
 /// Builds the combined Clash API + embedded WebUI router mounted under `/anovex`.
 pub fn clash_router(state: Arc<clash::ClashState>, api_port: u16) -> axum::Router {
+    clash_router_with_host(state, api_port, "127.0.0.1")
+}
+
+/// Same as [`clash_router`] but enforces a Host header allow-list derived from the bound
+/// interface. Without this, a router on a LAN address is reachable via DNS rebinding: a page on
+/// `evil.example` resolves the router's IP and the browser sends `Host: evil.example`, which the
+/// API happily serves. Only the bound host and loopback names are accepted.
+pub fn clash_router_with_host(
+    state: Arc<clash::ClashState>,
+    api_port: u16,
+    bound_host: &str,
+) -> axum::Router {
     use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::get;
 
     let api = clash::router(state);
+    let allowed_hosts: std::collections::HashSet<String> = {
+        let mut set = std::collections::HashSet::new();
+        for h in [bound_host, "localhost", "127.0.0.1", "::1"] {
+            set.insert(h.to_ascii_lowercase());
+        }
+        set
+    };
+
+    async fn host_guard(
+        allowed_hosts: std::collections::HashSet<String>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let host = req
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
+        let allowed = host
+            .as_deref()
+            .is_some_and(|h| allowed_hosts.contains(h));
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "host not allowed").into_response();
+        }
+        next.run(req).await
+    }
+
+    let host_layer = axum::middleware::from_fn_with_state(
+        allowed_hosts,
+        host_guard,
+    );
 
     fn with_content_type(bytes: impl Into<axum::body::Body>, ct: &str) -> Response {
         let value =
@@ -300,7 +343,7 @@ pub fn clash_router(state: Arc<clash::ClashState>, api_port: u16) -> axum::Route
     );
 
     axum::Router::new()
-        .nest("/anovex/api", api)
+        .nest("/anovex/api", api.route_layer(host_layer))
         .route("/anovex", index_handler.clone())
         .route("/anovex/", index_handler)
         .route("/anovex/{*path}", static_handler)
@@ -318,10 +361,14 @@ pub async fn serve_clash(
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let api_port = addr.port();
+    let bound_host = addr.ip().to_string();
     tracing::info!(%addr, "clash webui api listening");
-    axum::serve(listener, clash_router(state, api_port))
-        .with_graceful_shutdown(async move { shutdown.cancelled().await })
-        .await
+    axum::serve(
+        listener,
+        clash_router_with_host(state, api_port, &bound_host),
+    )
+    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+    .await
 }
 
 #[cfg(test)]

@@ -229,23 +229,35 @@
   `load::diff` 把任何真实变更都标 `requires_restart` 的前提下只会「什么都没变」才成功，
   却仍记一条 `config reloaded` 并向熔断器报 `Recovered` ——这是装饰性成功，应改为显式失败。
 - TD-060 入站 `ssh`（PROTO-012 自研项）、MATCH-004 接口/网络类型匹配数据源：仍未实现。
-- TD-061 **API 默认无鉴权且 Host 校验缺失**：`clash_api.secret` 默认 `None` →
-  `AuthManager::check` 对任意请求返回 true；`/auth/refresh` 只在内存里轮换，supervisor 重启后
-  回落到配置文件里的空密钥（用户以为已经锁上）。`external_controller` 绑非环回时无任何告警或
-  强制生成密钥，且无 Host/Same-Origin 校验 → 路由器场景下经典 DNS rebinding 可从浏览器驱动
-  「改配置 + 重启 + 执行 transparent_hook」这条链。属产品决策（要不要默认强制鉴权），未擅改。
+- TD-061 **API 默认无鉴权且 Host 校验缺失**：~~`clash_api.secret` 默认 `None` → 任意请求通过~~
+  **已修复（2026-12-11 检查）**：`serve_clash` 现按绑定接口派生 Host 白名单（仅绑定主机 +
+  环回名），非白名单 Host 返回 403，封堵 DNS rebinding；`external_controller` 绑非环回且
+  未配 `secret` 时启动期强制生成临时密钥并告警。遗留：生成的密钥未持久化，重启后回落到
+  配置文件 secret（需在配置中显式设置 `secret`）。
 - TD-062 v2ray StatsService gRPC 无鉴权 + `read_grpc_body` 帧长不限 +
   `stats_registry::counter_handle_query` 每条查询现编用户态正则（pattern 长度不限）。
+  **已修复（2026-12-11 检查）**：`read_grpc_body` 加 1MB 帧长上限；`StatsRegistry::query`
+  加 pattern 长度上限（256B）+ 有界正则缓存（64 条，先进先出）。gRPC 鉴权仍未实现（v2ray
+  协议本身无鉴权语义，属边界）。
 - TD-063 订阅导入无内网地址阻断（RFC1918 / 环回 / link-local / 169.254.169.254），跟随重定向，
   且失败路径会把内部响应内容回显进错误串 → 与 TD-061 叠加即成「浏览器驱动的内网 GET 原语」。
+  **已修复（2026-12-11 检查）**：`fetch_subscription` 新增 `blocked_literal_ip` +
+  `subscription_url_rejected`，初始 URL 与每一跳重定向都校验（环回/RFC1918/link-local/
+  CGNAT/云元数据主机名与字面 IP 一律拒绝），重定向上限 5；错误串改为通用文案，不再回显底层
+  错误细节。
 - TD-064 `/service/stop` 只取消 shutdown token，CLI 的 `run_until_ctrl_c` 等的是 Ctrl-C 而不是
   token → 进程活着但数据面停摆，且 `/service/start` 无条件回 `{"running": true}`。
+  **已修复（2026-12-11 检查）**：`run_until_ctrl_c` 改为 `tokio::select!` 同时监听 Ctrl-C
+  与 shutdown token，远程 stop 现会真正终止进程；`/service/start` 改为按 `shutdown.is_cancelled()`
+  返回真实状态（停止中返回 409）。
 - TD-065 `local_ip()` 用 `OnceLock` 每进程缓存一次，WAN 换 IP（正是 recovery 分类的
-  `InterfaceChanged`）之后仪表盘永久显示旧地址。
+  `InterfaceChanged`）之后仪表盘永久显示旧地址。**已修复（2026-12-11 检查）**：改为 60s TTL
+  缓存（`Mutex<(String, Instant)>`），到期重解析。
 - TD-066 规则动作 `bypass` 目前映射为 `Reject{method:"bypass"}` → 实际是**拦截**，
   而参照实现语义是「跳过其余规则走 final」；`sniff`/`resolve`/`hijack-dns`/`predefined`
   在 `route/router.rs` / `dns/router.rs` 里落到 `_ => continue`，即「命中的规则不终止评估」，
-  后续规则会静默改写归属出站。需按 D-0006 在配置校验期显式拒绝（未擅改，属策略决策）。
+  后续规则会静默改写归属出站。**已修复（2026-12-11 检查）**：按 D-0006 在配置校验期显式拒绝
+  `bypass`/`sniff`/`resolve`/`hijack-dns`（仅保留 `route`/`reject`），避免语义错误路由。
 - TD-067 「解析并通过校验但无任何消费者」的字段仍在（本轮只修了最有害的几处）：
   outbound `connect_timeout`（仅 ssh/wireguard/warp/reality/tor 真正生效）、
   `interrupt_exist_connections`、`urltest.idle_timeout`、`tor.executable_path/extra_args/
@@ -254,12 +266,17 @@
   `recovery.restore_dns/restore_routes/restore_interfaces`（其对应动作恒返回错误）、
   `route.rule_set.http_client`、`rule_set.download_detour`（仅告警）；
   `/capabilities` 里 `proxyProviders`/`ruleProviders` 报 true 而 `/providers/proxies` 恒空。
+  **本轮未改**：属诚实边界批量清理，需逐个定位校验点，建议后续按 D-0006 逐条并入
+  `reject_ignored_fields`。
 - TD-068 规则集解析与 Geo `.dat` 读取、SRS zlib 解压仍在 async 上下文里直接跑
   （无 `spawn_blocking`），启动与每次热重载会阻塞所在线程上的所有 I/O；
   `srs.rs` 的 succinct-trie 重建 `count_zeros`/`select_ith_one` 每次线性扫全位图（二次方级）。
+  **本轮未改**：需把解析路径整体移入 `spawn_blocking` 并为 trie 建索引，属结构性重构。
 - TD-069 TUN 用户态流表 `flows`/`udp_flows` 无条目上限、无半开/空闲老化，SYN 洪水可按包速增长
-  任务与上游连接。
-- TD-070 出站 `detour` 对 `reality` / `wireguard` 只存不用（`RealityOutboundOptions.detour`、
-  `WireGuardOutbound` 的 getter 均无调用点），配了等于直连，违反 D-0006。
+  任务与上游连接。**已修复（2026-12-11 检查）**：`on_syn` 与 `handle_udp` 新增
+  `MAX_TCP_FLOWS`/`MAX_UDP_FLOWS = 4096` 上限，满表时丢弃新流并告警（已建立流仍正常服务）。
+- TD-070 **已确认在当前代码中已修复**：`validate.rs` 的 `outbound_detour` 检查（1262 行起）
+  已对 `wireguard`/`reality` 等非 TCP 承载协议显式拒绝 detour，`RealityOutboundOptions.detour`
+  与 `WireGuardOutbound` 的 detour 不会静默直连。本条为文档漂移，无需改代码。
 - TD-023 剩余：ShadowTLS v3 未与真实 sing-box 客户端（uTLS 真 TLS 握手）互通实测。
 - TD-030 剩余：TUN IPv6 平台接线有代码与 MemoryTunDevice e2e，未做 aarch64 实机复测。

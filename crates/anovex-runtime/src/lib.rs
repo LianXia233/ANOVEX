@@ -207,6 +207,19 @@ impl Runtime {
                         "experimental.clash_api.external_controller `{controller}`: {e}"
                     ))
                 })?;
+                // Binding the API to a non-loopback interface without a configured secret leaves
+                // every endpoint open to the LAN (and, via DNS rebinding, to any website). Force
+                // a generated secret and log it so the operator knows the API is now authenticated.
+                let mut clash_secret = clash_opts.secret.clone().unwrap_or_default();
+                if clash_secret.is_empty() && !addr.ip().is_loopback() {
+                    clash_secret = anovex_api::clash::system::AuthManager::new(String::new())
+                        .rotate();
+                    tracing::warn!(
+                        addr = %addr,
+                        "experimental.clash_api bound to a non-loopback interface without a secret; \
+                         generated an ephemeral secret (not persisted) — set `secret` explicitly"
+                    );
+                }
                 let started = std::time::Instant::now();
                 let mut mixed_port = None;
                 let mut socks_port = None;
@@ -255,7 +268,7 @@ impl Runtime {
                     dns: built.dns.clone(),
                     dns_listen: built.dns_listen.clone(),
                     auth: Arc::new(anovex_api::clash::system::AuthManager::new(
-                        clash_opts.secret.clone().unwrap_or_default(),
+                        clash_secret.clone(),
                     )),
                     system: {
                         let system = Arc::new(anovex_api::clash::system::SystemState::new(config));
@@ -452,14 +465,26 @@ impl Runtime {
         }
     }
 
-    /// Runs until Ctrl-C, then shuts down gracefully.
-    pub async fn run_until_ctrl_c(self: Arc<Self>) -> std::io::Result<()> {
-        tokio::signal::ctrl_c().await?;
-        tracing::info!("shutdown signal received");
-        self.shutdown();
-        self.wait().await;
-        Ok(())
+    /// Runs until Ctrl-C **or** the shutdown token is cancelled (e.g. `/service/stop`), then
+/// shuts down gracefully.
+///
+/// Previously this only awaited `ctrl_c`, so `/service/stop` cancelled the data-plane token
+/// while the CLI kept waiting on Ctrl-C: the process stayed alive but every connection and
+/// listener was already torn down (a zombie). Racing both signals makes a remote stop actually
+/// terminate the process.
+pub async fn run_until_ctrl_c(self: Arc<Self>) -> std::io::Result<()> {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            tracing::info!("shutdown signal received");
+        }
+        _ = self.shutdown.cancelled() => {
+            tracing::info!("shutdown requested via API token");
+        }
     }
+    self.shutdown();
+    self.wait().await;
+    Ok(())
+}
 }
 
 fn init_logging(config: &Config) {
