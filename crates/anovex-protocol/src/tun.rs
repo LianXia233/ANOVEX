@@ -72,6 +72,22 @@ enum FlowPhase {
     Closing,
 }
 
+/// Hard cap on tracked TCP flows. Without it a SYN flood (every SYN spawns a relay task and
+/// inserts an entry) grows tasks, upstream sockets and memory at packet rate.
+const MAX_TCP_FLOWS: usize = 4096;
+
+/// Hard cap on tracked UDP socket associations (oldest idle association is evicted first).
+const MAX_UDP_FLOWS: usize = 2048;
+
+/// Half-open TCP flows (SYN seen, handshake never completed) are dropped after this.
+const SYN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Established TCP flows with no traffic in either direction are dropped after this.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// UDP associations with no datagram in either direction are dropped after this.
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct Flow {
     phase: FlowPhase,
     /// Our sequence number (server -> local app).
@@ -83,6 +99,8 @@ struct Flow {
     /// Receiver carrying payload from the outbound relay task.
     from_outbound: mpsc::Receiver<Vec<u8>>,
     cancel: CancellationToken,
+    /// Last packet/byte activity, used by the idle/half-open aging sweep.
+    last_active: std::time::Instant,
 }
 
 /// Statistics exposed for observability and tests.
@@ -113,6 +131,7 @@ struct UdpFlow {
     to_outbound: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     from_outbound: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     cancel: CancellationToken,
+    last_active: std::time::Instant,
 }
 
 /// Drives a userspace TCP terminator over a TUN device and relays flows through `outbound`.
@@ -223,6 +242,7 @@ where
                 if chunk.is_empty() {
                     continue;
                 }
+                flow.last_active = std::time::Instant::now();
                 self.stats.lock().unwrap().payload_bytes_out += chunk.len() as u64;
                 // Segment to the MSS advertised in our SYN-ACK. A single oversized frame carries the
                 // DF bit, so the kernel drops it on any path with a smaller MTU (the LAN is 1500
@@ -264,6 +284,7 @@ where
                 if payload.is_empty() {
                     continue;
                 }
+                flow.last_active = std::time::Instant::now();
                 if payload.len() > udp_max_payload(remote.ip(), self.config.mtu) {
                     tracing::debug!(
                         len = payload.len(),
@@ -283,9 +304,51 @@ where
         flows: &mut HashMap<FlowKey, Flow>,
         udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     ) {
-        flows.retain(|_, f| f.phase != FlowPhase::Closing);
-        udp_flows.retain(|_, f| !f.cancel.is_cancelled());
+        age_flows(
+            flows,
+            udp_flows,
+            std::time::Instant::now(),
+            SYN_TIMEOUT,
+            TCP_IDLE_TIMEOUT,
+            UDP_IDLE_TIMEOUT,
+        );
     }
+}
+
+/// Drops closed, dead and idle flows from both tables. Returns nothing; callers only care
+/// about the table shrinking.
+fn age_flows(
+    flows: &mut HashMap<FlowKey, Flow>,
+    udp_flows: &mut HashMap<UdpFlowKey, UdpFlow>,
+    now: std::time::Instant,
+    syn_timeout: Duration,
+    tcp_idle_timeout: Duration,
+    udp_idle_timeout: Duration,
+) {
+    flows.retain(|_, flow| {
+        let expired = match flow.phase {
+            FlowPhase::Closing => true,
+            FlowPhase::SynReceived => {
+                now.saturating_duration_since(flow.last_active) >= syn_timeout
+            }
+            FlowPhase::Established => {
+                now.saturating_duration_since(flow.last_active) >= tcp_idle_timeout
+            }
+        } || flow.to_outbound.is_closed();
+        if expired {
+            flow.cancel.cancel();
+        }
+        !expired
+    });
+    udp_flows.retain(|_, flow| {
+        let expired = flow.cancel.is_cancelled()
+            || flow.to_outbound.is_closed()
+            || now.saturating_duration_since(flow.last_active) >= udp_idle_timeout;
+        if expired {
+            flow.cancel.cancel();
+        }
+        !expired
+    });
 }
 
 /// Parse one raw IP packet and produce response IP packets.
@@ -465,6 +528,7 @@ fn handle_tcp(
         )];
     };
 
+    flow.last_active = std::time::Instant::now();
     if rst {
         flow.cancel.cancel();
         flows.remove(&key);
@@ -548,6 +612,15 @@ fn on_syn(
     stats: &std::sync::Mutex<TunStats>,
 ) -> Vec<Vec<u8>> {
     stats.lock().unwrap().tcp_syn += 1;
+    // A retransmitted SYN replaces its predecessor; cancel the old relay explicitly so it does
+    // not linger as an orphan task.
+    if let Some(old) = flows.remove(&key) {
+        old.cancel.cancel();
+    }
+    if flows.len() >= MAX_TCP_FLOWS {
+        stats.lock().unwrap().outbound_failures += 1;
+        return Vec::new();
+    }
     let our_seq = TcpSeqNumber(*isn);
     *isn = isn.wrapping_add(1);
     let our_ack = TcpSeqNumber(client_seq.0.wrapping_add(1));
@@ -571,6 +644,7 @@ fn on_syn(
             to_outbound: to_tx,
             from_outbound: from_rx,
             cancel,
+            last_active: std::time::Instant::now(),
         },
     );
 
@@ -623,7 +697,21 @@ fn handle_udp(
         src_ip: src,
         src_port,
     };
+    let now = std::time::Instant::now();
     if !udp_flows.contains_key(&key) {
+        if udp_flows.len() >= MAX_UDP_FLOWS {
+            // Evict the least recently active association instead of letting the table grow
+            // without bound.
+            if let Some(oldest) = udp_flows
+                .iter()
+                .min_by_key(|(_, flow)| flow.last_active)
+                .map(|(key, _)| key.clone())
+            {
+                if let Some(flow) = udp_flows.remove(&oldest) {
+                    flow.cancel.cancel();
+                }
+            }
+        }
         let (to_tx, to_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
         let (from_tx, from_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
         let cancel = CancellationToken::new();
@@ -638,13 +726,24 @@ fn handle_udp(
                 to_outbound: to_tx,
                 from_outbound: from_rx,
                 cancel,
+                last_active: now,
             },
         );
     }
 
     let target = SocketAddr::new(dst, dst_port);
-    let sent = match udp_flows.get(&key) {
-        Some(flow) => flow.to_outbound.try_send((target, data.to_vec())).is_ok(),
+    let sent = match udp_flows.get_mut(&key) {
+        Some(flow) => {
+            flow.last_active = now;
+            match flow.to_outbound.try_send((target, data.to_vec())) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Queue full: drop this datagram (UDP semantics) but keep the association.
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        }
         None => false,
     };
     if !sent {
@@ -1043,5 +1142,127 @@ mod tests {
         let cfg = TunBridgeConfig::default();
         assert_eq!(cfg.gateway, Ipv4Addr::new(10, 0, 0, 1));
         assert_eq!(cfg.window, 65535);
+    }
+
+    #[test]
+    fn age_flows_drops_half_open_idle_and_dead_entries() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let key = |port: u16| FlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            src_port: port,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            dst_port: 443,
+        };
+        // Keep every channel endpoint alive for the duration of the test; flows whose
+        // `to_outbound` sender is closed are considered dead by the sweeper.
+        let mut keep_alive: Vec<Box<dyn std::any::Any>> = Vec::new();
+        let mut make_flow = |phase: FlowPhase, last_active: Instant, dead: bool| {
+            let cancel = CancellationToken::new();
+            let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>(1);
+            if dead {
+                drop(to_rx);
+            } else {
+                keep_alive.push(Box::new(to_rx));
+            }
+            let (from_tx, from_rx) = mpsc::channel::<Vec<u8>>(1);
+            keep_alive.push(Box::new(from_tx));
+            (
+                Flow {
+                    phase,
+                    seq: TcpSeqNumber(0),
+                    ack: TcpSeqNumber(0),
+                    to_outbound: to_tx,
+                    from_outbound: from_rx,
+                    cancel: cancel.clone(),
+                    last_active,
+                },
+                cancel,
+            )
+        };
+        let mut flows = HashMap::new();
+        let (stale_syn, stale_syn_cancel) =
+            make_flow(FlowPhase::SynReceived, now - Duration::from_secs(11), false);
+        let (fresh_syn, _) = make_flow(FlowPhase::SynReceived, now - Duration::from_secs(5), false);
+        let (idle_est, idle_est_cancel) = make_flow(
+            FlowPhase::Established,
+            now - Duration::from_secs(400),
+            false,
+        );
+        let (active_est, _) = make_flow(
+            FlowPhase::Established,
+            now - Duration::from_secs(100),
+            false,
+        );
+        let (closing, _) = make_flow(FlowPhase::Closing, now, false);
+        let (dead_est, _) = make_flow(FlowPhase::Established, now, true);
+        flows.insert(key(1), stale_syn);
+        flows.insert(key(2), fresh_syn);
+        flows.insert(key(3), idle_est);
+        flows.insert(key(4), active_est);
+        flows.insert(key(5), closing);
+        flows.insert(key(6), dead_est);
+
+        let mut udp_flows = HashMap::new();
+        let mut make_udp = |last_active: Instant| {
+            let cancel = CancellationToken::new();
+            let (to_tx, to_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
+            let (from_tx, from_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(1);
+            keep_alive.push(Box::new(to_rx));
+            keep_alive.push(Box::new(from_tx));
+            (
+                UdpFlow {
+                    to_outbound: to_tx,
+                    from_outbound: from_rx,
+                    cancel: cancel.clone(),
+                    last_active,
+                },
+                cancel,
+            )
+        };
+        let (idle_udp, idle_udp_cancel) = make_udp(now - Duration::from_secs(61));
+        let (active_udp, _) = make_udp(now - Duration::from_secs(10));
+        udp_flows.insert(
+            UdpFlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                src_port: 1000,
+            },
+            idle_udp,
+        );
+        udp_flows.insert(
+            UdpFlowKey {
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                src_port: 1001,
+            },
+            active_udp,
+        );
+
+        age_flows(
+            &mut flows,
+            &mut udp_flows,
+            now,
+            Duration::from_secs(10),
+            Duration::from_secs(300),
+            Duration::from_secs(60),
+        );
+        let remaining: Vec<u16> = {
+            let mut ports: Vec<u16> = flows.keys().map(|k| k.src_port).collect();
+            ports.sort_unstable();
+            ports
+        };
+        assert_eq!(
+            remaining,
+            vec![2, 4],
+            "only the fresh SYN and active flow remain"
+        );
+        assert!(stale_syn_cancel.is_cancelled());
+        assert!(idle_est_cancel.is_cancelled());
+        assert_eq!(udp_flows.len(), 1);
+        assert!(idle_udp_cancel.is_cancelled());
+        assert!(udp_flows.contains_key(&UdpFlowKey {
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            src_port: 1001,
+        }));
+        drop(keep_alive);
     }
 }

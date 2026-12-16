@@ -163,12 +163,17 @@ impl GeoUpdater {
         tokio::fs::write(tmp, &bytes)
             .await
             .map_err(|e| e.to_string())?;
-        let name = tmp.to_string_lossy();
-        let parsed = if kind == "geoip" {
-            anovex_match::GeoDatabase::from_paths(Some(name.as_ref()), None)
-        } else {
-            anovex_match::GeoDatabase::from_paths(None, Some(name.as_ref()))
-        }
+        let name = tmp.to_string_lossy().into_owned();
+        let kind = kind.to_string();
+        let parsed = tokio::task::spawn_blocking(move || {
+            if kind == "geoip" {
+                anovex_match::GeoDatabase::from_paths(Some(name.as_str()), None)
+            } else {
+                anovex_match::GeoDatabase::from_paths(None, Some(name.as_str()))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
         if parsed.is_empty() {
             return Err("downloaded database has no entries".into());

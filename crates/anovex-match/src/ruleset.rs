@@ -510,7 +510,7 @@ impl RuleSetLoader {
                         tag: tag.into(),
                         source,
                     })?;
-                self.parse_bytes(tag, &bytes, format, behavior)
+                self.parse_bytes(tag, &bytes, format, behavior).await
             }
             RULESET_REMOTE => {
                 let url = opt.url.as_ref().ok_or_else(|| RuleSetError::Invalid {
@@ -535,12 +535,12 @@ impl RuleSetLoader {
                         }
                         .write(&meta_path(&cache_path))
                         .await;
-                        self.parse_bytes(tag, &bytes, format, behavior)
+                        self.parse_bytes(tag, &bytes, format, behavior).await
                     }
                     Ok(Download::NotModified) => match tokio::fs::read(&cache_path).await {
                         Ok(bytes) => {
                             tracing::debug!(tag, url, "rule set not modified, cache is current");
-                            self.parse_bytes(tag, &bytes, format, behavior)
+                            self.parse_bytes(tag, &bytes, format, behavior).await
                         }
                         // A 304 without a usable cache means our validator no longer matches
                         // the file on disk: refetch unconditionally.
@@ -559,7 +559,7 @@ impl RuleSetLoader {
                                 }
                                 .write(&meta_path(&cache_path))
                                 .await;
-                                self.parse_bytes(tag, &bytes, format, behavior)
+                                self.parse_bytes(tag, &bytes, format, behavior).await
                             }
                             Ok(Download::NotModified) | Err(_) => Err(RuleSetError::Download {
                                 tag: url.to_string(),
@@ -570,7 +570,7 @@ impl RuleSetLoader {
                     Err(e) => match tokio::fs::read(&cache_path).await {
                         Ok(bytes) => {
                             tracing::warn!(tag, url, error = %e, "download failed, using cached rule set");
-                            self.parse_bytes(tag, &bytes, format, behavior)
+                            self.parse_bytes(tag, &bytes, format, behavior).await
                         }
                         Err(_) => Err(e),
                     },
@@ -588,8 +588,31 @@ impl RuleSetLoader {
         EMPTY.get_or_init(RuleSetTable::new)
     }
 
-    fn parse_bytes(
+    /// Parses the rule set payload on a blocking worker thread: SRS/YAML/source parsing is
+    /// CPU-bound and used to run inline on the async runtime, stalling every other task
+    /// (including in-flight proxy connections) while a large set was decoded.
+    async fn parse_bytes(
         &self,
+        tag: &str,
+        bytes: &[u8],
+        format: &str,
+        behavior: Option<&str>,
+    ) -> Result<CompiledRuleSet, RuleSetError> {
+        let tag = tag.to_string();
+        let bytes = bytes.to_vec();
+        let format = format.to_string();
+        let behavior = behavior.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            Self::parse_bytes_sync(&tag, &bytes, &format, behavior.as_deref())
+        })
+        .await
+        .map_err(|e| RuleSetError::Invalid {
+            tag: "rule_set".into(),
+            message: format!("rule set parser task failed: {e}"),
+        })?
+    }
+
+    fn parse_bytes_sync(
         tag: &str,
         bytes: &[u8],
         format: &str,

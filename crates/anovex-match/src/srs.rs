@@ -433,27 +433,60 @@ fn get_bit(bm: &[u64], i: usize) -> bool {
         .unwrap_or(false)
 }
 
-fn count_zeros(bm: &[u64], i: usize) -> usize {
-    let mut zeros = 0usize;
-    for idx in 0..i {
-        if !get_bit(bm, idx) {
-            zeros += 1;
-        }
-    }
-    zeros
+/// O(1) rank/select index over a succinct bitmap.
+///
+/// The naive `count_zeros`/`select_ith_one` scanned the whole bitmap on every DFS step, which
+/// made trie reconstruction quadratic in the number of nodes (a large SRS file stalled startup
+/// for minutes). `prefix_ones[w]` stores the number of set bits in words `0..w`, and `ones`
+/// lists every set-bit position once; both build in O(bits) with hardware popcount/tzcnt.
+struct RankSelect {
+    prefix_ones: Vec<usize>,
+    ones: Vec<usize>,
 }
 
-fn select_ith_one(bm: &[u64], i: usize) -> usize {
-    let mut seen = 0usize;
-    for idx in 0..bm.len() * 64 {
-        if get_bit(bm, idx) {
-            if seen == i {
-                return idx;
+impl RankSelect {
+    fn new(bm: &[u64]) -> Self {
+        let mut prefix_ones = Vec::with_capacity(bm.len() + 1);
+        let mut ones = Vec::new();
+        let mut total = 0usize;
+        for (word_index, &word) in bm.iter().enumerate() {
+            prefix_ones.push(total);
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                ones.push(word_index * 64 + bit);
+                w &= w - 1;
             }
-            seen += 1;
+            total += word.count_ones() as usize;
         }
+        prefix_ones.push(total);
+        Self { prefix_ones, ones }
     }
-    usize::MAX
+
+    /// Number of set bits in positions `[0, i)`.
+    fn count_ones(&self, bm: &[u64], i: usize) -> usize {
+        let word_index = i >> 6;
+        let rem = i & 63;
+        let mut total = self
+            .prefix_ones
+            .get(word_index)
+            .copied()
+            .unwrap_or_else(|| self.prefix_ones.last().copied().unwrap_or(0));
+        if rem > 0 {
+            if let Some(&word) = bm.get(word_index) {
+                total += (word & ((1u64 << rem) - 1)).count_ones() as usize;
+            }
+        }
+        total
+    }
+
+    fn count_zeros(&self, bm: &[u64], i: usize) -> usize {
+        i.saturating_sub(self.count_ones(bm, i))
+    }
+
+    fn select_ith_one(&self, i: usize) -> usize {
+        self.ones.get(i).copied().unwrap_or(usize::MAX)
+    }
 }
 
 /// Reconstructs all keys stored in a succinct trie by walking the succinct bitmaps.
@@ -467,13 +500,19 @@ fn succinct_keys(
     if get_bit(leaves, 0) {
         result.push(String::new());
     }
+    let rank_select = RankSelect::new(label_bitmap);
     let mut current: Vec<u8> = Vec::new();
     // stack of (node_id, bm_index); mirrors sing-box succinctSet.keys() DFS.
     let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    // Every node is visited at most once and every bitmap bit at most once; allow headroom for
+    // large rule sets while still rejecting a pathological/looping trie.
+    let guard_limit = (labels.len() + label_bitmap.len() * 64)
+        .saturating_mul(4)
+        .max(1_000_000);
     let mut guard = 0usize;
     while !stack.is_empty() {
         guard += 1;
-        if guard > 1_000_000 {
+        if guard > guard_limit {
             return Err(r.err("succinct trie walk exceeded limit"));
         }
         let (node_id, bm_idx) = stack[stack.len() - 1];
@@ -491,11 +530,13 @@ fn succinct_keys(
             .get(label_idx)
             .ok_or_else(|| r.err("succinct label index out of bounds"))?;
         current.push(label);
-        let next_node_id = count_zeros(label_bitmap, bm_idx + 1);
+        let next_node_id = rank_select.count_zeros(label_bitmap, bm_idx + 1);
         if next_node_id == 0 {
             return Err(r.err("succinct trie invalid node id"));
         }
-        let next_bm_idx = select_ith_one(label_bitmap, next_node_id - 1).saturating_add(1);
+        let next_bm_idx = rank_select
+            .select_ith_one(next_node_id - 1)
+            .saturating_add(1);
         if get_bit(leaves, next_node_id) {
             result.push(String::from_utf8_lossy(&current).into_owned());
         }
@@ -655,6 +696,28 @@ mod range_tests {
         assert_eq!(covered, 6);
         assert_eq!(blocks.first(), Some(&(0x0100_0001, 32)));
         assert_eq!(blocks.last(), Some(&(0x0100_0006, 32)));
+    }
+
+    #[test]
+    fn rank_select_matches_naive_scan() {
+        // 3 words of pseudo-random bits with a forced short last word.
+        let bm = vec![
+            0b1011_0100_0000_0000_0000_0000_0000_0101u64,
+            0u64,
+            0b1111_0000_1111_0000_0000_0000_0000_0000u64,
+        ];
+        let rs = RankSelect::new(&bm);
+        for i in 0..=bm.len() * 64 {
+            let naive_zeros = (0..i).filter(|&idx| !get_bit(&bm, idx)).count();
+            assert_eq!(rs.count_zeros(&bm, i), naive_zeros, "i={i}");
+        }
+        let naive_ones: Vec<usize> = (0..bm.len() * 64)
+            .filter(|&idx| get_bit(&bm, idx))
+            .collect();
+        for (i, pos) in naive_ones.iter().enumerate() {
+            assert_eq!(rs.select_ith_one(i), *pos, "i={i}");
+        }
+        assert_eq!(rs.select_ith_one(naive_ones.len()), usize::MAX);
     }
 
     #[test]
