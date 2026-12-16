@@ -39,6 +39,55 @@ use super::{deny, resolved_host, ClashState};
 pub struct AuthManager {
     secret: RwLock<String>,
     generation: AtomicU64,
+    /// Where a rotated secret is persisted so a supervisor restart does not silently drop the
+    /// key the operator just obtained from `/auth/refresh`.
+    persist_path: RwLock<Option<std::path::PathBuf>>,
+}
+
+/// Generates a fresh 32-character API secret.
+pub fn generate_secret() -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(32)
+        .map(char::from)
+        .collect()
+}
+
+/// Writes `secret` to `path` atomically with owner-only permissions (0600 on Unix).
+pub fn write_secret_file(path: &std::path::Path, secret: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = options.open(&tmp)?;
+        writeln!(file, "{secret}")?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Compares two byte strings without early exit so token comparison does not leak the matching
+/// prefix length through timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl AuthManager {
@@ -46,7 +95,14 @@ impl AuthManager {
         Self {
             secret: RwLock::new(secret),
             generation: AtomicU64::new(0),
+            persist_path: RwLock::new(None),
         }
+    }
+
+    /// Persists future rotations (and reports the current secret) to `path`.
+    pub fn with_persist_path(self, path: Option<std::path::PathBuf>) -> Self {
+        *self.persist_path.write() = path;
+        self
     }
 
     pub fn is_required(&self) -> bool {
@@ -56,23 +112,28 @@ impl AuthManager {
     pub fn check(&self, token: &str) -> bool {
         let secret = self.secret.read();
         // Empty secret keeps the API open.
-        secret.is_empty() || token == *secret
+        secret.is_empty() || constant_time_eq(token.as_bytes(), secret.as_bytes())
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Generate a fresh 32-character secret, install it, and return it. The previous secret
-    /// stops authenticating immediately after this call.
+    /// Generate a fresh 32-character secret, install it, persist it when a path is configured,
+    /// and return it. The previous secret stops authenticating immediately after this call.
     pub fn rotate(&self) -> String {
-        let next: String = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(32)
-            .map(char::from)
-            .collect();
+        let next = generate_secret();
         *self.secret.write() = next.clone();
         self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(path) = self.persist_path.read().clone() {
+            if let Err(e) = write_secret_file(&path, &next) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to persist rotated API secret; it will not survive a restart"
+                );
+            }
+        }
         next
     }
 }

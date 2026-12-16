@@ -403,3 +403,90 @@ async fn clash_connections_track_real_traffic_and_force_close() {
     runtime.shutdown();
     runtime.wait().await;
 }
+
+/// DNS-rebinding / cross-origin guard: a browser page on `evil.example` (rebound to
+/// 127.0.0.1) sends `Host: evil.example` and must not be able to drive the control API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_and_origin_guard_blocks_dns_rebinding() {
+    let (runtime, _socks_port, clash_port) = start_with_ports("s3cret").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(
+            "evil.example",
+            std::net::SocketAddr::from(([127, 0, 0, 1], clash_port)),
+        )
+        .build()
+        .unwrap();
+    let rebound = format!("http://evil.example:{clash_port}/anovex/api/version");
+
+    // Domain-name Host without the secret: rejected even though the connection is loopback.
+    let denied = client.get(&rebound).send().await.unwrap();
+    assert_eq!(denied.status().as_u16(), 403);
+
+    // With the configured secret a reverse-proxy style domain Host keeps working.
+    let allowed = client
+        .get(&rebound)
+        .header("x-anovex-secret", "s3cret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status().as_u16(), 200);
+
+    // Cross-origin browser request (Origin host differs from Host) is rejected.
+    let evil_origin = client
+        .get(&rebound)
+        .header("x-anovex-secret", "s3cret")
+        .header("origin", "http://attacker.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status().as_u16(), 403);
+
+    // Same host, different port (WebUI on :80 calling the API on :9090) is allowed.
+    let same_host = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://127.0.0.1:{clash_port}/anovex/api/version"))
+        .header("x-anovex-secret", "s3cret")
+        .header("origin", format!("http://127.0.0.1:{clash_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_host.status().as_u16(), 200);
+
+    runtime.shutdown();
+    runtime.wait().await;
+}
+
+/// `/service/stop` must actually stop the runtime loop and `/service/start` must stop
+/// claiming `running: true` once the shutdown token is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_stop_and_start_report_truthful_state() {
+    let (runtime, _socks_port, clash_port) = start_with_ports("").await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{clash_port}/anovex/api");
+
+    // Before stop: really running.
+    let start_before = client
+        .post(format!("{base}/service/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_before.status().as_u16(), 200);
+    let body: Value = start_before.json().await.unwrap();
+    assert_eq!(body["running"], json!(true));
+
+    let stop = client
+        .post(format!("{base}/service/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status().as_u16(), 200);
+
+    // Stop cancels the shutdown token after a short delay; the API listener is torn down with
+    // the runtime, so the real proof is that `wait()` returns without any Ctrl-C signal.
+    // The runtime must wind down on its own from the cancelled token (no Ctrl-C involved).
+    let waited = tokio::time::timeout(Duration::from_secs(5), runtime.wait()).await;
+    assert!(waited.is_ok(), "runtime did not stop after /service/stop");
+}

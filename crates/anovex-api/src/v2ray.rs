@@ -27,6 +27,10 @@ use tokio_util::sync::CancellationToken;
 
 const STATS_SERVICE: &str = "v2ray.core.app.stats.command.StatsService";
 
+/// StatsService requests only carry a counter name/pattern (a few hundred bytes). Reading an
+/// unbounded HTTP/2 body let one connection pin memory indefinitely; cap the whole gRPC frame.
+const MAX_GRPC_REQUEST_BYTES: usize = 64 * 1024;
+
 // Protobuf field numbers for the v2ray stats command messages.
 // Stat { string Name = 1; int64 Value = 2; }
 // GetStatsRequest / QueryStatsRequest { string Name/Pattern = 1; bool Reset = 2; }
@@ -140,14 +144,49 @@ fn unwrap_grpc(frame: &[u8]) -> Result<&[u8], String> {
     Ok(&frame[5..5 + len])
 }
 
-/// Reads one complete gRPC request message from an h2 body stream.
+/// Reads one complete gRPC request message from an h2 body stream, refusing bodies larger
+/// than [`MAX_GRPC_REQUEST_BYTES`] while reading instead of after buffering everything.
 async fn read_grpc_body(mut body: RecvStream) -> Result<Vec<u8>, String> {
     let mut frame = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|e| format!("h2 body: {e}"))?;
+        if frame.len().saturating_add(chunk.len()) > MAX_GRPC_REQUEST_BYTES {
+            return Err(format!(
+                "gRPC request body exceeds {MAX_GRPC_REQUEST_BYTES} bytes"
+            ));
+        }
         frame.extend_from_slice(&chunk);
     }
     Ok(frame)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// True when the request carries the configured secret (empty secret keeps the API open).
+fn authorized(headers: &http::HeaderMap, secret: &str) -> bool {
+    if secret.is_empty() {
+        return true;
+    }
+    let token = headers
+        .get("x-anovex-secret")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+        })
+        .unwrap_or("");
+    constant_time_eq(token.as_bytes(), secret.as_bytes())
 }
 
 /// Dispatches one StatsService RPC; returns the protobuf payload of the response.
@@ -202,20 +241,24 @@ fn send_response(
     send.send_trailers(trailers)
 }
 
-/// Serves the v2ray StatsService on `listener` until `cancel` is triggered.
+/// Serves the v2ray StatsService on `listener` until `cancel` is triggered. A non-empty
+/// `secret` requires `authorization: Bearer <secret>` or `x-anovex-secret` on every RPC.
 pub async fn serve_v2ray(
     listener: TcpListener,
     stats: Arc<StatsRegistry>,
+    secret: String,
     cancel: CancellationToken,
 ) -> Result<(), io::Error> {
+    let secret = Arc::new(secret);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             accepted = listener.accept() => {
                 let (stream, _peer) = accepted?;
                 let stats = Arc::clone(&stats);
+                let secret = Arc::clone(&secret);
                 tokio::spawn(async move {
-                    if let Err(e) = serve_connection(stream, stats).await {
+                    if let Err(e) = serve_connection(stream, stats, secret).await {
                         tracing::debug!(error = %e, "v2ray gRPC connection ended");
                     }
                 });
@@ -227,6 +270,7 @@ pub async fn serve_v2ray(
 async fn serve_connection(
     stream: tokio::net::TcpStream,
     stats: Arc<StatsRegistry>,
+    secret: Arc<String>,
 ) -> Result<(), String> {
     let mut connection: Connection<tokio::net::TcpStream, Bytes> = h2::server::handshake(stream)
         .await
@@ -235,8 +279,9 @@ async fn serve_connection(
         let (request, mut respond): (Request<RecvStream>, SendResponse<Bytes>) =
             result.map_err(|e| e.to_string())?;
         let stats = Arc::clone(&stats);
+        let secret = Arc::clone(&secret);
         tokio::spawn(async move {
-            if let Err(e) = handle_request(request, &mut respond, &stats).await {
+            if let Err(e) = handle_request(request, &mut respond, &stats, &secret).await {
                 tracing::debug!(error = %e, "v2ray stats request failed");
             }
         });
@@ -248,8 +293,27 @@ async fn handle_request(
     request: Request<RecvStream>,
     respond: &mut SendResponse<Bytes>,
     stats: &StatsRegistry,
+    secret: &str,
 ) -> Result<(), String> {
     let (parts, body) = request.into_parts();
+    if !authorized(&parts.headers, secret) {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("16")); // UNAUTHENTICATED
+        trailers.insert(
+            "grpc-message",
+            http::HeaderValue::from_static("unauthenticated"),
+        );
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .expect("static response headers are valid");
+        let mut send = respond
+            .send_response(response, false)
+            .map_err(|e| e.to_string())?;
+        send.send_trailers(trailers).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let path = parts.uri.path().to_string();
     let expected_prefix = format!("/{STATS_SERVICE}/");
     let method = path

@@ -228,6 +228,51 @@ impl Runtime {
                 let config_path = std::env::var_os("ANOVEX_CONFIG_PATH")
                     .map(std::path::PathBuf::from)
                     .or_else(|| config.source_path.clone());
+                // API secret lifecycle:
+                // - a rotated/auto-generated secret is persisted next to the config so a
+                //   supervisor restart keeps it (the config file itself is never rewritten);
+                // - a non-loopback listener without an explicit secret gets a generated one,
+                //   never an open control API on the LAN.
+                let secret_path = config_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.join("anovex-api.secret"));
+                let mut api_secret = clash_opts.secret.clone().unwrap_or_default();
+                if api_secret.trim().is_empty() {
+                    if let Some(path) = &secret_path {
+                        if let Ok(text) = std::fs::read_to_string(path) {
+                            let loaded = text.trim();
+                            if !loaded.is_empty() {
+                                api_secret = loaded.to_string();
+                                tracing::info!(path = %path.display(), "loaded persisted clash_api secret");
+                            }
+                        }
+                    }
+                }
+                if api_secret.trim().is_empty() && !addr.ip().is_loopback() {
+                    let generated = anovex_api::clash::system::generate_secret();
+                    match secret_path
+                        .as_deref()
+                        .map(|p| anovex_api::clash::system::write_secret_file(p, &generated))
+                    {
+                        Some(Ok(())) => tracing::warn!(
+                            controller = %addr,
+                            path = %secret_path.as_deref().unwrap_or(std::path::Path::new("")).display(),
+                            "clash_api listens on a non-loopback address without a configured secret; generated and persisted one"
+                        ),
+                        Some(Err(e)) => tracing::warn!(
+                            controller = %addr,
+                            error = %e,
+                            "clash_api listens on a non-loopback address without a configured secret; generated an ephemeral one that will not survive a restart"
+                        ),
+                        None => tracing::warn!(
+                            controller = %addr,
+                            "clash_api listens on a non-loopback address without a configured secret; generated an ephemeral one"
+                        ),
+                    }
+                    api_secret = generated;
+                }
                 let supervised = std::env::var("ANOVEX_SUPERVISED")
                     .map(|v| v == "1")
                     .unwrap_or(false);
@@ -254,9 +299,10 @@ impl Runtime {
                     router: built.router.clone(),
                     dns: built.dns.clone(),
                     dns_listen: built.dns_listen.clone(),
-                    auth: Arc::new(anovex_api::clash::system::AuthManager::new(
-                        clash_opts.secret.clone().unwrap_or_default(),
-                    )),
+                    auth: Arc::new(
+                        anovex_api::clash::system::AuthManager::new(api_secret)
+                            .with_persist_path(secret_path),
+                    ),
                     system: {
                         let system = Arc::new(anovex_api::clash::system::SystemState::new(config));
                         system.load_mixin(config_path.as_deref());
@@ -330,8 +376,11 @@ impl Runtime {
                     BuildError::Config(format!("experimental.v2ray_api.listen: {e}"))
                 })?;
                 let token = shutdown.clone();
+                let secret = v2ray_opts.secret.clone().unwrap_or_default();
                 tasks.push(tokio::spawn(async move {
-                    if let Err(e) = anovex_api::v2ray::serve_v2ray(listener, stats, token).await {
+                    if let Err(e) =
+                        anovex_api::v2ray::serve_v2ray(listener, stats, secret, token).await
+                    {
                         tracing::error!(error = %e, "v2ray stats api stopped");
                     }
                 }));
@@ -452,10 +501,20 @@ impl Runtime {
         }
     }
 
-    /// Runs until Ctrl-C, then shuts down gracefully.
+    /// Runs until Ctrl-C or an API-requested shutdown (`POST /service/stop`), then shuts down
+    /// gracefully. Waiting on the shutdown token matters: `service_action("stop")` only cancels
+    /// it, so without this select the process stayed alive with the data plane stopped.
     pub async fn run_until_ctrl_c(self: Arc<Self>) -> std::io::Result<()> {
-        tokio::signal::ctrl_c().await?;
-        tracing::info!("shutdown signal received");
+        let token = self.shutdown.clone();
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result?;
+                tracing::info!("shutdown signal received");
+            }
+            _ = token.cancelled() => {
+                tracing::info!("shutdown requested via API");
+            }
+        }
         self.shutdown();
         self.wait().await;
         Ok(())

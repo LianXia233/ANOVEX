@@ -830,7 +830,24 @@ async fn service_action(
         return deny();
     }
     match action.as_str() {
-        "start" => Json(json!({"ok": true, "running": true})).into_response(),
+        // Report the real state: once `stop` has cancelled the shutdown token this process is
+        // already winding down and cannot bring the data plane back. Returning `running: true`
+        // here was a lie that left the WebUI showing a healthy service that no longer proxied.
+        "start" => {
+            if s.shutdown.is_cancelled() {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "running": false,
+                        "error": "service is stopping; restart the process to start it again",
+                    })),
+                )
+                    .into_response()
+            } else {
+                Json(json!({"ok": true, "running": true})).into_response()
+            }
+        }
         "stop" => {
             let shutdown = s.shutdown.clone();
             tokio::spawn(async move {
@@ -2832,44 +2849,109 @@ async fn fetch_subscription(
     retry: u64,
 ) -> Result<FetchedSubscription, String> {
     const MAX_SUB_BYTES: usize = 8 * 1024 * 1024;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout.clamp(1, 300)))
-        .user_agent(user_agent)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut last = String::from("订阅请求失败");
-    for _ in 0..=retry.min(5) {
-        match client.get(url).send().await {
-            Ok(mut resp) => {
-                if !resp.status().is_success() {
-                    last = format!("订阅返回 HTTP {}", resp.status());
-                    continue;
-                }
-                if resp
-                    .content_length()
-                    .is_some_and(|n| n > MAX_SUB_BYTES as u64)
-                {
-                    return Err("订阅内容超过 8MB".into());
-                }
-                let userinfo = resp
-                    .headers()
-                    .get("subscription-userinfo")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_userinfo_header);
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-                    if buf.len().saturating_add(chunk.len()) > MAX_SUB_BYTES {
+    const MAX_REDIRECTS: usize = 5;
+
+    let timeout = Duration::from_secs(timeout.clamp(1, 300));
+    let mut current = super::net_guard::parse_url(url)?;
+    let mut redirects = 0usize;
+
+    loop {
+        let host = current
+            .host_str()
+            .ok_or_else(|| "订阅地址缺少主机名".to_string())?
+            .to_string();
+        let port = current.port_or_known_default().unwrap_or(443);
+        let addrs = super::net_guard::resolve_public_addrs(&host, port).await?;
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .user_agent(user_agent)
+            // Redirects are followed manually so every hop is re-validated by net_guard.
+            .redirect(reqwest::redirect::Policy::none());
+        // Pin the vetted addresses so a second lookup cannot rebind the host to an internal IP.
+        // All pre-validated addresses stay eligible (IPv6 fallback still works).
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|_| "订阅客户端初始化失败".to_string())?;
+
+        let mut last = String::from("订阅请求失败");
+        let mut redirect_target: Option<String> = None;
+        let mut fetched: Option<FetchedSubscription> = None;
+        for _ in 0..=retry.min(5) {
+            match client.get(current.clone()).send().await {
+                Ok(mut resp) => {
+                    if resp.status().is_redirection() {
+                        match resp
+                            .headers()
+                            .get(reqwest::header::LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            Some(location) => {
+                                let joined = current
+                                    .join(location)
+                                    .map_err(|_| "订阅重定向地址无效".to_string())?;
+                                let next = super::net_guard::parse_url(joined.as_str())?;
+                                redirect_target = Some(next.to_string());
+                                break;
+                            }
+                            None => {
+                                last = "订阅重定向缺少 Location 头".into();
+                                continue;
+                            }
+                        }
+                    }
+                    if !resp.status().is_success() {
+                        last = format!("订阅返回 HTTP {}", resp.status().as_u16());
+                        continue;
+                    }
+                    if resp
+                        .content_length()
+                        .is_some_and(|n| n > MAX_SUB_BYTES as u64)
+                    {
                         return Err("订阅内容超过 8MB".into());
                     }
-                    buf.extend_from_slice(&chunk);
+                    let userinfo = resp
+                        .headers()
+                        .get("subscription-userinfo")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_userinfo_header);
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = resp
+                        .chunk()
+                        .await
+                        .map_err(|_| "读取订阅内容失败".to_string())?
+                    {
+                        if buf.len().saturating_add(chunk.len()) > MAX_SUB_BYTES {
+                            return Err("订阅内容超过 8MB".into());
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    let text =
+                        String::from_utf8(buf).map_err(|_| "订阅内容不是有效 UTF-8".to_string())?;
+                    fetched = Some(FetchedSubscription { text, userinfo });
+                    break;
                 }
-                let text = String::from_utf8(buf).map_err(|e| e.to_string())?;
-                return Ok(FetchedSubscription { text, userinfo });
+                // Never surface the underlying reqwest error text: it can echo resolved
+                // addresses or internal endpoints back to the caller.
+                Err(e) => last = super::net_guard::describe_reqwest_error(&e),
             }
-            Err(e) => last = e.to_string(),
         }
+        if let Some(fetched) = fetched {
+            return Ok(fetched);
+        }
+        if let Some(next) = redirect_target {
+            redirects += 1;
+            if redirects > MAX_REDIRECTS {
+                return Err("订阅重定向次数过多".into());
+            }
+            current = super::net_guard::parse_url(&next)?;
+            continue;
+        }
+        return Err(last);
     }
-    Err(last)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -28,10 +28,19 @@ pub fn traffic_name(scope: &str, tag: &str, direction: &str) -> String {
     format!("{scope}>>>{tag}>>>traffic>>>{direction}")
 }
 
+/// Upper bound on a QueryStats pattern length. Dashboards send short prefix/regex patterns;
+/// unbounded patterns let a single RPC trigger expensive regex compilation and matching.
+pub const MAX_QUERY_PATTERN_LEN: usize = 512;
+
+/// Small cache of compiled query regexes (bounded, cleared when full) so repeated dashboard
+/// polls do not recompile the same pattern on every `QueryStats` call.
+const REGEX_CACHE_CAPACITY: usize = 32;
+
 /// Thread-safe registry of named cumulative counters.
 #[derive(Debug, Default)]
 pub struct StatsRegistry {
     counters: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    regex_cache: parking_lot::Mutex<HashMap<String, Arc<regex::Regex>>>,
 }
 
 impl StatsRegistry {
@@ -116,16 +125,37 @@ impl StatsRegistry {
         entries
     }
 
+    fn compiled_pattern(&self, pattern: &str) -> Result<Arc<regex::Regex>, String> {
+        if pattern.len() > MAX_QUERY_PATTERN_LEN {
+            return Err(format!(
+                "pattern too long ({} bytes, max {MAX_QUERY_PATTERN_LEN})",
+                pattern.len()
+            ));
+        }
+        {
+            let cache = self.regex_cache.lock();
+            if let Some(re) = cache.get(pattern) {
+                return Ok(Arc::clone(re));
+            }
+        }
+        let re = Arc::new(
+            regex::Regex::new(pattern).map_err(|e| format!("invalid pattern `{pattern}`: {e}"))?,
+        );
+        let mut cache = self.regex_cache.lock();
+        if cache.len() >= REGEX_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), Arc::clone(&re));
+        Ok(re)
+    }
+
     /// Queries counters whose name matches `pattern` (a regular expression). An empty pattern
     /// matches everything. `reset` zeroes matched counters after reading.
     pub fn query(&self, pattern: &str, reset: bool) -> Result<Vec<StatEntry>, String> {
         let re = if pattern.is_empty() {
             None
         } else {
-            Some(
-                regex::Regex::new(pattern)
-                    .map_err(|e| format!("invalid pattern `{pattern}`: {e}"))?,
-            )
+            Some(self.compiled_pattern(pattern)?)
         };
         Ok(self
             .list(reset)
@@ -170,6 +200,12 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].name, traffic_name("inbound", "a", "uplink"));
         assert!(r.query("[", false).is_err());
+        // Oversized patterns are rejected before regex compilation.
+        let too_long = "a".repeat(MAX_QUERY_PATTERN_LEN + 1);
+        assert!(r.query(&too_long, false).is_err());
+        // Repeated queries reuse the cached compiled pattern and still filter correctly.
+        assert_eq!(r.query("^inbound>>>", false).unwrap().len(), 1);
+        assert_eq!(r.query("^inbound>>>", false).unwrap().len(), 1);
     }
 
     #[test]

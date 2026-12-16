@@ -273,12 +273,23 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         .geosite
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
-    let geo = match anovex_match::GeoDatabase::from_paths(
-        geoip_owned.as_deref(),
-        geosite_owned.as_deref(),
-    ) {
-        Ok(db) => Arc::new(db),
-        Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
+    // Protobuf `.dat` parsing is CPU-bound and can be tens of megabytes; keep it off the
+    // async worker threads.
+    let geo = {
+        let geoip_for_load = geoip_owned.clone();
+        let geosite_for_load = geosite_owned.clone();
+        let parsed = tokio::task::spawn_blocking(move || {
+            anovex_match::GeoDatabase::from_paths(
+                geoip_for_load.as_deref(),
+                geosite_for_load.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| BuildError::Dns(format!("geo database task failed: {e}")))?;
+        match parsed {
+            Ok(db) => Arc::new(db),
+            Err(e) => return Err(BuildError::Dns(format!("geo database: {e}"))),
+        }
     };
     if geo.is_empty() && geo_rules_exist(config) {
         tracing::warn!(
@@ -1083,10 +1094,16 @@ fn build_dns(
         if matches!(kind.as_str(), "hosts" | "fakeip") {
             continue;
         }
+        // Per-server `timeout` overrides the global `dns.timeout` (sing-box semantics).
+        let server_timeout = server
+            .timeout
+            .map(|t| t.get())
+            .filter(|t| !t.is_zero())
+            .unwrap_or(timeout);
         let exchange = build_exchange_with_bootstrap(
             server,
             &kind,
-            timeout,
+            server_timeout,
             counters.clone(),
             outbound_registry,
             Some(&bootstrap),

@@ -89,6 +89,35 @@ impl Config {
                 ));
             }
         }
+        if self.experimental.cache_file.store_fakeip {
+            return Err(ConfigError::unsupported(
+                "experimental.cache_file.store_fakeip",
+                "fakeip is not provided by this build; set store_fakeip = false",
+            ));
+        }
+        if let Some(v2ray) = &self.experimental.v2ray_api {
+            if !v2ray.listen.trim().is_empty() {
+                let addr: std::net::SocketAddr = v2ray.listen.trim().parse().map_err(|e| {
+                    ConfigError::invalid(
+                        "experimental.v2ray_api.listen",
+                        format!("`{}` is not a socket address: {e}", v2ray.listen),
+                    )
+                })?;
+                if !addr.ip().is_loopback()
+                    && v2ray
+                        .secret
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(ConfigError::invalid(
+                        "experimental.v2ray_api.secret",
+                        "a non-empty secret is required when v2ray_api listens on a non-loopback address",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -762,20 +791,27 @@ impl Config {
             }
             // `detour` is only consumed by the shadowtls inbound (the stream is handed to
             // another inbound); everywhere else it stays an explicit rejection.
-            let ignored_fields: &[&str] = if matches!(inbound.kind, InboundKind::ShadowTls(_)) {
-                &["domain_strategy", "tcp_fast_open", "tcp_multi_path"]
+            let mut ignored_fields: Vec<&str> = if matches!(inbound.kind, InboundKind::ShadowTls(_))
+            {
+                vec!["domain_strategy", "tcp_fast_open", "tcp_multi_path"]
             } else {
-                &[
+                vec![
                     "domain_strategy",
                     "tcp_fast_open",
                     "tcp_multi_path",
                     "detour",
                 ]
             };
+            // Only the SOCKS UDP relay consumes `udp_timeout`; the shadowsocks / mixed /
+            // redirect / tproxy / tun / direct inbounds parsed it and silently used their
+            // own fixed timeout.
+            if !matches!(inbound.kind, InboundKind::Socks(_)) {
+                ignored_fields.push("udp_timeout");
+            }
             reject_ignored_fields(
                 &inbound.raw,
                 &format!("inbounds[{}]", inbound.tag),
-                ignored_fields,
+                &ignored_fields,
             )?;
         }
         if self.route.auto_detect_interface {
@@ -1335,8 +1371,8 @@ impl Config {
                     ));
                 }
             }
-            let ignored_list: &[&str] = if matches!(&outbound.kind, OutboundKind::Vless(_)) {
-                &[
+            let mut ignored_list: Vec<&str> = if matches!(&outbound.kind, OutboundKind::Vless(_)) {
+                vec![
                     "domain_strategy",
                     "bind_interface",
                     "udp_over_tcp",
@@ -1344,7 +1380,7 @@ impl Config {
                     "authenticated_length",
                 ]
             } else {
-                &[
+                vec![
                     "domain_strategy",
                     "packet_encoding",
                     "bind_interface",
@@ -1353,10 +1389,34 @@ impl Config {
                     "authenticated_length",
                 ]
             };
+            // Only these dialers actually consume `connect_timeout`; everywhere else the field
+            // was parsed and silently dropped.
+            if !matches!(
+                &outbound.kind,
+                OutboundKind::Ssh(_)
+                    | OutboundKind::WireGuard(_)
+                    | OutboundKind::Warp(_)
+                    | OutboundKind::Tor(_)
+            ) {
+                ignored_list.push("connect_timeout");
+            }
+            // Group-only knobs parsed for sing-box parity but never applied.
+            ignored_list.extend_from_slice(&["interrupt_exist_connections", "idle_timeout"]);
+            if matches!(&outbound.kind, OutboundKind::Tor(_)) {
+                ignored_list.extend_from_slice(&[
+                    "executable_path",
+                    "extra_args",
+                    "data_directory",
+                    "torrc",
+                ]);
+            }
+            if matches!(&outbound.kind, OutboundKind::Hysteria2(_)) {
+                ignored_list.push("up_mbps");
+            }
             reject_ignored_fields(
                 &outbound.raw,
                 &format!("outbounds[{}]", outbound.tag),
-                ignored_list,
+                &ignored_list,
             )?;
             if let Some(network) = outbound.raw.get("network").and_then(|v| v.as_str()) {
                 if network != "tcp" && !network.is_empty() {
@@ -1476,8 +1536,13 @@ impl Config {
                     });
                 }
             }
-            if let Some(strategy) = &server.strategy {
-                validate_strategy(strategy, &format!("dns.servers[{}].strategy", server.tag))?;
+            if let Some(timeout) = server.timeout {
+                if timeout.is_zero() {
+                    return Err(ConfigError::invalid(
+                        format!("dns.servers[{}].timeout", server.tag),
+                        "must be greater than zero",
+                    ));
+                }
             }
             // These upstream socket options are parsed for sing-box compatibility but the
             // resolver does not apply them yet. Reject non-default values instead of silently
@@ -1513,6 +1578,11 @@ impl Config {
                     "headers",
                     server.headers.as_ref().is_some_and(|v| !v.is_empty()),
                 ),
+                (
+                    "strategy",
+                    server.strategy.as_deref().is_some_and(|v| !v.is_empty()),
+                ),
+                ("idle_timeout", server.idle_timeout.is_some()),
             ] {
                 if set {
                     return Err(ConfigError::unsupported(
@@ -1752,6 +1822,16 @@ impl Config {
                 }
                 for (idx, url) in geo.download_urls.iter().enumerate() {
                     validate_url(url, &format!("route.{name}.download_urls[{idx}]"))?;
+                }
+                if geo
+                    .download_detour
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return Err(ConfigError::unsupported(
+                        format!("route.{name}.download_detour"),
+                        "geo database downloads always use the direct network path; remove download_detour",
+                    ));
                 }
             }
         }
@@ -2392,6 +2472,27 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
             ))
         }
     }
+    for (field, set_value) in [
+        (
+            "download_detour",
+            set.download_detour
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
+        ),
+        (
+            "http_client",
+            set.http_client
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty()),
+        ),
+    ] {
+        if set_value {
+            return Err(ConfigError::unsupported(
+                format!("route.rule_set[{}].{field}", set.tag),
+                "remote rule set downloads always use the direct network path; remove this field",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2434,7 +2535,13 @@ fn validate_dns_rule(
         ));
     }
     if let Some(action) = action {
-        if !matches!(action, "route" | "reject" | "predefined") {
+        if action == "predefined" {
+            return Err(ConfigError::unsupported(
+                "dns.rules.action",
+                "DNS rule action `predefined` is not implemented; use explicit `server` or `action = \"reject\"` rules",
+            ));
+        }
+        if !matches!(action, "route" | "reject") {
             return Err(ConfigError::invalid(
                 "dns.rules",
                 format!("DNS rule action `{action}` is not valid"),
@@ -2527,6 +2634,17 @@ fn validate_rule(
             return Err(ConfigError::invalid(
                 context.to_string(),
                 "action `route` requires `outbound`",
+            ));
+        }
+        if matches!(action, "hijack-dns" | "sniff" | "resolve") {
+            // These actions were accepted at validation time but the router fell through to
+            // later rules (the matched rule did not take effect). Reject them honestly instead
+            // of silently rewriting routing policy.
+            return Err(ConfigError::unsupported(
+                format!("{context}.action"),
+                format!(
+                    "routing rule action `{action}` is not implemented in this build;                      remove the rule or use `route` / `reject` / `bypass`"
+                ),
             ));
         }
     }
@@ -3233,5 +3351,200 @@ type = "quic"
 final = "trojan"
 "#;
         assert_eq!(unsupported_context(toml), "outbounds[trojan].detour");
+    }
+
+    #[test]
+    fn unimplemented_route_rule_actions_are_rejected() {
+        for action in ["hijack-dns", "sniff", "resolve"] {
+            let toml = format!(
+                r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+
+[[route.rules]]
+domain = ["example.com"]
+action = "{action}"
+"#
+            );
+            assert_eq!(
+                unsupported_context(&toml),
+                "route.rules[0].action",
+                "action {action} must be rejected at validation time"
+            );
+        }
+        // `bypass` is implemented (falls through to final) and must stay accepted.
+        let bypass = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+
+[[route.rules]]
+domain = ["example.com"]
+action = "bypass"
+"#;
+        crate::Config::parse_str(bypass)
+            .expect("parse")
+            .validate()
+            .expect("bypass is implemented");
+    }
+
+    #[test]
+    fn dns_predefined_action_is_rejected() {
+        let toml = r#"
+[route]
+final = "direct"
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[[dns.servers]]
+tag = "local"
+type = "udp"
+server = "8.8.8.8"
+
+[[dns.rules]]
+query_type = ["A"]
+action = "predefined"
+server = "local"
+"#;
+        assert_eq!(unsupported_context(toml), "dns.rules.action");
+    }
+
+    #[test]
+    fn unimplemented_outbound_fields_are_rejected() {
+        let cases = [
+            (
+                r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+connect_timeout = "5s"
+
+[route]
+final = "direct"
+"#,
+                "outbounds[direct].connect_timeout",
+            ),
+            (
+                r#"
+[[outbounds]]
+tag = "node"
+type = "socks"
+server = "127.0.0.1"
+server_port = 1080
+
+[[outbounds]]
+tag = "urltest"
+type = "urltest"
+outbounds = ["node"]
+idle_timeout = "30m"
+
+[route]
+final = "node"
+"#,
+                "outbounds[urltest].idle_timeout",
+            ),
+            (
+                r#"
+[[outbounds]]
+tag = "tor"
+type = "tor"
+executable_path = "/usr/bin/tor"
+
+[route]
+final = "tor"
+"#,
+                "outbounds[tor].executable_path",
+            ),
+            (
+                r#"
+[[outbounds]]
+tag = "hy"
+type = "hysteria2"
+server = "127.0.0.1"
+server_port = 443
+password = "secret"
+up_mbps = 100
+tls.enabled = true
+tls.insecure = true
+
+[route]
+final = "hy"
+"#,
+                "outbounds[hy].up_mbps",
+            ),
+        ];
+        for (toml, expected) in cases {
+            assert_eq!(unsupported_context(toml), expected);
+        }
+    }
+
+    #[test]
+    fn unimplemented_dns_and_ruleset_download_fields_are_rejected() {
+        let dns = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+
+[[dns.servers]]
+tag = "local"
+type = "udp"
+server = "8.8.8.8"
+strategy = "ipv4_only"
+"#;
+        assert_eq!(unsupported_context(dns), "dns.servers[local].strategy");
+
+        let rule_set = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+
+[[route.rule_set]]
+tag = "rs"
+type = "remote"
+format = "binary"
+url = "https://example.com/rules.srs"
+download_detour = "direct"
+"#;
+        assert_eq!(
+            unsupported_context(rule_set),
+            "route.rule_set[rs].download_detour"
+        );
+    }
+
+    #[test]
+    fn non_loopback_v2ray_api_requires_secret() {
+        let toml = r#"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+
+[experimental.v2ray_api]
+listen = "0.0.0.0:9091"
+"#;
+        match Config::parse_str(toml) {
+            Err(ConfigError::Invalid { context, .. }) => {
+                assert_eq!(context, "experimental.v2ray_api.secret")
+            }
+            Err(other) => panic!("expected Invalid, got {other:?}"),
+            Ok(cfg) => panic!("expected error, validate={:?}", cfg.validate()),
+        }
     }
 }

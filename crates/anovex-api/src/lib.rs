@@ -60,6 +60,17 @@ struct AuditParams {
     limit: Option<usize>,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn authorized(headers: &HeaderMap, secret: &str) -> bool {
     if secret.is_empty() {
         return true;
@@ -68,7 +79,7 @@ fn authorized(headers: &HeaderMap, secret: &str) -> bool {
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|token| token == secret)
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), secret.as_bytes()))
 }
 
 fn reject() -> Response {
@@ -248,13 +259,85 @@ fn webui_index_with_port(port: u16) -> Vec<u8> {
     injected.into_bytes()
 }
 
+/// Extracts the host name from a `Host` header / authority, stripping any port and IPv6
+/// brackets so `[::1]:9090` becomes `::1`.
+fn header_hostname(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(rest[..end].to_ascii_lowercase());
+    }
+    let host = match value.rsplit_once(':') {
+        Some((head, port)) if !head.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => value,
+    };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// True when a Host value cannot be produced by DNS rebinding: loopback names and IP literals.
+fn host_is_ip_or_localhost(host: &str) -> bool {
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Host/Origin guard for the control API and WebUI.
+///
+/// A browser tricked by a DNS-rebinding page sends `Host: attacker.example` to the local
+/// listener and can drive the WebUI API from a script. Requests with a domain-name Host are
+/// therefore rejected unless they carry the API secret; IP-literal and `localhost` hosts keep
+/// working as before (the normal `http://192.168.1.1:9090/anovex/` and `127.0.0.1` cases).
+/// Browser requests whose `Origin` names a different host are always rejected.
+async fn clash_host_guard(
+    axum::extract::State(state): axum::extract::State<Arc<clash::ClashState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let raw_host = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()));
+    let Some(raw_host) = raw_host else {
+        return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
+    };
+    let Some(hostname) = header_hostname(&raw_host) else {
+        return (StatusCode::BAD_REQUEST, "invalid Host header").into_response();
+    };
+    if !host_is_ip_or_localhost(&hostname)
+        && (!state.auth.is_required() || !state.authorized_rest(req.headers()))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "domain-name Host is not allowed without authentication;              use the listener IP address or configure a clash_api secret",
+        )
+            .into_response();
+    }
+    if let Some(origin) = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin_host = url::Url::parse(origin).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        });
+        if origin_host.as_deref() != Some(hostname.as_str()) {
+            return (StatusCode::FORBIDDEN, "cross-origin request denied").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Builds the combined Clash API + embedded WebUI router mounted under `/anovex`.
 pub fn clash_router(state: Arc<clash::ClashState>, api_port: u16) -> axum::Router {
     use axum::http::{header::CONTENT_TYPE, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::get;
 
-    let api = clash::router(state);
+    let api = clash::router(state.clone());
 
     fn with_content_type(bytes: impl Into<axum::body::Body>, ct: &str) -> Response {
         let value =
@@ -308,6 +391,10 @@ pub fn clash_router(state: Arc<clash::ClashState>, api_port: u16) -> axum::Route
             "/",
             get(|| async { axum::response::Redirect::temporary("/anovex/") }),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            clash_host_guard,
+        ))
 }
 
 /// Runs the Clash-compatible WebUI API server until the shutdown token is cancelled.
@@ -379,5 +466,37 @@ mod tests {
                 "path={path}, mime={mime}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod host_guard_tests {
+    use super::{header_hostname, host_is_ip_or_localhost};
+
+    #[test]
+    fn host_header_parsing_strips_ports_and_brackets() {
+        assert_eq!(
+            header_hostname("127.0.0.1:9090").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(header_hostname("[::1]:9090").as_deref(), Some("::1"));
+        assert_eq!(header_hostname("LocalHost").as_deref(), Some("localhost"));
+        assert_eq!(
+            header_hostname("evil.example.:80").as_deref(),
+            Some("evil.example")
+        );
+        assert_eq!(header_hostname(""), None);
+        assert_eq!(header_hostname("[::1"), None);
+    }
+
+    #[test]
+    fn only_ip_literals_and_localhost_are_immune_to_rebinding() {
+        assert!(host_is_ip_or_localhost("127.0.0.1"));
+        assert!(host_is_ip_or_localhost("192.168.1.1"));
+        assert!(host_is_ip_or_localhost("::1"));
+        assert!(host_is_ip_or_localhost("localhost"));
+        assert!(!host_is_ip_or_localhost("evil.example"));
+        assert!(!host_is_ip_or_localhost("localhost.evil.example"));
+        assert!(!host_is_ip_or_localhost(""));
     }
 }

@@ -153,6 +153,10 @@ pub struct V2rayApiOptions {
     /// gRPC listen address, e.g. `127.0.0.1:9091`.
     #[serde(default)]
     pub listen: String,
+    /// Optional shared secret. When non-empty every RPC must send `authorization: Bearer <secret>`
+    /// or `x-anovex-secret: <secret>`. Required when `listen` is not a loopback address.
+    #[serde(default)]
+    pub secret: Option<String>,
     /// StatsService configuration. When absent or disabled, no stats are collected.
     #[serde(default)]
     pub stats: Option<V2rayStatsOptions>,

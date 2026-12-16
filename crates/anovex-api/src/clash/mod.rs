@@ -8,6 +8,7 @@
 pub mod capabilities;
 pub mod lan_dns;
 pub mod logbuf;
+pub mod net_guard;
 pub mod profiles;
 pub mod system;
 pub mod tasks;
@@ -745,19 +746,50 @@ pub(crate) fn ui_dns(state: &ClashState) -> Value {
     })
 }
 
-pub(crate) fn local_ip() -> String {
-    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            std::net::UdpSocket::bind("0.0.0.0:0")
-                .and_then(|sock| {
-                    sock.connect("8.8.8.8:80")?;
-                    sock.local_addr()
-                })
-                .map(|addr| addr.ip().to_string())
-                .unwrap_or_default()
+/// How long a probed local address stays cached. The address changes when the WAN interface
+/// comes up with a new lease (the very `InterfaceChanged` condition the recovery engine handles),
+/// so a process-lifetime `OnceLock` kept reporting a stale IP forever.
+const LOCAL_IP_TTL: Duration = Duration::from_secs(30);
+
+fn probe_local_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| {
+            sock.connect("8.8.8.8:80")?;
+            sock.local_addr()
         })
-        .clone()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_default()
+}
+
+/// Returns the cached local address, re-probing once the TTL has elapsed. A failed probe is not
+/// cached (an empty string would otherwise stick around for the whole TTL after the interface
+/// is still coming up).
+fn cached_local_ip(
+    cache: &parking_lot::Mutex<Option<(Instant, String)>>,
+    now: Instant,
+    ttl: Duration,
+    probe: impl FnOnce() -> String,
+) -> String {
+    let mut guard = cache.lock();
+    if let Some((at, ip)) = guard.as_ref() {
+        if !ip.is_empty() && now.saturating_duration_since(*at) < ttl {
+            return ip.clone();
+        }
+    }
+    let ip = probe();
+    if ip.is_empty() {
+        *guard = None;
+    } else {
+        *guard = Some((now, ip.clone()));
+    }
+    ip
+}
+
+pub(crate) fn local_ip() -> String {
+    static CACHE: std::sync::OnceLock<parking_lot::Mutex<Option<(Instant, String)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    cached_local_ip(cache, Instant::now(), LOCAL_IP_TTL, probe_local_ip)
 }
 
 fn inbound_flag(state: &ClashState, predicate: impl Fn(&str, &Value) -> bool) -> bool {
@@ -1730,6 +1762,76 @@ mod tests {
         let again = meter.snapshot();
         assert_eq!(before, again);
         shutdown.cancel();
+    }
+
+    /// A secret rotated through `/auth/refresh` must be written to disk with owner-only
+    /// permissions so a supervisor restart does not drop the key the operator is now using.
+    #[test]
+    fn auth_rotate_persists_secret_with_owner_only_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "anovex-auth-secret-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("anovex-api.secret");
+        let auth = crate::clash::system::AuthManager::new("initial-secret".into())
+            .with_persist_path(Some(path.clone()));
+        assert!(auth.check("initial-secret"));
+        let rotated = auth.rotate();
+        assert!(auth.check(&rotated));
+        assert!(!auth.check("initial-secret"));
+        assert_eq!(rotated.len(), 32);
+        let stored = std::fs::read_to_string(&path).expect("secret file written");
+        assert_eq!(stored.trim(), rotated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file must not be group/world readable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A WAN address change must be visible without restarting the process: the cached local
+    /// IP expires after its TTL instead of staying pinned in a `OnceLock` for the process lifetime.
+    #[test]
+    fn local_ip_cache_refreshes_after_ttl_and_does_not_cache_failures() {
+        let cache = parking_lot::Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(30);
+        let probes = std::cell::Cell::new(0usize);
+        let probe = |ip: &'static str| {
+            probes.set(probes.get() + 1);
+            ip.to_string()
+        };
+        let first = super::cached_local_ip(&cache, t0, ttl, || probe("10.0.0.1"));
+        assert_eq!(first, "10.0.0.1");
+        // Within the TTL the cached value is returned without probing again.
+        let second =
+            super::cached_local_ip(&cache, t0 + std::time::Duration::from_secs(10), ttl, || {
+                probe("10.0.0.2")
+            });
+        assert_eq!(second, "10.0.0.1");
+        assert_eq!(probes.get(), 1);
+        // After the TTL the probe runs again and the new address is reported.
+        let third =
+            super::cached_local_ip(&cache, t0 + std::time::Duration::from_secs(31), ttl, || {
+                probe("10.0.0.2")
+            });
+        assert_eq!(third, "10.0.0.2");
+        assert_eq!(probes.get(), 2);
+        // A failed probe (empty address) is not cached, so the next call retries immediately.
+        // Advance past the TTL of the previous cached entry first.
+        let t_fail = t0 + std::time::Duration::from_secs(62);
+        let failed = super::cached_local_ip(&cache, t_fail, ttl, || probe(""));
+        assert_eq!(failed, "");
+        let retried = super::cached_local_ip(&cache, t_fail, ttl, || probe("10.0.0.3"));
+        assert_eq!(retried, "10.0.0.3");
+        assert_eq!(probes.get(), 4);
     }
 
     /// WebUI status must reflect the real config, not a hardcoded `ipv6: true`.
