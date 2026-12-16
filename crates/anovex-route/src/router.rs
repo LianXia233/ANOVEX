@@ -155,9 +155,14 @@ impl Router {
                     };
                 }
                 RuleAction::Bypass => {
-                    return RouteDecision::Reject {
-                        method: "bypass".into(),
-                    }
+                    // sing-box `bypass` semantics: skip the remaining rules and go straight to
+                    // the final/default outbound. Mapping it to Reject turned an allow rule into
+                    // a block action.
+                    tracing::info!(
+                        target: "anovex_route::access",
+                        "[bypass] {} (rule #{})", target, rule.index
+                    );
+                    break;
                 }
                 _ => continue,
             }
