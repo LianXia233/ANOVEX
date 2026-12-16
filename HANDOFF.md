@@ -50,7 +50,8 @@
 ### 3.4 API、WebUI 与自愈
 - **REST API**：`/status`、`/dns/resolve`、`/dns/purge`、`/dns/audit`（Bearer 鉴权）。
 - **Clash 兼容 API + 内置 ANOVEX WebUI**：默认监听 `127.0.0.1:9090`，`/anovex/` 静态页面 + `/anovex/api/*` + `/ws`；支持连接级字节观测与强关、`/auth/refresh` 密钥轮换、订阅导入/后台定时自动更新与 `Subscription-Userinfo` 流量解析、配置备份恢复（路径遍历隔离）、设置页「允许不安全连接（`allowInsecure`）」全局开关、DNS 引擎观测视图、WARP 工具页与 `--supervise` 自动重启。
-- **v2ray StatsService gRPC API**：`experimental.v2ray_api`（`GetStats` / `QueryStats` / `ListStats`）。
+- **v2ray StatsService gRPC API**：`experimental.v2ray_api`（`GetStats` / `QueryStats` / `ListStats`）；可选 `secret`（非环回 `listen` 必填，RPC 需 `authorization: Bearer <secret>` 或 `x-anovex-secret`）。
+- **控制面访问策略**：Clash API 要求 `Host` 为 IP 字面量或 `localhost`（域名 Host 需携带有效 secret），`Origin` 主机须与 `Host` 一致（跨端口放行）；`clash_api` 绑非环回且未配 `secret` 时首次启动自动生成并持久化到配置目录旁 `anovex-api.secret`（0600），`/auth/refresh` 轮换同样落盘。订阅导入默认拒绝内网/保留地址（`ANOVEX_ALLOW_PRIVATE_SUBSCRIPTION=1` 可放行内网自建源）。
 - **自愈引擎（`anovex-recovery`）**：`SwitchOutbound` / `SwitchDnsServer` / `RestartDnsServer` / `ResetConnectionPool` / `FlushDnsCache` / `ReloadConfig` 真实接线执行。
 
 ---

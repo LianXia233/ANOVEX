@@ -545,3 +545,16 @@ Clash API → TUN 数据面 → tuic udp_relay_mode=quic(UoT)。MRS 已核实撤
   （仅本机环境变量，不写进仓库）。曾因该配额耗尽产生一次 `doq_runtime_e2e` 假失败，
   清理后复跑全绿。
 - 未做：不 push、不打 tag（遵守 AGENTS.md）；TD-061/066 等鉴权与路由语义改动需用户定方向。
+
+
+## 2026-12-17 · TD-061..070 修复（鉴权 / SSRF / 稳定性 / 协议语义）
+
+- TD-061：Clash API Host/Origin 守卫 + 非环回自动生成并持久化 secret + 轮换落盘 + 常量时间比较。
+- TD-062：v2ray StatsService secret（非环回必填）、64 KiB 请求体上限、pattern 长度与正则缓存。
+- TD-063：订阅抓取 SSRF 防护（保留段、逐跳重定向校验、DNS pin、错误脱敏）。
+- TD-064：`run_until_ctrl_c` 等待 shutdown token，`/service/start` 不再假 running。
+- TD-065：`local_ip()` 30s TTL；TD-066：`bypass` 直达 final，未实现动作校验期拒绝。
+- TD-067：剩余未消费字段校验期拒绝；DNS per-server timeout 接线；capabilities 修正。
+- TD-068：SRS/Geo 解析 spawn_blocking + SRS rank/select O(1)。
+- TD-069：TUN TCP/UDP 流表上限与老化；TD-070 复核为既有校验已覆盖。
+- 门禁：fmt / clippy `-D warnings` / 相关单测与 e2e 见提交记录。

@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.1.3] - 2026-12-17（TD-061..070 修复：鉴权/SSRF/稳定性/协议语义）
+
+### Security
+
+- **Clash API DNS-rebinding 防护（TD-061）**：`Host` 为域名且请求未携带有效密钥时返回 403，
+  `Origin` 主机必须与 `Host` 一致（跨端口放行）；`clash_api` 绑定非环回地址且未配置 secret 时
+  自动生成 32 位密钥并持久化到配置目录旁 `anovex-api.secret`（0600），`/auth/refresh` 轮换
+  同样落盘，重启不再回落为空密钥；令牌比较改常量时间。
+- **v2ray StatsService 鉴权与配额（TD-062）**：新增 `experimental.v2ray_api.secret`（非环回
+  listen 校验期强制要求）；gRPC 请求体边读边限 64 KiB；`QueryStats` pattern ≤512 字节且带
+  32 条编译缓存。
+- **订阅导入 SSRF 加固（TD-063）**：仅允许 http/https；IP 字面量与 DNS 解析结果拒绝环回 /
+  RFC1918 / link-local / CGNAT / ULA / 组播 / 广播 / 169.254.169.254 等保留段；重定向手动
+  跟随 ≤5 跳且逐跳重新校验，连接固定到已校验地址防 DNS 重绑定；错误串不再回显内部信息。
+  自建内网订阅可设 `ANOVEX_ALLOW_PRIVATE_SUBSCRIPTION=1`。
+
+### Fixed（稳定性 / 语义）
+
+- **`/service/stop` 现在真正停止进程（TD-064）**：`run_until_ctrl_c` 同时等待 shutdown token；
+  token 取消后 `/service/start` 返回 409 + `running:false`，不再谎报运行中。
+- **`local_ip()` TTL 缓存（TD-065）**：由进程级 `OnceLock` 改为 30s TTL（失败不缓存），WAN
+  换 IP 后仪表盘不再永久显示旧地址。
+- **路由动作语义（TD-066）**：`bypass` 改为跳过后续规则直达 final/default（原实现变成拦截）；
+  `sniff` / `resolve` / `hijack-dns` 与 DNS `predefined` 校验期显式 Unsupported。
+- **未消费字段诚实拒绝（TD-067）**：outbound `connect_timeout`（ssh/wireguard/warp/tor 除外）、
+  `interrupt_exist_connections`、`urltest.idle_timeout`、tor 生成器字段、hysteria2 `up_mbps`、
+  入站 `udp_timeout`（仅 socks 生效）、`dns.servers[].strategy/.idle_timeout`、
+  `cache_file.store_fakeip`、geo/rule_set `download_detour`、`rule_set.http_client` 改为校验期
+  拒绝；`dns.servers[].timeout` 接入实际交换超时；`/capabilities` 的 proxyProviders /
+  ruleProviders 改为 false。
+- **规则集 / Geo 解析不再阻塞 async（TD-068）**：SRS/YAML/source 解析、`.dat` 启动读取与下载
+  校验全部移入 `spawn_blocking`；SRS succinct-trie 重建由二次方扫描改为预计算 rank/select
+  索引（O(1)）。
+- **TUN 流表有界与老化（TD-069）**：TCP 4096 / UDP 2048 上限（UDP 满时淘汰最久未活跃项），
+  半开 10s / TCP 空闲 300s / UDP 空闲 60s 老化，对端已关闭的流即时清理；UDP 队列满时丢弃
+  单个数据报而不是摧毁整个关联。
+- **TD-070 复核**：独立 reality 出站整类拒绝、wireguard 等非 TCP 承载 outbound 的 detour 由
+  `tcp_carried` 校验拒绝，无静默直连。
+
+### Tests
+
+- 新增：Host/Origin 守卫 e2e、service stop/start 真实状态 e2e、AuthManager 持久化单测、
+  local_ip TTL 单测、`rule_actions` 路由动作测试、校验拒绝用例、rank/select 对照测试、
+  net_guard 保留段/URL 单测、TUN 流老化单测。
+
 ## [0.1.2] - 2026-12-07（全仓复审与安全加固）
 
 对 12 个 crate 逐文件复审，修复 26 项缺陷（登记为 TD-034..059）。
