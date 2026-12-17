@@ -54,6 +54,11 @@ pub struct DnsEngineConfig {
 struct Health {
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
+    /// Lifetime (process-local) success/failure counters used for the per-server score.
+    success_total: u64,
+    failure_total: u64,
+    /// Exponentially weighted moving average of successful exchange latency (milliseconds).
+    ewma_latency_ms: f64,
 }
 
 impl Health {
@@ -62,6 +67,27 @@ impl Health {
             Some(until) => Instant::now() >= until,
             None => true,
         }
+    }
+
+    /// Higher is better. Cooling-down servers score negative so they are tried last; healthy
+    /// servers are ranked by success ratio with a latency penalty (EWMA). Servers with no
+    /// history get a neutral prior so a fresh backup is preferred over a known-slow one.
+    fn score(&self) -> f64 {
+        if !self.available() {
+            return -1.0;
+        }
+        let total = self.success_total + self.failure_total;
+        let success_ratio = if total == 0 {
+            0.9
+        } else {
+            self.success_total as f64 / total as f64
+        };
+        let latency_ms = if total == 0 {
+            50.0
+        } else {
+            self.ewma_latency_ms.max(1.0)
+        };
+        success_ratio * 1000.0 - latency_ms.min(5000.0) * 0.1
     }
 }
 
@@ -450,6 +476,35 @@ impl DnsEngine {
         result
     }
 
+    /// Orders the failover candidates: the rule-selected upstream always comes first, then all
+    /// other upstreams by health score (success ratio + EWMA latency), with the tag as a
+    /// deterministic tie-breaker instead of the previous arbitrary `HashMap` iteration order.
+    fn ordered_candidates(&self, preferred: &str) -> Vec<String> {
+        let mut candidates = vec![preferred.to_string()];
+        let health = self.health.lock();
+        let mut others: Vec<(String, f64)> = self
+            .config
+            .router
+            .server_tags()
+            .into_iter()
+            .filter(|tag| tag != preferred)
+            .map(|tag| {
+                let score = health
+                    .get(&tag)
+                    .map(Health::score)
+                    .unwrap_or_else(|| Health::default().score());
+                (tag, score)
+            })
+            .collect();
+        others.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.extend(others.into_iter().map(|(tag, _)| tag));
+        candidates
+    }
+
     async fn exchange_with_failover(
         &self,
         preferred: &str,
@@ -461,12 +516,7 @@ impl DnsEngine {
             .lock()
             .clone()
             .unwrap_or_else(|| preferred.to_string());
-        let mut candidates = vec![preferred.clone()];
-        for tag in self.config.router.server_tags() {
-            if tag != preferred {
-                candidates.push(tag);
-            }
-        }
+        let mut candidates = self.ordered_candidates(&preferred);
         let mut last_error = None;
         let attempts = self.config.retries.max(1) + 1;
         for attempt in 0..attempts {
@@ -479,6 +529,7 @@ impl DnsEngine {
                 let Some(server) = self.config.router.server(tag) else {
                     continue;
                 };
+                let started = Instant::now();
                 match server.exchange(query).await {
                     Ok(response) => {
                         if !response.response_code().is_success()
@@ -488,7 +539,7 @@ impl DnsEngine {
                             last_error = Some(DnsError::Rcode(response.response_code()));
                             continue;
                         }
-                        self.record_success(tag);
+                        self.record_success(tag, started.elapsed());
                         return Ok(response);
                     }
                     Err(e) => {
@@ -498,7 +549,10 @@ impl DnsEngine {
                     }
                 }
             }
+            // Reorder before the next attempt so a server that just failed moves behind one
+            // that has been healthy.
             if attempt + 1 < attempts {
+                candidates = self.ordered_candidates(&preferred);
                 tokio::time::sleep(Duration::from_millis(50 * (attempt as u64 + 1))).await;
             }
         }
@@ -517,6 +571,7 @@ impl DnsEngine {
         let mut health = self.health.lock();
         let entry = health.entry(tag.to_string()).or_default();
         entry.consecutive_failures += 1;
+        entry.failure_total = entry.failure_total.saturating_add(1);
         if entry.consecutive_failures >= FAILURE_THRESHOLD {
             entry.cooldown_until = Some(Instant::now() + COOLDOWN);
             entry.consecutive_failures = 0;
@@ -527,9 +582,16 @@ impl DnsEngine {
         }
     }
 
-    fn record_success(&self, tag: &str) {
+    fn record_success(&self, tag: &str, latency: Duration) {
         let mut health = self.health.lock();
         let entry = health.entry(tag.to_string()).or_default();
+        let sample = latency.as_secs_f64() * 1000.0;
+        entry.ewma_latency_ms = if entry.success_total == 0 {
+            sample
+        } else {
+            entry.ewma_latency_ms * 0.8 + sample * 0.2
+        };
+        entry.success_total = entry.success_total.saturating_add(1);
         entry.consecutive_failures = 0;
         entry.cooldown_until = None;
     }

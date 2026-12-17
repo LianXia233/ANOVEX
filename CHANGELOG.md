@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] - DNS 引擎优化
+
+### Performance / Reliability
+
+- **DNS 上游健康评分与确定性切换（TD-003）**：`Health` 新增累计成功/失败计数与 EWMA 延迟，
+  候选上游按 `成功率 × 1000 - 延迟 × 0.1` 排序（冷却中的排最后，无历史的中性先验），
+  `HashMap` 随机顺序改为确定性排序并以 tag 兜底；检测到失败后在重试前重新排序。
+  `server_health()` 等既有 API 保持不变。
+- **UDP 上游共享 socket 与并发 demux**：`UdpTransport` 不再每次查询新建 `DatagramSocket`，
+  改为每个上游复用一条共享 socket（reader task 按事务 ID 分发到 oneshot 等待者）；发出前
+  重写事务 ID 避免并发冲突，返回时恢复原 ID 再走 `verify_response`；超时清理挂起表，
+  读端退出自动失效并在下次查询重新拨号；`reset_pool()` 取消 reader 并关闭 socket。
+- **TCP/DoT 空闲连接池扩容**：单条 `Option<PooledStream>` 改为最多 4 条 LIFO 空闲连接，
+  取用/归还时清理过期连接（30s），并发查询可各自复用连接；`reset_pool()` 清空全部。
+- 新增单测：UDP 顺序复用、16 并发同 socket demux、reset_pool 强制重拨。
+
 ## [0.1.3] - 2026-12-17（TD-061..070 修复：鉴权/SSRF/稳定性/协议语义）
 
 ### Security

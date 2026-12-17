@@ -2,7 +2,7 @@
 
 - TD-001 ~~anovex-dns 依赖中 hex/bytes/url/ipnet 部分未使用~~ 已复核关闭：源码实测 bytes 57 处、url 12 处、ipnet 3 处在用，hex 未在 manifest；clippy `-D warnings` 无告警，无需清理
 - TD-002 Stream 枚举手写 AsyncRead/AsyncWrite，未做 poll_write_vectored 优化
-- TD-003 DNS 引擎的失败切换是“主 server + 其它轮询”，未实现 per-server 健康评分
+- ~~TD-003 DNS 引擎的失败切换是“主 server + 其它轮询”，未实现 per-server 健康评分~~（已优化：成功率 + EWMA 延迟评分排序，见 CHANGELOG Unreleased）
 - TD-004 ~~截断未保留 EDNS OPT~~ 已解决：`truncate_response` 重写——按 RFC 2181 §9 **整组丢 RRset**（同名同类型同 class 一起走）、顺序为 answer → authority → 非 OPT additional，OPT 最后才丢（RFC 6891），TC 恒置位；4 单测覆盖（不截断原样返回 / 截断后 OPT 仍在且 TC 置位 / 只丢超尺寸 RRset / 只剩 question 仍可解析）。
 - TD-005 配置热加载只有 diff，没有“应用+失败回滚”执行器
 - TD-006 ~~anovex-recovery / anovex-platform / anovex-api 仍是占位~~ 已解决：recovery 动作真实接线、platform DNS 接管 + /proc 进程数据源、api REST 端点均落地；anovex-route 的 fallback 仍只实现手动选择
@@ -17,7 +17,7 @@
 - TD-014（部分解决）入站 shadowtls v3 已实现（见 TD-023）；ssh **入站**仍未实现（上游 sing-box 亦无 ssh 入站，属 PROTO-012 自研项，保持 PLANNED）；入站 hysteria2 / tuic v5 与出站方向均已实现并 e2e。
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
 - TD-016（已解决，见 TD-026）DoH 服务端已通过 axum `ConnectInfo` 填充客户端 IP，`source_ip_cidr` 对 DoH 入站生效；UDP/TCP/DoT 同样支持。
-- TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（DoQ/DoH3/DoH(reqwest) 已复用）。
+- TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（已优化：TCP/DoT 4 条空闲连接 LIFO 池；UDP 共享 socket + 事务 ID 重写 demux；DoQ/DoH3/DoH(reqwest) 已复用）。
 - `TD-018` Mihomo 转换未覆盖：`SSR`/`snell`/`hysteria` v1/`.mrs` 二进制 rule-provider/`vless REALITY` 参数 —— 转换时逐条 warning 跳过，不生成无效配置（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 逻辑规则已补齐）。
 - TD-019 已解析但未实现的配置字段（domain_strategy/bind_interface/udp_over_tcp 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff（明文/透明入站）、VLESS `packet_encoding = "xudp"` / `xtls-rprx-vision` / `tls.reality` + `tls.utls`、Shadowsocks-2022 + SIP003、VMess `chacha20-poly1305` / `none` / `zero`、Hysteria2 端口跳跃、TUIC `udp_over_stream` / `zero_rtt_handshake`、TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 均已实现并解除拒绝；TUN 数据面 sniff 仍未实现，保持显式拒绝。
 - TD-020（已关闭）GeoIP / GeoSite `.dat` 缺库自动下载已落地：内核按用户镜像 → 内置加速镜像/上游顺序直连下载、校验后原子落盘，默认 24h 刷新；`update_interval = "0s"` 可关闭。若全部源失败仍落入 `final` 并告警。

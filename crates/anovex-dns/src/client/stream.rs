@@ -67,6 +67,10 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Maximum number of idle connections kept per upstream so concurrent queries can each reuse
+/// their own socket instead of every one of them dialing a new TCP/TLS connection.
+const MAX_IDLE_CONNECTIONS: usize = 4;
+
 struct PooledStream {
     stream: Stream,
     idle_since: Instant,
@@ -88,7 +92,7 @@ pub struct StreamTransport {
     connector: Arc<dyn StreamConnector>,
     timeout: Duration,
     mode: Mode,
-    pool: Mutex<Option<PooledStream>>,
+    pool: Mutex<Vec<PooledStream>>,
 }
 
 impl std::fmt::Debug for StreamTransport {
@@ -115,7 +119,7 @@ impl StreamTransport {
             connector,
             timeout,
             mode: Mode::Plain,
-            pool: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
         }
     }
 
@@ -137,7 +141,7 @@ impl StreamTransport {
                 config,
                 server_name: server_name.into(),
             },
-            pool: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
         }
     }
 
@@ -165,29 +169,40 @@ impl StreamTransport {
     }
 
     async fn take_stream(&self) -> Result<Stream, DnsError> {
-        let pooled = {
-            let mut guard = self.pool.lock();
-            guard.take()
-        };
-        if let Some(pooled) = pooled {
-            if pooled.idle_since.elapsed() < IDLE_TIMEOUT {
-                return Ok(pooled.stream);
+        // Pop the most recently used fresh connection (LIFO keeps the hot socket warm), drop any
+        // expired ones encountered along the way.
+        loop {
+            let candidate = self.pool.lock().pop();
+            match candidate {
+                Some(pooled) if pooled.idle_since.elapsed() < IDLE_TIMEOUT => {
+                    return Ok(pooled.stream)
+                }
+                Some(_) => continue,
+                None => break,
             }
         }
         self.connect().await
     }
 
     fn give_back(&self, stream: Stream) {
-        self.pool.lock().replace(PooledStream {
+        let mut pool = self.pool.lock();
+        let now = Instant::now();
+        // Purge expired idle connections before enforcing the cap.
+        pool.retain(|entry| now.duration_since(entry.idle_since) < IDLE_TIMEOUT);
+        if pool.len() >= MAX_IDLE_CONNECTIONS {
+            // Drop the oldest idle connection to make room.
+            pool.remove(0);
+        }
+        pool.push(PooledStream {
             stream,
-            idle_since: Instant::now(),
+            idle_since: now,
         });
     }
 
-    /// Discards the pooled idle connection so the next query re-dials. This is the concrete
+    /// Discards all pooled idle connections so the next query re-dials. This is the concrete
     /// effect of the `ResetConnectionPool` recovery action for TCP/DoT upstreams.
     pub fn reset_pool(&self) -> bool {
-        self.pool.lock().take().is_some()
+        !std::mem::take(&mut *self.pool.lock()).is_empty()
     }
 }
 
