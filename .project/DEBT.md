@@ -18,10 +18,19 @@
 - TD-015 Windows CI 仅跑 clippy，不跑测试；Windows 下 TUN/ICMP/接管为显式 Unsupported，测试仅在 Linux 覆盖。Windows 本地已用 `cargo test --workspace -j 2` 全量验证（286 项）。
 - TD-016（已解决，见 TD-026）DoH 服务端已通过 axum `ConnectInfo` 填充客户端 IP，`source_ip_cidr` 对 DoH 入站生效；UDP/TCP/DoT 同样支持。
 - TD-017 AtomDNS 路由学习（直连/代理/无 A/无 AAAA 记忆 + TTL）未实现；DoT/TCP 上游 keep-alive 连接池复用未实现（已优化：TCP/DoT 4 条空闲连接 LIFO 池；UDP 共享 socket + 事务 ID 重写 demux；DoQ/DoH3/DoH(reqwest) 已复用）。
-- `TD-018` Mihomo 转换未覆盖：`SSR`/`snell`/`hysteria` v1/`.mrs` 二进制 rule-provider/`vless REALITY` 参数 —— 转换时逐条 warning 跳过，不生成无效配置（`rule-providers` `yaml`/`text`/`srs` 与 `AND`/`OR`/`NOT` 逻辑规则已补齐）。
+- `TD-018` Mihomo 转换未覆盖：`SSR`/`snell`/`hysteria` v1/`.mrs` 二进制 rule-provider（上游 sing-box 亦无这些协议/格式，按「上游没有的不做」保持告警跳过）；`vless REALITY`（`reality-opts` → `tls.reality` + `tls.utls` + `flow`）已补齐并单测；hysteria2 `up/down` 改为明确告警丢弃，不再生成校验必失败的配置。
 - TD-019 已解析但未实现的配置字段（domain_strategy/bind_interface/udp_over_tcp 等）目前在校验期显式拒绝；实现后需同步移除拒绝并补 e2e。入站 sniff（明文/透明入站）、VLESS `packet_encoding = "xudp"` / `xtls-rprx-vision` / `tls.reality` + `tls.utls`、Shadowsocks-2022 + SIP003、VMess `chacha20-poly1305` / `none` / `zero`、Hysteria2 端口跳跃、TUIC `udp_over_stream` / `zero_rtt_handshake`、TUN `auto_route` / `route_table` / `route_mark` / `route_rule_priority` 均已实现并解除拒绝；TUN 数据面 sniff 仍未实现，保持显式拒绝。
 - TD-020（已关闭）GeoIP / GeoSite `.dat` 缺库自动下载已落地：内核按用户镜像 → 内置加速镜像/上游顺序直连下载、校验后原子落盘，默认 24h 刷新；`update_interval = "0s"` 可关闭。若全部源失败仍落入 `final` 并告警。
 - TD-021 legacy fake-IP 仍保留配置字段兼容识别与跳过告警；待下游配置清理完成后可移除兼容层。
+
+## 2026-12-17 DNS 引擎优化后补完批次
+
+- DNS 健康评分、UDP 共享 socket demux、TCP/DoT 4 连接池（TD-003 / TD-017 剩余）见 CHANGELOG。
+- `route.rule_set[].update_interval` 定时刷新接线（TD-067 最后一项）；`inline` 规则集带 `update_interval` 校验期拒绝。
+- `recovery.restore_dns/restore_routes/restore_interfaces` 门控接线（关闭时对应恢复动作显式失败），单测覆盖。
+- Mihomo VLESS `reality-opts` + `flow=xtls-rprx-vision` 原生映射（TD-018 剩余），单测覆盖；hysteria2 `up/down` 不再输出被校验拒绝的字段（修复既有 2 个失败单测）。
+- 复核 `ReloadConfig`：`requires_restart` 已诚实返回错误，DEBT 旧描述已过期。
+- 按「上游 sing-box 没有的不做」跳过：入站 `ssh`、AtomDNS 路由学习、Mihomo SSR/snell/hysteria v1/.mrs 转换。上游有但尚需独立大改的：WireGuard/WARP 真实 IP 封装数据面（需 smoltcp netstack 客户端栈）、TUN 数据面 sniff。
 
 ## 2026-12-05 代码审计修复批次
 
@@ -235,10 +244,10 @@
 - TD-064 ~~/service/stop 不退出、/service/start 假 running~~ 已解决：`run_until_ctrl_c` 同时 `select!` shutdown token 取消，API stop 后进程真正收尾退出；token 已取消后 `/service/start` 返回 409 + `running:false`。e2e `service_stop_and_start_report_truthful_state`。
 - TD-065 ~~`local_ip()` OnceLock 永久缓存~~ 已解决：改为 30s TTL 缓存（失败结果不缓存），WAN 换 IP 后仪表盘自动刷新；单测 `local_ip_cache_refreshes_after_ttl_and_does_not_cache_failures`。
 - TD-066 ~~规则动作 bypass 变拦截、sniff/resolve/hijack-dns/predefined 静默 continue~~ 已解决：`bypass` 实现为跳过余下规则直达 final/default；`sniff`/`resolve`/`hijack-dns` 与 DNS `predefined` 在校验期显式 Unsupported。路由/校验单测 `rule_actions.rs` + `honesty_tests`。
-- TD-067（大部分解决，剩余见下）已补拒绝：outbound `connect_timeout`（仅 ssh/wireguard/warp/tor 保留）、`interrupt_exist_connections`、`urltest.idle_timeout`、tor 生成器字段、hysteria2 `up_mbps`、入站 `udp_timeout`（仅 socks 保留）、`dns.servers[].strategy/.idle_timeout`、`cache_file.store_fakeip`、geo/rule_set `download_detour`+`rule_set.http_client`；`dns.servers[].timeout` 改为真实生效（覆盖全局 dns.timeout）；`/capabilities` 的 `proxyProviders`/`ruleProviders` 改 false。剩余：`recovery.restore_dns/restore_routes/restore_interfaces`（默认 true，未接线，需配合 recovery 引擎动作实现）与 `rule_set.update_interval`（尚未做定时刷新）。
+- TD-067（大部分解决，剩余见下）已补拒绝：outbound `connect_timeout`（仅 ssh/wireguard/warp/tor 保留）、`interrupt_exist_connections`、`urltest.idle_timeout`、tor 生成器字段、hysteria2 `up_mbps`、入站 `udp_timeout`（仅 socks 保留）、`dns.servers[].strategy/.idle_timeout`、`cache_file.store_fakeip`、geo/rule_set `download_detour`+`rule_set.http_client`；`dns.servers[].timeout` 改为真实生效（覆盖全局 dns.timeout）；`/capabilities` 的 `proxyProviders`/`ruleProviders` 改 false。剩余已清：`recovery.restore_dns/restore_routes/restore_interfaces` 已在 `RuntimeHandler` 按动作类别门控（关闭时诚实失败，不再静默执行）；`route.rule_set[].update_interval` 已接线定时刷新（`RuleSetRefresh`，失败保留旧集，inline 拒绝配置该字段）。
 - TD-068 ~~规则集/Geo/SRS 阻塞 async 与 SRS 二次方重建~~ 已解决：`RuleSetLoader::parse_bytes`、Geo `.dat` 启动读取与下载校验、`fetch_validated` 解析全部 `spawn_blocking`；`srs.rs` succinct-trie 预计算 `RankSelect`（前缀 popcount + 置位索引），`count_zeros`/`select_ith_one` O(1)，guard 上限随规模放大；单测 `rank_select_matches_naive_scan`。
 - TD-069 ~~TUN 流表无上限无老化~~ 已解决：TCP 4096 / UDP 2048 硬上限（UDP 满时淘汰最久未活跃项），半开 10s、TCP 空闲 300s、UDP 空闲 60s 老化，`to_outbound` 已关闭的连接即时清理；UDP `try_send` 满时丢弃单包而不再误杀关联；单测 `age_flows_drops_half_open_idle_and_dead_entries`。
 - TD-070 ~~reality/wireguard detour 只存不用~~ 已复核关闭：reality 出站本身已整类拒绝（应使用 `vless.tls.reality`）；wireguard 等非 TCP 承载出站带 detour 由 `validate.rs` 的 `tcp_carried` 检查拒绝，不存在静默直连。
-- TD-005（补充）`recovery.restore_*` 开关与 `RecoveryAction` 的对应关系仍待接线，见 TD-067 剩余项。
+- TD-005（已复核）`RecoveryAction::ReloadConfig` 对 `requires_restart` 已显式报错、不再装饰性成功；进程内 apply+rollback 执行器属产品级改造且上游无对应机制，暂不做。`recovery.restore_*` 已接线见 TD-067。
 - TD-023 剩余：ShadowTLS v3 未与真实 sing-box 客户端（uTLS 真 TLS 握手）互通实测。
 - TD-030 剩余：TUN IPv6 平台接线有代码与 MemoryTunDevice e2e，未做 aarch64 实机复测。

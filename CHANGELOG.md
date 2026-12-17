@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased] - 技术债收尾与协议兼容补完
+
+### Fixed / Added
+
+- **规则集定时刷新（TD-067）**：`route.rule_set[].update_interval` 真正生效，运行时按间隔经
+  `RuleSetLoader` 重载（保持 ETag/304 缓存语义）并原地替换 `RuleSetTable` 条目；刷新失败保留
+  旧规则集并告警；`inline` 规则集配置 `update_interval` 在校验期显式拒绝。
+- **recovery 开关接线（TD-067）**：`recovery.restore_dns/restore_routes/restore_interfaces`
+  分别门控 DNS 修复、出站/路由重建、接口重建类动作，关闭时显式失败而非静默执行。
+- **Mihomo VLESS REALITY/Vision 转换（TD-018）**：`reality-opts` 映射为 `tls.reality`
+  （public_key/short_id）+ `tls.utls`（默认 chrome，尊重 client-fingerprint），
+  `flow = xtls-rprx-vision` 保留不再丢弃。
+- **修复 Mihomo hysteria2 转换产出非法配置**：`up`/`down` 字段在 anovex 中本就显式拒绝，
+  转换器改为告警丢弃（此前转换结果无法通过校验，导致 2 个既有单测失败）。
+- 复核 `ReloadConfig` 已对 `requires_restart` 显式失败，文档同步纠正。
+
 ## [Unreleased] - DNS 引擎优化
 
 ### Performance / Reliability

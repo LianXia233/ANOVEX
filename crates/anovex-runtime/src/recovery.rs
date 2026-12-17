@@ -29,6 +29,9 @@ pub struct RuntimeHandler {
     /// reads this back and checks the live component, so a switch is only confirmed when the
     /// component actually changed. Escalation's interleaved FlushDnsCache never touches this map.
     applied: Mutex<HashMap<String, String>>,
+    restore_dns: bool,
+    restore_routes: bool,
+    restore_interfaces: bool,
 }
 
 fn action_key(action: &RecoveryAction) -> String {
@@ -45,13 +48,43 @@ impl RuntimeHandler {
                 path: config.source_path.clone(),
             }),
             applied: Mutex::new(HashMap::new()),
+            restore_dns: config.recovery.restore_dns,
+            restore_routes: config.recovery.restore_routes,
+            restore_interfaces: config.recovery.restore_interfaces,
         })
+    }
+
+    /// Enforces `recovery.restore_dns / restore_routes / restore_interfaces`: when the operator
+    /// disables a category, actions in it fail honestly instead of silently mutating state.
+    fn check_allowed(&self, action: &RecoveryAction) -> Result<(), String> {
+        let gate = match action {
+            RecoveryAction::FlushDnsCache
+            | RecoveryAction::SwitchDnsServer { .. }
+            | RecoveryAction::RestartDnsServer
+            | RecoveryAction::ResetConnectionPool => {
+                (!self.restore_dns).then_some("recovery.restore_dns")
+            }
+            RecoveryAction::SwitchOutbound { .. }
+            | RecoveryAction::ReapplyRoutes
+            | RecoveryAction::ReapplyFirewall => {
+                (!self.restore_routes).then_some("recovery.restore_routes")
+            }
+            RecoveryAction::RecreateInterface => {
+                (!self.restore_interfaces).then_some("recovery.restore_interfaces")
+            }
+            RecoveryAction::ReloadConfig => None,
+        };
+        match gate {
+            Some(key) => Err(format!("action {action:?} is disabled by {key} = false")),
+            None => Ok(()),
+        }
     }
 }
 
 #[async_trait]
 impl RecoveryHandler for RuntimeHandler {
     async fn execute(&self, action: &RecoveryAction) -> Result<(), String> {
+        self.check_allowed(action)?;
         match action {
             RecoveryAction::FlushDnsCache => {
                 let dns = self
@@ -225,5 +258,52 @@ impl RecoveryHandler for RuntimeHandler {
             | RecoveryAction::ReapplyFirewall
             | RecoveryAction::RecreateInterface => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anovex_match::ruleset::RuleSetTable;
+
+    fn handler(config: &Config) -> Arc<RuntimeHandler> {
+        let router = Arc::new(
+            anovex_route::RouterBuilder::new(Arc::new(RuleSetTable::new()))
+                .build()
+                .expect("empty router"),
+        );
+        RuntimeHandler::new(None, router, config)
+    }
+
+    #[tokio::test]
+    async fn restore_flags_gate_their_action_categories() {
+        let mut cfg = Config::parse_str("").unwrap();
+        cfg.recovery.restore_dns = false;
+        cfg.recovery.restore_routes = false;
+        cfg.recovery.restore_interfaces = false;
+        let h = handler(&cfg);
+
+        for action in [
+            RecoveryAction::FlushDnsCache,
+            RecoveryAction::ResetConnectionPool,
+            RecoveryAction::SwitchOutbound {
+                from: "a".into(),
+                to: Some("b".into()),
+            },
+            RecoveryAction::ReapplyRoutes,
+            RecoveryAction::RecreateInterface,
+        ] {
+            let err = h.execute(&action).await.unwrap_err();
+            assert!(err.contains("disabled by recovery."), "{action:?}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_flags_do_not_mask_real_execution_errors() {
+        let cfg = Config::parse_str("").unwrap();
+        let h = handler(&cfg);
+        // DNS engine is absent, so the action reaches the real handler and reports why it failed.
+        let err = h.execute(&RecoveryAction::FlushDnsCache).await.unwrap_err();
+        assert!(err.contains("dns cache is disabled"), "{err}");
     }
 }

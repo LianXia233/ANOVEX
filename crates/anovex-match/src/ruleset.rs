@@ -468,6 +468,7 @@ fn meta_path(cache_path: &Path) -> PathBuf {
 }
 
 /// Loads rule sets from configuration, with an on-disk cache for remote sets.
+#[derive(Clone)]
 pub struct RuleSetLoader {
     client: reqwest::Client,
     cache_dir: PathBuf,

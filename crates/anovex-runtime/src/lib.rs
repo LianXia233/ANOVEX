@@ -391,6 +391,11 @@ impl Runtime {
             tasks.push(group.spawn_refresh(group.period(), shutdown.clone()));
         }
 
+        // Periodic rule set refresh (`route.rule_set[].update_interval`).
+        for refresher in &built.rule_set_refresh {
+            tasks.push(refresher.spawn_refresh(shutdown.clone()));
+        }
+
         // AtomDNS-aligned cache requery (`[dns.prewarm]`): keep hot domains warm on an interval.
         if let Some((domains, interval)) = &built.prewarm {
             if let Some(dns) = &built.dns {

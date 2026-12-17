@@ -510,13 +510,6 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
             }
         }
         "vless" => {
-            if map_get(proxy, "reality-opts").is_some() {
-                warnings.push(format!(
-                    "proxy `{name}`: mihomo REALITY (VLESS reality-opts) is not convertible; \
-                     anovex exposes a separate `reality` outbound with different key semantics"
-                ));
-                return None;
-            }
             table.insert("type".into(), tstr("vless"));
             table.insert("server".into(), tstr(server));
             table.insert("server_port".into(), tport(port, 443));
@@ -524,9 +517,7 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
             if let Some(flow) = map_str(proxy, "flow") {
                 if flow.is_empty() || flow == "xtls-rprx-vision" {
                     if flow == "xtls-rprx-vision" {
-                        warnings.push(format!(
-                            "proxy `{name}`: vless flow `xtls-rprx-vision` is not implemented; flow dropped"
-                        ));
+                        table.insert("flow".into(), tstr(flow));
                     }
                 } else {
                     warnings.push(format!(
@@ -534,14 +525,51 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
                     ));
                 }
             }
+            let has_reality = map_get(proxy, "reality-opts").is_some();
             apply_tls(
                 &mut table,
                 proxy,
-                map_bool(proxy, "tls").unwrap_or(false),
+                map_bool(proxy, "tls").unwrap_or(false) || has_reality,
                 Some(server),
                 warnings,
                 name,
             );
+            if has_reality {
+                // Map mihomo's `reality-opts` onto anovex's `tls.reality` + `tls.utls`.
+                // REALITY requires uTLS ClientHello mimicry, so default to chrome when the
+                // proxy did not specify a fingerprint.
+                let tls = table
+                    .entry("tls".to_string())
+                    .or_insert_with(|| Toml::Table(Table::new()));
+                if let Toml::Table(tls) = tls {
+                    let mut reality = Table::new();
+                    reality.insert("enabled".into(), Toml::Boolean(true));
+                    if let Some(Yaml::Mapping(opts)) = map_get(proxy, "reality-opts") {
+                        let opts = resolve_merge(opts);
+                        if let Some(pk) = map_str(&opts, "public-key").filter(|s| !s.is_empty()) {
+                            reality.insert("public_key".into(), tstr(pk));
+                        }
+                        if let Some(sid) = map_str(&opts, "short-id") {
+                            reality.insert("short_id".into(), tstr(sid));
+                        }
+                    }
+                    tls.insert("reality".into(), Toml::Table(reality));
+                    if !tls.contains_key("server_name") {
+                        if let Some(sni) =
+                            map_str(proxy, "servername").or_else(|| map_str(proxy, "sni"))
+                        {
+                            tls.insert("server_name".into(), tstr(sni));
+                        }
+                    }
+                    let fingerprint = map_str(proxy, "client-fingerprint")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("chrome");
+                    let mut utls = Table::new();
+                    utls.insert("enabled".into(), Toml::Boolean(true));
+                    utls.insert("fingerprint".into(), tstr(fingerprint));
+                    tls.insert("utls".into(), Toml::Table(utls));
+                }
+            }
             apply_transport(&mut table, proxy, warnings, name);
         }
         "anytls" => {
@@ -585,19 +613,14 @@ fn proxy_table(tag: &str, proxy: &Mapping, warnings: &mut Vec<String>) -> Option
                 "password".into(),
                 tstr(map_str(proxy, "password").unwrap_or("")),
             );
-            // mihomo writes these as strings like "500 Mbps"; a value that is not a bare
-            // number must be reported, not dropped in silence.
-            for (key, field) in [("up", "up_mbps"), ("down", "down_mbps")] {
-                match proxy.get(key) {
-                    None => {}
-                    Some(val) => match map_u64(proxy, key) {
-                        Some(v) => {
-                            table.insert(field.into(), Toml::Integer(v as i64));
-                        }
-                        None => warnings.push(format!(
-                            "proxy `{name}`: {key} = `{val:?}` is not a plain number in Mbps;                              {field} not set"
-                        )),
-                    },
+            // anovex parses hysteria2 up/down rates only to reject them (congestion control is
+            // not implemented), so emitting them would produce a config that fails validation.
+            // Report the drop explicitly instead.
+            for key in ["up", "down"] {
+                if let Some(val) = proxy.get(key) {
+                    warnings.push(format!(
+                        "proxy `{name}`: hysteria2 {key} = `{val:?}` is not supported (bandwidth limits are not implemented); dropped"
+                    ));
                 }
             }
             apply_tls(&mut table, proxy, true, Some(server), warnings, name);
@@ -750,7 +773,7 @@ fn apply_tls(
     if !alpn.is_empty() {
         tls.insert("alpn".into(), str_array(&alpn));
     }
-    if map_get(proxy, "client-fingerprint").is_some() {
+    if map_get(proxy, "client-fingerprint").is_some() && map_get(proxy, "reality-opts").is_none() {
         warnings.push(format!(
             "proxy `{name}`: client-fingerprint (uTLS) is not exposed per outbound; ignored"
         ));
@@ -1876,6 +1899,53 @@ rules:
   - PROCESS-NAME,curl.exe,DIRECT
   - MATCH,PROXY
 "#;
+
+    #[test]
+    fn vless_reality_and_vision_flow_are_converted() {
+        let yaml = r#"
+mixed-port: 7890
+proxies:
+  - name: reality-node
+    type: vless
+    server: 203.0.113.10
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.example.com
+    client-fingerprint: firefox
+    reality-opts:
+      public-key: AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef
+      short-id: 0123abcd
+rules:
+  - MATCH,DIRECT
+"#;
+        let result = mihomo_to_toml(yaml).expect("conversion succeeds");
+        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        let config = Config::parse_str(&result.toml).expect("converted TOML must parse");
+        let outbound = config
+            .outbounds
+            .iter()
+            .find(|o| o.tag == "reality-node")
+            .expect("vless outbound present");
+        let crate::outbound::OutboundKind::Vless(v) = &outbound.kind else {
+            panic!("expected vless outbound");
+        };
+        assert_eq!(v.flow.as_deref(), Some("xtls-rprx-vision"));
+        let tls = v.tls.as_ref().expect("tls options");
+        assert_eq!(tls.server_name.as_deref(), Some("www.example.com"));
+        let reality = tls.reality.as_ref().expect("reality options");
+        assert!(reality.enabled);
+        assert_eq!(
+            reality.public_key.as_deref(),
+            Some("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef")
+        );
+        assert_eq!(reality.short_id.as_deref(), Some("0123abcd"));
+        let utls = tls.utls.as_ref().expect("utls options");
+        assert_eq!(utls.fingerprint.as_deref(), Some("firefox"));
+        // Validation must accept the converted config end to end.
+        config.validate().expect("converted config validates");
+    }
 
     #[test]
     fn converts_mihomo_config_that_parses_and_validates() {

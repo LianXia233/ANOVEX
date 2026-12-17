@@ -2443,6 +2443,12 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
                     "inline rule set requires non-empty `rules`",
                 ));
             }
+            if set.update_interval.is_some() {
+                return Err(ConfigError::unsupported(
+                    format!("route.rule_set[{}].update_interval", set.tag),
+                    "inline rule sets are static; update_interval only applies to local/remote sets",
+                ));
+            }
         }
         RULESET_LOCAL => {
             if set.path.is_none() {
@@ -2470,6 +2476,14 @@ fn validate_rule_set(set: &RuleSetOptions) -> Result<(), ConfigError> {
                 format!("route.rule_set[{}].type", set.tag),
                 format!("unknown rule set type `{other}`"),
             ))
+        }
+    }
+    if let Some(interval) = &set.update_interval {
+        if interval.get().is_zero() {
+            return Err(ConfigError::invalid(
+                format!("route.rule_set[{}].update_interval", set.tag),
+                "must be greater than zero",
+            ));
         }
     }
     for (field, set_value) in [

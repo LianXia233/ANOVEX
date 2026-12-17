@@ -180,6 +180,8 @@ pub struct Built {
     pub urltest_refresh: Vec<Arc<RefreshHandle>>,
     /// `[dns.prewarm]` requery job: (domains, interval); spawned with the runtime token.
     pub prewarm: Option<(Vec<String>, Duration)>,
+    /// Rule sets configured with `update_interval`, refreshed in place by the runtime.
+    pub rule_set_refresh: Vec<RuleSetRefresh>,
     /// Cancels the loopback listeners that implement outbound `detour`.
     pub detour_cancel: CancellationToken,
 }
@@ -220,11 +222,64 @@ pub enum BuildError {
     Io(#[from] std::io::Error),
 }
 
+/// Periodic refresher for a rule set configured with `update_interval`.
+pub struct RuleSetRefresh {
+    loader: RuleSetLoader,
+    table: Arc<RuleSetTable>,
+    opt: anovex_option::route::RuleSetOptions,
+    period: Duration,
+}
+
+impl RuleSetRefresh {
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+    /// Reloads the set on every interval tick, swapping the compiled set in place so existing
+    /// router/DNS rules pick up changes without a restart. Failures keep the previous set.
+    pub fn spawn_refresh(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let loader = self.loader.clone();
+        let table = Arc::clone(&self.table);
+        let opt = self.opt.clone();
+        let period = self.period;
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The startup load just happened; skip the immediate first tick.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match loader.load(&opt).await {
+                            Ok(set) => {
+                                tracing::info!(tag = %opt.tag, "rule set refreshed");
+                                table.insert(Arc::new(set));
+                            }
+                            Err(e) => tracing::warn!(
+                                tag = %opt.tag,
+                                error = %e,
+                                "rule set refresh failed, keeping previous set"
+                            ),
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
 /// Loads every configured rule set (inline, local file or remote download) into the shared table
 /// before routers and DNS are compiled. Remote sets are cached on disk by `RuleSetLoader`.
-async fn load_rule_sets(config: &Config, table: &Arc<RuleSetTable>) -> Result<(), BuildError> {
+/// Returns periodic refreshers for sets that configure `update_interval`.
+async fn load_rule_sets(
+    config: &Config,
+    table: &Arc<RuleSetTable>,
+) -> Result<Vec<RuleSetRefresh>, BuildError> {
     if config.route.rule_set.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -232,19 +287,30 @@ async fn load_rule_sets(config: &Config, table: &Arc<RuleSetTable>) -> Result<()
         .map_err(|e| BuildError::Route(format!("rule set HTTP client: {e}")))?;
     let cache_dir = std::env::temp_dir().join("anovex-rule-sets");
     let loader = RuleSetLoader::new(client, cache_dir);
+    let mut refreshers = Vec::new();
     for opt in &config.route.rule_set {
         let set = loader
             .load(opt)
             .await
             .map_err(|e| BuildError::Route(format!("rule set `{}`: {e}", opt.tag)))?;
         table.insert(Arc::new(set));
+        if let Some(interval) = &opt.update_interval {
+            if !interval.get().is_zero() && opt.set_type != "inline" {
+                refreshers.push(RuleSetRefresh {
+                    loader: loader.clone(),
+                    table: Arc::clone(table),
+                    opt: opt.clone(),
+                    period: interval.get(),
+                });
+            }
+        }
     }
-    Ok(())
+    Ok(refreshers)
 }
 
 pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, BuildError> {
     let rule_sets = Arc::new(RuleSetTable::new());
-    load_rule_sets(config, &rule_sets).await?;
+    let rule_set_refresh = load_rule_sets(config, &rule_sets).await?;
 
     // Proxy-server nameserver (Mihomo `proxy-server-nameserver`): a private, direct-only DNS
     // engine used EXCLUSIVELY for outbound node-server domains. It must exist before outbounds
@@ -810,6 +876,7 @@ pub async fn build(config: &Config, counters: Arc<Counters>) -> Result<Built, Bu
         connections,
         urltest_refresh,
         prewarm,
+        rule_set_refresh,
         inbound_sniff,
         detour_cancel,
     })
